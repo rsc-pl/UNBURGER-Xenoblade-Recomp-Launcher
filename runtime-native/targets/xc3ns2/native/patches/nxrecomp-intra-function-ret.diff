@@ -1,0 +1,53 @@
+--- a/nxrecomp/lift/a64.py
++++ b/nxrecomp/lift/a64.py
+@@ -110,14 +110,37 @@
+     def __init__(self, entry, end, env):
+         self.entry, self.end, self.env = entry, end, env
+         self.has_br_fallback = False     # an unresolved `br`: the function ends in a dispatch over all its instructions
+         self.targets = set()             # addresses inside the function that a goto needs a label for
++        self.intra_lr = self._intra_lr()  # `adr x30, <addr in this function>` targets: a `ret` there is a goto, not a return
+ 
+     def jump(self, target):
+         if self.entry <= target < self.end:
+             self.targets.add(target)
+             return 'goto L_%x;' % target
+         return '{ %s return; }' % self.env.call(target)
++
++    def _intra_lr(self):
++        """The in-function addresses some `adr x30, ...` can put in the link register.
++
++        A `ret` is `br x30`. When x30 was loaded with an address inside this function - the idiom Nintendo's
++        own IPS32 patch cave uses: `stp ...; adr x30, L; b SUB; L: ldp ...; b ORIG` where SUB ends in `ret` -
++        the `ret` resumes at L and must not return from the lifted function. Without this the caller's frame
++        (and the cave's own 0x30-byte frame) is never released and the guest stack leaks by one frame per call.
++        """
++        out = set()
++        pc = self.entry
++        while pc < self.end:
++            w = self.env.word(pc)
++            if (w & 0x9f00001f) == 0x1000001e:          # adr x30, imm
++                imm = bits(w, 23, 5) << 2 | bits(w, 30, 29)
++                if imm & (1 << 20):
++                    imm -= 1 << 21
++                t = pc + imm
++                if self.entry <= t < self.end:
++                    out.add(t)
++            pc += 4
++        return out
+ 
+     def lift(self, w, pc):
+         op0 = bits(w, 28, 25)
+         if op0 in (8, 9):
+@@ -207,8 +230,12 @@
+             return 'if (((%s >> %d) & 1) %s 0) %s' % (X(bits(w, 4, 0)), bit, '!=' if bits(w, 24, 24) else '==', self.jump(target))
+         if bits(w, 31, 25) == 0x6b:
+             opc, rn = bits(w, 24, 21), bits(w, 9, 5)
+             if opc == 2:
++                if rn == 30 and self.intra_lr:           # `ret` = `br x30`: resume at an in-function caller, else return
++                    self.targets.update(self.intra_lr)
++                    return 'switch (c->x[30]) { %s default: return; }' % ' '.join(
++                        'case 0x%xULL: goto L_%x;' % (t, t) for t in sorted(self.intra_lr))
+                 return 'return;'
+             if opc == 1:
+                 return '{ uint64_t t = %s; c->x[30] = 0x%xULL; call_indirect(c, t); }' % (X(rn), pc + 4)
+             if opc == 0:

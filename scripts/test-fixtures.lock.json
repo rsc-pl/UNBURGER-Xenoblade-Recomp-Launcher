@@ -1,0 +1,62 @@
+{
+  "comment": "Pinned public fixtures for the external acceptance suite. Every entry is an authentic release asset with the checksum published by its project. Nothing here is game data.",
+  "fixtures": [
+    {
+      "id": "upstream-package",
+      "version": "weile10000/xc2-ns2-recomp v0.4.0",
+      "url": "https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.4.0/XC2-package-dist-0.4.0.zip",
+      "file": "upstream/XC2-package-dist-0.4.0.zip",
+      "size": 250957764,
+      "sha256": "bcc356ba2d826f1f0ee5e82bd856a0ddd875b068c088ffe02b9292b3d2fed58a",
+      "license": "see the upstream release notes; redistributed only by download"
+    },
+    {
+      "id": "upstream-sums",
+      "version": "weile10000/xc2-ns2-recomp v0.4.0",
+      "url": "https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.4.0/SHA256SUMS.txt",
+      "file": "upstream/SHA256SUMS.txt",
+      "size": 188,
+      "sha256": "c121396ae8683683926007e15288c8bd8f2e1809bfd0d5b1d78ebdcd3a674d8a"
+    },
+    {
+      "id": "unburger-switch2",
+      "version": "rsc-pl/Xenoblade-2-Unburger V0.9.4",
+      "url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Unburger-Switch2-0-9-4.zip",
+      "file": "unburger/Xenoblade-2-Unburger-Switch2-0-9-4.zip",
+      "size": 3945406,
+      "sha256": "e5cebbba750689f6c575f532761ed12017d863a34fc83f91359156fb5ac2ffbc"
+    },
+    {
+      "id": "unburger-switch1",
+      "version": "rsc-pl/Xenoblade-2-Unburger V0.9.4",
+      "url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Unburger-Switch1-0-9-4.zip",
+      "file": "unburger/Xenoblade-2-Unburger-Switch1-0-9-4.zip",
+      "size": 4386180,
+      "sha256": "c83b31d03c22f4d5b05625beee4d15db0d4d919238efcaeb180377e513b29df2"
+    },
+    {
+      "id": "unburger-voice",
+      "version": "rsc-pl/Xenoblade-2-Unburger V0.9.4",
+      "url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip",
+      "file": "unburger/Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip",
+      "size": 387869,
+      "sha256": "f03e88fd3069e60e747540dcd5cf780dfe2b0dd039e29701545355b5b893af67"
+    },
+    {
+      "id": "ge-proton",
+      "version": "GloriousEggroll/proton-ge-custom GE-Proton11-17",
+      "url": "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-17/GE-Proton11-17-x86_64.tar.gz",
+      "file": "proton/GE-Proton11-17-x86_64.tar.gz",
+      "size": 598770705,
+      "sha512": "2647ad987bfb49c8a1c86214a1b8c2b09e7d37247717bbd0a57001c0d5970ff4867991c081cc25ff83e2b53d8effc36d144ae45608e7ddf6a62c366776124016"
+    },
+    {
+      "id": "ge-proton-sums",
+      "version": "GloriousEggroll/proton-ge-custom GE-Proton11-17",
+      "url": "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-17/GE-Proton11-17-x86_64.sha512sum",
+      "file": "proton/GE-Proton11-17-x86_64.sha512sum",
+      "size": 159,
+      "sha256": "48d70967562462a16a5267d89f7765e5c626b4f71a07e760b4d4ff3c438c0906"
+    }
+  ]
+}

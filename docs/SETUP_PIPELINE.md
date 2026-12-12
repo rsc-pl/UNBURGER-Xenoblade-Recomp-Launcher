@@ -1,0 +1,499 @@
+# Setup pipeline
+
+Setup turns the player's own game files into a runnable native executable. It is orchestrated by
+`launcher-core::setup::SetupOrchestrator` around the pinned upstream engine
+`engine/xc2_setup.py` (production upstream `weile10000/xc2-ns2-recomp` v0.4.0, commit
+`1732b2b64b9106bbce4e7942fb4553bd1167a127`). The engine performs ingest, lift and shader
+translation; the launcher owns process order, cancellation, logging, manifests and the native
+Linux link.
+
+## Inputs and modes
+
+The upstream engine is invoked as:
+
+```text
+python -u <payload>/engine/xc2_setup.py \
+  --repo <payload-root> --install <install-root> \
+  --nup <file> | --dump <dir> | --exefs <dir> --romfs <dir> \
+  [--jobs N] [--dry-run] [--skip step,step]
+```
+
+`<payload-root>` is a source checkout or `<install>/app` in a release package. `<install-root>` is
+the player's game folder and never moves.
+
+The mode is derived from the payload, not selected by a flag:
+
+- **Package** mode when `package_tools(repo)` finds `tools/python/python.exe`,
+  `tools/build/zig/zig.exe` and `runtime/xc2_rt.lib`. This is the normal player path.
+- **Checkout** mode otherwise. An incomplete release payload is an error: the engine must not slide
+  into checkout mode on a player machine.
+
+Three roots are kept separate (`setup::bootstrap::InstallLayout`):
+
+```text
+install_root   game folder: exefs/, romfs/, nup_dump/, nxrt.ini, work/, app/
+app_root       <install>/app: upstream payload (engine/xc2_setup.py, runtime, tools)
+payload_root   app_root when the payload is there, otherwise the legacy flat install_root
+```
+
+Setup establishes the installed payload's identity before deciding whether to bootstrap.
+`payload_identity(app_root)` hashes `engine/xc2_setup.py` and cross-checks the declared
+`PAYLOAD-VERSION`, `.payload` and `.bootstrap.json` markers. It reports one of: **missing**,
+**incomplete** (a partial tree), **current** (the pinned v0.4.0 engine and every required
+component), **supported older** (a recognised earlier engine), **unknown** (bytes that match no
+supported release, or a marker that contradicts them), or **development checkout** (an explicit
+`tools/setup/xc2_setup.py`). File presence alone is not identity, and a version string is evidence
+only when the engine bytes agree with it.
+
+Normal online Setup reuses a current payload, leaves a development checkout alone, and prepends a
+`bootstrap` step for a missing, incomplete, supported older or unknown payload. Bootstrap installs
+the pinned official `XC2-package-dist-0.4.0.zip`: download (or a local archive), verification
+against the compiled `BOOTSTRAP_PACKAGE_SHA256`, safe extraction into `work/updates/staging`,
+assembly into a staged `app-new`, identity validation, then two renames into place. The publisher's
+`SHA256SUMS.txt` must name the pinned digest; a disagreement fails before the package is installed.
+The previous `app/` is kept under `work/updates/previous/app-<stamp>`, a failure before the switch
+leaves it untouched, a failure after the switch restores it, and an interrupted two-rename switch is
+recovered on the next run. Bootstrap writes only `app/` and `work/updates/`; game data, mods, saves
+and the player's `.nup` are never touched. Failures are distinct (`MissingUpstreamPackage`,
+`BootstrapFailed`, `InvalidLayout`), and a bootstrap failure is never reported as a doctor
+rejection.
+
+Utility entry points without a full setup:
+
+| Flag | Effect |
+|---|---|
+| `--emit-env` | print `GAME_ENV` as `KEY=VALUE` lines |
+| `--check-manifest` | query install-manifest alignment; JSON on stdout |
+| `--migrate-layout` | move a flat package payload into `app/`; JSON on stdout |
+
+## Package pipeline
+
+| Step | What it does | Output |
+|---|---|---|
+| `doctor` | provisions and validates tools, then checks the machine and dump | none |
+| `ingest` | reads the player's dump: `.nup` extraction or junctions to ExeFS/RomFS; links DLC | `exefs/`, `romfs/`, `game/dlc-301` (shared) |
+| `translation` (optional) | installs the selected UNBURGER translation and stages IPS | `mods/UNBURGER`, `build/exefs-patched` (platform) |
+| `lift` | lifts each NSO/ELF module to C++ with `nxrecomp` | `build/lift/`, `build/obj-zig/`, `build/exefs-patched/` (platform) |
+| `link` | native link: compiles the lifted code and shared runtime and links one ELF | `xc2_boot`/`xc3_boot`, `build/native/` (platform) |
+| `shaders` | static census, translation, prefill and pipeline precompile | `shader_cache/spirv`, `build/shader-cache/`, `build/prefilled` (platform) |
+| `done` | writes `launch.env` and `nxrt.ini`, creates the RomFS mount, writes setup state | shared config and junctions |
+
+Order is fixed by `setup::PACKAGE_STEPS`: `doctor → ingest → lift → link → shaders → done`, with
+`translation` inserted before `lift` when selected and a conditional `bootstrap` prepended.
+
+The work is incremental: `build/native/install-manifest.json` records input hashes for lift,
+shader and prefill work, and stale module directories are removed only when their own inputs
+changed. A paused setup resumes because every step re-checks its own artifact.
+
+## Checkout pipeline
+
+`doctor → sources → runtime → ingest → lift → link → done` (`setup::CHECKOUT_STEPS`).
+
+The checkout `sources` step fetches `nxrecomp` and texture sources from `deps.lock.json`;
+`runtime` builds `nxrt`, `nxrt_gfx` and the title adapter through CMake and Ninja. Ingest, the
+native link and `done` are the same as package mode. Checkout keeps the host Python interpreter
+because it has no bundled `python.exe`.
+
+## Install state, logs and resumption
+
+- One shared log: `<install>/work/setup.log` (`setup::setup_log_path`), written by the
+  orchestrator, the native link and the setup log viewer. The GUI shows a bounded tail.
+- State: `<install>/setup/status.json` in the upstream shape (`state`, `step`, `steps[]`, `note`,
+  `progress`), plus launcher state under `install-manifest.json` → `launcher_setup.steps`.
+- A status claim is trusted only after the step's artifact is re-checked. `resume_completed_steps`
+  requires: all seven lifted module sources and a non-empty manifest `lift`; the ELF plus a
+  non-empty manifest `link`; a populated `shader_cache/spirv`; `nxrt.ini` and `launch.env` for
+  `done`. A child exit 0 or a status row is not proof.
+- `Complete` is gated by `missing_mandatory_artifact`: every mandatory step must have left its
+  artifact. The GUI also refuses "Setup completed" while the post-Setup readiness probe still
+  fails, and names the failing check.
+- `SetupSession` owns the worker thread. Start requires an explicitly chosen install root; Pause
+  and Cancel set the same `CancelToken`; Start after a pause resumes by skipping verified
+  artifacts. A cancelled run is `Interrupted`, never success.
+- The doctor runs its native checks on every start, because a tool or a dump can disappear between
+  runs: native Python, ELF Zig for the Windows-target link, free space on the data and cache
+  filesystems, dump completeness
+  (`exefs/main` NSO0 Build ID, RomFS archive, optional DLC), lift manifest and jobs. A missing tool
+  is reported with the exact component, not a generic failure.
+- Auto jobs are memory-aware: `min(cpu-1, floor(effective_budget / 2 GiB), 32)`, with the budget
+  the minimum of the configured limit (24 GiB default), `MemAvailable` and the cgroup limit. The
+  resolved count is passed to every upstream step and the native link.
+
+### Install manifest
+
+`build/install-manifest.json` (Proton target) and `build/native/install-manifest.json` (native
+target) are separate caches, not locks. Each records lift inputs, runtime ABI signature, link
+inputs, shader and prefill inputs and copied runtime library names. `version: 1` and every unknown
+key are preserved because the upstream engine also reads the document. The top-level `link` value
+is the SHA-256 string from `link_inputs_hash()`; `lift` is a non-empty object. One predicate
+(`setup::manifest`) is shared by readiness and resume, so an object-only check cannot reject a real
+adapter link.
+
+The native writer recomputes the shared lift inputs and refuses a mismatch: a native manifest can
+never describe archives built from different inputs. Finalization is per verified link: each
+backend promotes `build/m3_pending.json` and clears `pending_rebuild` only after its own executable
+and manifest `link` are verified. A failure in one backend does not clear or block the other. After
+a verified link, `setup::finalize::finalize_link_state` promotes `m3_pending.json` to
+`m3_applied.json`; refresh and readiness only read.
+
+The XB3 link reads `build/exefs-patched/m3_state.json` directly, since no upstream
+`prepare_patched_exefs` runs. When the applied document is missing, a verified link seeds it from
+that state document so the mods snapshot does not keep Play disabled after a completed Setup. The
+XB3 `link`/`done` gates also require the recorded lift to match the current patched ExeFS, so a
+stale link is rerun instead of skipped.
+
+## Native link adapter
+
+`launcher-core::setup::native_link` integrates the link as an internal step. The adapter command
+is:
+
+```text
+python <install>/work/adapters/native-linux/<version>/xc2_setup.py \
+  --linux-link --install <install> --jobs N --zig <native-ELF-zig>
+```
+
+`--linux-link` is added by the launcher; it is not a user-facing Setup flag. The adapter:
+
+- is generated from the pinned upstream base and stacked patches; any hash mismatch is a visible
+  `AdapterError::AdapterIncompatible` and no process starts;
+- validates each module PCH against a sidecar stamp (header bytes and mtimes, header template,
+  compiler command), removes only that module's PCH (and `.o` files when declarations changed),
+  builds with `-Xclang -fno-pch-timestamp` plus a cache-busting define, and retries a stale-PCH
+  compile once after rebuilding the affected PCH;
+- computes a schema-2 cache key from the lift hash, compiler identity, CPU, flags, headers,
+  runtime ABI, stub sources, module list and install root, so an IPS change invalidates the object
+  directory;
+- seeds an existing ABI-compatible executable and objects without recompiling, and treats a
+  missing runtime ABI as a named error rather than a fabricated manifest entry.
+
+Capability is checked before any run. `probe_native_link` needs a Linux host, a native ELF Zig
+(the `\x7fELF` magic; a Windows `zig.exe` is refused), all seven
+`build/lift/<module>/module_<module>.cpp` files and a non-empty lift object in the manifest.
+Otherwise the reason is `MissingZig`, `NotElf`, `IncompleteLift` or `ManifestMismatch`. There is no
+fallback to Windows Zig under Wine or Proton; using the Windows toolchain under Proton is a
+separate explicit opt-in.
+
+`run_native_link` captures stdout/stderr into `work/setup.log`, maps the adapter's
+`native compile <done>/<total>` lines to the `link` checklist and reports idle before the run and
+done after success. The other steps stay with `UpstreamPythonSetup`.
+
+### Managed Python environment (package mode)
+
+The release package ships a Windows `tools/python/python.exe`. Native Linux needs a native
+interpreter that can `import capstone, lz4.block, zstandard, nxrecomp`:
+
+- `<install>/work/python-venv` is created with the host `python3 -m venv` (no `sudo`, no
+  `--system-site-packages`, no `--break-system-packages`), and pip installs `capstone`, `lz4` and
+  `zstandard`.
+- `nxrecomp` is not installed from PyPI. The payload's pure-Python package is exposed through
+  `<venv>/nxrecomp-path/nxrecomp` and a `xc2_nxrecomp.pth`. The sibling `games/` directory is
+  linked beside it as `<venv>/nxrecomp-path/games`, because `nxrecomp.config.load_game` reads
+  `nxrecomp-path/games/<id>/config.py`.
+- The venv is reused only when the import expression succeeds, and the links and `.pth` are
+  repaired on every doctor run, so a moved install cannot leave a stale closure.
+- The resolved interpreter is exported as `XC2_PYTHON` to every package-mode child and stored as
+  the pipeline's `python`.
+- Checkout mode keeps the host interpreter and fetches `nxrecomp` during `sources`.
+
+## Orchestrator and step isolation
+
+Every non-`link` step is one `UpstreamPythonSetup` invocation of the same `xc2_setup.py` command
+with `--skip` listing all other upstream steps, including `link`. The engine therefore runs
+exactly one step per child process, which makes cancellation and resume boundaries explicit.
+
+- The upstream step ids are defined once (`UPSTREAM_PACKAGE_STEPS`, `UPSTREAM_CHECKOUT_STEPS` in
+  `setup/mod.rs`), and the `--skip` list is derived from that list. A test parses the pinned
+  `xc2_setup.py` to prove the constants still match.
+- `link` is always `NativeLinuxSetup` and is never dispatched to the upstream engine, which avoids
+  an upstream `step_link` failure when no lift exists in that child.
+- `CommandRunner` is the single process boundary: `SystemRunner` in production (process group,
+  streamed lines, SIGKILL on cancel) and a fake in tests. Cancel is a cooperative token checked
+  before every step and while a child runs.
+- The orchestrator parses the engine's `STEP: <name>...` markers. A non-skipped stage other than
+  the requested id is a structured `UnexpectedStage` error; the raw upstream line stays in the log.
+  A `skipped` row is the expected marker for a `--skip` entry, not an error.
+
+The managed venv exists only under `<install>/work/python-venv`. `cargo test` never provisions it:
+`SetupRunOptions::managed_venv` defaults to `true` in production and is disabled by hermetic tests,
+whose venv unit tests assert only the argv/path plan.
+
+## Shader work
+
+### Static census (XB3)
+
+The upstream shader step validates archive records with zlib only, which drops raw-zstd records and
+does not understand every archive/control layout. `setup::shader_census` is the launcher-owned half
+of the same extraction infrastructure; it spawns no process and edits nothing upstream. It streams
+the player's base `bf3.ard` and every add-on archive the served RomFS root carries, decodes zlib and
+zstd `xbc1` records, walks the group, ARC/Firehawk (`+0x30` code delta or the real `+0xd8` `f0`/`f1`
+distance), `HCPS` pack (`.wishp`), `NDSR`, nested `xbc1` and `cmp\0zlib`/`cmp\0zstd` layouts, and
+writes one hash-sorted `build/shader-cache/census/manifest.tsv` plus `code_*`/`ctrl_*` columns in
+the form `build_cache.py --blocks` reads. A trailing `sources` column names every archive a block
+came from (base first, then DLC in path order). The `NDSR` payload's own index owns its layout, so
+the generic walk never treats its metadata as a contiguous code run.
+
+Order inside the step: upstream walk, then census (reused when every archive's size/mtime and
+`CENSUS_VERSION` match), then translate the census blocks the cache misses through the same
+harness, then move rejected blocks to `unresolved.tsv`, then prefill. The manifest describes
+verified coverage only: every row has a `.spv`. `census.json` records every archive identity and
+the verified/unresolved counts, so adding, removing or replacing a DLC archive invalidates the
+stamp. Identity stays `sha1(code)[..16]`, so a block carried by several archives is staged and
+translated once; a later archive with the same code but a different control record keeps the first
+translation and is listed in `collisions.tsv`. `shaders_pending` treats a missing or stale census,
+or any census block without a `.spv`, as pending work.
+
+A block the harness rejects stays runtime on-demand work; bumping `CENSUS_VERSION` retries it.
+`done` creates `<install>/game/romfs-301`, which the runtime names through `NXRT_FS_ROMFS`.
+
+### Harness resolution and prefill
+
+`setup/shader.rs` picks one effective harness, in order: explicit override,
+`<install>/work/shader-harness/spirv_harness`, then the shared tools root. Only a `\x7fELF` file is
+accepted; a present `.exe` is a hard error, never silently skipped. The patched engine reads
+`XC2_SHADER_HARNESS` and fails with a clear message if the launcher did not set one.
+
+The only Proton fallback is an explicit player choice: the resolver generates
+`<install>/work/shader-harness/umu-harness`, a `#!/bin/sh` wrapper that `exec`s
+`umu-run <spirv_harness.exe> "$@"`. `build_cache.py` still receives a normal `--harness <path>` and
+starts a shell script, not a PE.
+
+The headless prefill that produces the required `build/prefilled` marker uses the same
+`XC2_PROTON_RUNNER` wrapper when a compatibility runner is selected. Both generated wrappers export
+the same `WINEPREFIX=<install>/compatdata/pfx` and `STEAM_COMPAT_DATA_PATH=<install>/compatdata`
+that Play uses; the orchestrator creates the directories and copies a legacy `<install>/prefix`
+once as a backup. Without an explicit runner the prefill logs why and returns a clear error; the
+archive half stays reusable.
+
+### Native archive translation
+
+`setup/archive_shaders.rs` owns the backend-independent shader pipeline and takes the archive path
+explicitly, so `bf2.ard` and `bf3.ard` use the same commands:
+
+1. **Harness.** `toolchain::ensure_harness` reuses an installed harness only when its manifest
+   verifies, otherwise installs the bundled current-source bundle. The bundle's `manifest.json` is
+   the primary identity; a sibling `.sha256` is verified when present. A manifest-less older ELF in
+   the exact version directory is the legacy fallback and uses its executable bytes as the cache
+   identity. The Proton fallback is never used here.
+2. **Archive walk.** `build_cache.py --ard <archive> --cache <install>/shader_cache/spirv
+   --harness <ELF> --work <install>/build/shader-cache --programs <programs.bin> --jobs N
+   --no-val`. The stamp separates two identities. A change to the harness source digest or the
+   translation scripts invalidates every translation, because an existing `.spv` was produced by
+   inputs that no longer exist; the launcher removes the `.spv` files, `results.tsv`, the
+   preload pack, the census `unresolved.tsv` and the preparation before translating again. A
+   change to the archive name, size or mtime alone reuses every translation whose code hash is
+   still present and refreshes append-only with `--refresh`. A `.spv` without a `results.tsv` row
+   is an orphan: setup deletes and re-runs it, then retries once if a new orphan appears.
+3. **Programs.** When `files.tsv` exists but `programs.bin` does not, `extract_embedded.py
+   --programs-only` regenerates it.
+4. **Reconcile and audit.** Before the census pass, `archive_shaders::repair_translations`
+   reconciles installed translations with the census's validated stage. A translation whose
+   recorded stage disagrees with the census stage is removed; a walk or inbox control record is
+   replaced with the census pair when the same code hash has one, and the stale `.spv`, its
+   `results.tsv` row and the preload pack are dropped so the following translation pass installs it
+   again. A block without a verified census pair is discarded, and a `programs.bin` record that
+   names a removed, missing or wrong-stage shader is dropped. The runtime's stage guard reports such
+   a record as `missing` and skips that draw; the draw path translates an unknown shader on demand.
+   The removal alone does not prove the draw works until the translation is installed again.
+   `audit_translations` runs after the archive and discovery translations, always before the
+   pipeline precompile. Both steps are Xenoblade 3 only; Xenoblade 2 keeps its existing path.
+5. **Discovery.** The native ELF runs headless from its Play working directory with the dump-missing
+   inbox and `NXRT_AUDIO_SINK=paced`, bounded to 120 s and settled 6 s after the last new block or
+   `ds_debug:` line. `run_bounded` kills only that child's process group. A capped pass that named
+   no block is normal when the cache already has the runtime-generated blocks; it passes only when
+   the log has no crash, no `E`/`F` line and a timestamp past 5 s.
+6. **Translate and retype.** `build_cache.py --blocks <missing>` installs the runtime-generated
+   `.spv` rows, then `patch_ds_samplers.py` retypes the stencil-plane samplers. The block run is
+   read from its `--json` stream: an all-`unsupported` rejection set is a harness gap that is
+   logged and tolerated, while `exception`/`invalid`/`timeout`, a missing `done` or a non-zero run
+   without one fails the step.
+7. **Pipeline.** The title executable (`xc2_boot` or `xc3_boot`) runs `--prepare-shaders` and
+   precompiles the pipeline cache, including the key file's recorded program/raster-state pairs. A
+   failure is non-fatal: a crashed attempt is re-audited and retried once with a forced rebuild,
+   then the launcher records `prepare.failure.json` and continues. A timeout is recorded without a
+   retry. See "Pending prewarm" under "Pipeline-key prepare coverage".
+8. **Verify.** `results.tsv` and at least one `.spv` must exist, every `.spv` must have a
+   `results.tsv` row (zero orphans), and `build/prefilled` must exist. Resume uses the same
+   predicate through `archive_shaders::native_shaders_ready` and its `translation_complete`, so an
+   empty, half-written or orphan-bearing cache is never a finished `shaders` step, while a
+   complete translation with a pending optional prewarm is.
+
+The doctor's `shader-prefill` check is backend-aware: on the native target it reports that the ELF
+runs headless directly and does not warn about a missing Proton runner.
+
+### Optional bounded discovery pass
+
+One supplementary scripted headless pass can run between the prefill work and the pipeline
+precompile. It is not the required prefill: it records new pipeline keys ahead of Play, not Setup
+completion.
+
+- **Opt-in.** `XC2_DISCOVERY_SCRIPT` naming an existing file, or
+  `<install>/work/native/discovery.nxs`. With neither, Setup does nothing.
+- **Stamp.** `work/native/discovery/discovery.stamp` holds the last pass signature (script bytes,
+  `save/` tree, executable, build stamp). An unchanged signature skips the pass.
+- **Save copy.** The pass copies `save/` to `work/native/discovery/save` and points
+  `NXRT_FS_SAVE_DIR` at the copy; the real `save/` is only read.
+- **Bound.** The install's own executable runs through the runtime test harness with
+  `NXRT_TEST_WALL_TIMEOUT_S=85`, wrapped in a 90 s `run_bounded`; on expiry it kills only the
+  process group it started. There is no retry loop.
+- **Non-fatal.** A save-copy failure or a failed/timed-out run is logged and the step continues.
+  Only explicit cancellation interrupts.
+
+### Pipeline-key prepare coverage
+
+`[nvn] pipeline_keys` (default `pipeline_keys.bin`, empty disables it) is appended by Play and read
+by Setup and by the next Play's raster seeding. A record names the program's three code hashes and
+the draw's rest state: polygon mode, depth-clamp and depth-neg-one flags.
+
+- **Prepare state.** Next to `programs.bin`, `prepare.state` records the prepare key, counts and
+  `complete: 1`. The key includes `scheme=4`, program count, recorded raster states, key-file
+  digest, GPU, driver, API, pipeline-cache UUID and `[nvn] spirv_salt`. A rerun with the same key
+  and `complete: 1` is skipped. A change to the executable, the salt, the key path, the GPU, the
+  driver, the pipeline-cache UUID or the scheme invalidates the preparation; a Play session that
+  appends programs or keys for the same device is prepared on demand by the runtime and does not
+  block Play. Setup still runs the shaders step while that translation work is queued.
+- **Pending prewarm.** The prewarm is a performance pass, not a readiness requirement. When it
+  exits non-zero, faults in the driver's compiler or exceeds its 300 s bound, the launcher records
+  `prepare.failure.json` with the reason and the inputs it consumed. Readiness then reports
+  `PrecompilePending`: the translated cache is complete and Play is allowed, because `auto_prepare`
+  performs the same pass on launch. The record is valid only for those inputs; changing the
+  executable, key file, program list, salt or cache identity opens a new attempt, a successful pass
+  removes it, and Rebuild Shader Cache discards it with the rest of the cache.
+- **Coverage.** The static program list is extended with key-file pairs that have a vertex and a
+  fragment stage. Each such program's pre-raster part is built at its recorded raster states; its
+  fragment part is built once. Every other program uses the default state. The part count is one
+  fragment part per program plus one pre-raster part per recorded state, never a cross product.
+- **Play seeding.** Play reads the same key file relative to its working directory and joins every
+  recorded raster state to the live set, so the first draw does not learn it and does not queue
+  every program against it. A missing key file seeds nothing.
+- **Neutrality.** Seeding changes only which parts are built ahead. A part's key is still its exact
+  module, layout and raster flags, so output and cache validity do not depend on the seed. Pacing
+  keys are scheduling only.
+
+## Game input normalization
+
+The launcher's `.nup` import and the upstream engine disagree about dump roots. The launcher
+extracts to `nup_dump/base/exefs`, `nup_dump/updates/<version>/` and `nup_dump/dlc/<id>/`
+(`setup/dump.rs`, `setup/nup_session.rs`). Upstream `step_ingest` reads `--dump` as an ExeFS folder
+itself or a folder holding `exefs/`; it does not look at `base/exefs`.
+
+`setup::upstream_dump_arg(root)` returns `root/base` when `root/base/exefs` or `root/base/main`
+exists, and `root` otherwise. `UpstreamPythonSetup::invocation` uses it for the dump argument; the
+native doctor still receives the original root and accepts both shapes. No file is moved. The
+parent folder stays visible: `find_romfs` and `find_ns2_upgrade_romfs` check the dump, its parent
+and sibling `romfs`, and `link_dlc` checks the hint, its parent and sibling `dlc`, so `updates/`
+and `dlc/` beside `base/` are found.
+
+### Reusing the installed input
+
+Once ingest has run, the installation owns `exefs/` and `romfs/`. On every start, game switch and
+Refresh the launcher derives the input it already carries instead of asking for the game folder
+again:
+
+| State | Meaning |
+|---|---|
+| valid imported | the install's ExeFS/RomFS, or a retained `dump/`/`nup_dump/base`, passes the same module and archive checks ingest uses |
+| derived only | the ingest evidence and a reusable lift or native link exist; maintenance can still run |
+| needs attention | the root holds a partial installation; Setup asks for the game folder again with the exact reason |
+| new needs input | nothing usable is installed |
+
+The derived path is passed to the same pipeline, so the doctor and ingest steps still prove the
+identity and Build ID. Nothing is copied or re-imported; a manual import is only needed when the
+installation does not carry valid input. The rest of the launcher's input normalization is
+unchanged.
+
+## Native-host adapter patch
+
+`native-host.patch` is stacked on the Python-resolved copy and makes the pinned engine usable on a
+native Linux host without changing its compilation work or its Windows path:
+
+- `junction()` creates a directory symlink instead of `cmd /c mklink /J`. Ingest and `done` rely on
+  this.
+- `_redact_home()` writes `~` instead of `%USERPROFILE%` on Linux; it rewrites log text only.
+- The package doctor does not execute the Windows Zig or `llvm-cxxfilt.exe`; the effective
+  compiler is the launcher's native ELF Zig, and the log says `spirv-val not required in package
+  mode` because `step_shaders_package` passes `--no-val`.
+- The patched engine prefers a native ELF `XC2_PYTHON` and uses the bundled `python.exe` only on
+  Windows.
+
+## Optional translation stage
+
+`xc2_setup.py` does not know about UNBURGER. The launcher adds one optional stage between `ingest`
+and `lift`:
+
+```text
+package:  doctor → ingest → translation → lift → link → shaders → done
+checkout: doctor → sources → runtime → ingest → translation → lift → link → done
+```
+
+`pipeline_steps(mode, translation)` encodes this order and makes `lift` require `translation`. The
+stage is implemented by `launcher-unburger::UnburgerProvider`:
+
+1. Read `exefs/main` and its NSO0 Build ID.
+2. Select and download the newest compatible Switch 2 release (selection rules in
+   [`UNBURGER.md`](UNBURGER.md)).
+3. Validate archive name, `romfs/ub` layout, IPS framing, Build ID and SHA-256.
+4. Import the archive into `mods/UNBURGER`, preserving its layout.
+5. Enable it in `[mods] order` and set `[system] language = Japanese`, recording the previous
+   value.
+6. Validate the IPS against the Build ID again.
+7. Run upstream `tools/mods/exefs_patch.py --exefs … --mods … --out build/exefs-patched --ini …`.
+
+Lift then consumes `build/exefs-patched`; the vanilla `exefs/` directory is only read. The IPS
+applier is not reimplemented in Rust. If a translation was selected but no hook was supplied,
+Setup fails the `translation` step with `TranslationUnavailable` instead of skipping it.
+
+## Two-game library
+
+`launcher_core::game` owns the shared profile facts (`GameKind`, `GameProfile`, `NupLayout`,
+UNBURGER metadata). Selecting a profile replaces the whole context: install root, Setup inputs,
+manifests, config, mods, saves, logs, shader cache and remembered backend. A root recorded for one
+game is refused for the other, so the XC2 folder cannot silently become the XC3 folder.
+
+Both titles have a native Setup path:
+
+- XC2 uses `BaseDir` NUP layout, `xc2_boot`, the shared runtime with `NXRT_FS_ROMFS` at
+  `game/romfs-301`, and the native ELF target in `runtime-native/targets/xc2ns2/`.
+- XC3 uses `Switch2Dlc` layout, `xc3_boot`, its own ingest and RomFS resolution, the retail launch
+  set (`XC2_301_BOOTPARAM`, `XC2_301_VAMM`), the Japanese language slot and `NXRT_AOC_DIR`. It links
+  through `runtime-native/targets/xc3ns2/native/build_native_boot.sh`.
+
+The `.nup` flow identifies the package from its title table and base `main` NSO0 Build ID before
+extraction. A package that belongs to the other game prompts to switch profile and extracts into
+that game's own root only after the switch.
+
+## Setup page contract
+
+The Setup page is ordered so every choice appears before the execution controls. Numbering is
+computed from the visible sections, so a hidden section leaves no gap:
+
+1. **Installation location**: folder, explicit-consent state, free space, existing-install import.
+2. **Game source**: `.nup` package or dump folder; separate ExeFS+RomFS are under Advanced.
+3. **Execution backend**: a prominent native/Proton choice with compile target and link step.
+   Choosing a backend only selects the target; it does not require the executable yet and never
+   falls back to the other backend.
+4. **Game version and components**: detected version, updates, DLC, compatibility.
+5. **Translation and voice**: UNBURGER Re-translation Mod selected by default (latest compatible
+   release), with Original game as an explicit reversible choice; release selection, the English
+   Voice Subtitles pack and the automatic Japanese language slot.
+6. **Proton/compatibility**: only when the Proton backend is selected. Automatic newest compatible
+   GE-Proton, an installed runner or an external read-only runner; download controls live here.
+   On the native backend this section and the Proton/UMU surface are hidden, not disabled.
+7. **Advanced**: collapsed by default; standard vs source build, ExeFS/RomFS, native link, ordered
+   checklist.
+8. **Installation summary**: every frozen choice, IPS-before-Lift and same-run voice install.
+9. **Setup execution**: Start/Pause/Cancel/Resume, stage progress and an expandable log.
+
+Pressing Start captures an immutable `SetupPlan` (source, translation, voice, language, Proton,
+mode). While the request runs, the GUI refuses changes to those controls; the player must
+Pause/Cancel and re-plan. The default plan selects the Re-translation Mod, so the voice pack and
+Japanese slot are on by default; selecting Original game restores the previously recorded language.
+Unchecking Voice does not deselect the mod. Voice alone is valid with the original game. The hook
+installs the mod (IPS before Lift) and the voice JSON in the same run; failures are reported, never
+skipped.
+
+The backend choice is also visible outside Setup: Overview shows the selected target, Compatibility
+shows the selected backend's own capability report and the same readiness checks Play and Setup
+read, and Play reads the same single `selected_backend` state. The Proton runner tables and the
+Windows host-Zig link capability appear only for the Proton target; the native ELF target reports
+its own capability instead of a Zig requirement. The compile target stays on screen even when
+Proton controls are hidden.

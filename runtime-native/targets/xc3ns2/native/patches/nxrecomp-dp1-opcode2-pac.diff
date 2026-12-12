@@ -1,0 +1,11 @@
+--- a/nxrecomp/lift/a64.py
++++ b/nxrecomp/lift/a64.py
+@@ -565,6 +565,8 @@
+                         return SET(rd, sf, '(%s)%s >> %s' % ('int64_t' if sf else 'int32_t', a, amt))
+                     return SET(rd, sf, 'ror%d(%s, %s)' % (size, a, amt))
+                 raise Unimpl('dp2')
++            if bits(w, 20, 16) != 0:                     # opcode2 1: PACIB / AUTIB / XPACI ... Xd (register forms), lifted by tier 2
++                raise Unimpl('dp1 opcode2 %d' % bits(w, 20, 16))
+             a = R(rn, sf)
+             if opcode == 0:
+                 return SET(rd, sf, 'rbit%d(%s)' % (size, a))

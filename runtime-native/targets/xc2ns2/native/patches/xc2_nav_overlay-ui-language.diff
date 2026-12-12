@@ -1,0 +1,135 @@
+--- a/xc2_nav_overlay.cpp
++++ b/xc2_nav_overlay.cpp
+@@ -19,6 +19,7 @@
+ #include "nxrt/log.h"
+ #include "nxrt/memory.h"
+ #include "nxrt/services.h"
++#include "nxrt/ui_language.h"
+ 
+ namespace xc2::nav {
+ namespace {
+@@ -1745,31 +1746,31 @@
+     "Cofre",
+ };
+ 
+-// The language the game itself runs in, resolved the way the runtime resolves it: [system] language, else the player's
+-// pick in controls.ini [tweaks] language, else the Windows display language, then the nearest sibling the title ships.
+-// Reading [xc2] voice_lang here was wrong twice over: it is the *voice* language, and it is only consulted when
+-// [system] language is "auto" - the default - so a Chinese UI with English voices drew "Skip Travel" in English
+-// (reported 2026-11-29). Languages the title does not ship fall back to English.
++// The language of this overlay's own interface chrome only: banner labels, key hints, F3 toasts, and the F4 picker's
++// title, buttons and placeholder. It is *not* the language of the game's text: map, sub-area, landmark, NPC and chest
++// names come from the game's BDAT tables and stay in the game language.
++// nxrt::ui::language() is the runtime interface language - controls.ini [fps] menu_lang (the F1 overlay setting), else
++// the host locale. It is independent of the [system] language slot that selects game resources, which UNBURGER requires
++// to stay Japanese; keying our chrome off profile().language is what drew Japanese buttons under correctly translated
++// English game names. Resolved on every call so an F1 menu-language change applies live; the tables are static, so this
++// is a pointer switch, not an allocation.
+ const NavStrings& nav_strings() {
+-    static const NavStrings s = []() -> NavStrings {
+-        using L = nxrt::services::Language;
+-        switch (nxrt::services::profile().language) {
+-        case L::Japanese: return kNavJa;
+-        case L::SimplifiedChinese: return kNavZhHans;
+-        case L::TraditionalChinese:
+-        case L::Chinese:
+-        case L::Taiwanese: return kNavZhHant;
+-        case L::Korean: return kNavKo;
+-        case L::French:
+-        case L::CanadianFrench: return kNavFr;
+-        case L::German: return kNavDe;
+-        case L::Italian: return kNavIt;
+-        case L::Spanish:
+-        case L::LatinAmericanSpanish: return kNavEs;
+-        default: return kNavEn;
+-        }
+-    }();
+-    return s;
++    using L = nxrt::services::Language;
++    switch (nxrt::ui::language()) {
++    case L::Japanese: return kNavJa;
++    case L::SimplifiedChinese: return kNavZhHans;
++    case L::TraditionalChinese:
++    case L::Chinese:
++    case L::Taiwanese: return kNavZhHant;
++    case L::Korean: return kNavKo;
++    case L::French:
++    case L::CanadianFrench: return kNavFr;
++    case L::German: return kNavDe;
++    case L::Italian: return kNavIt;
++    case L::Spanish:
++    case L::LatinAmericanSpanish: return kNavEs;
++    default: return kNavEn;
++    }
+ }
+ 
+ uint32_t resolve_ribbon_color(MarkerKind kind, bool is_custom_chest) {
+@@ -1802,6 +1803,15 @@
+             : (scheme == 1) ? S.toast_color_crimson
+             : (scheme == 2) ? S.toast_color_auto
+                             : S.toast_color_cyan;
++        // English follows the translation in effect: the ribbon colour toast carries that
++        // translation's name for the Aegis (Heaven's Holy Grail Resonance / Azure Sky Cyan).
++        // Other interface languages keep their own term, and the game's own text (landmarks,
++        // items) never passes through here.
++        const nxrt::services::Language lang = nxrt::ui::language();
++        if (lang == nxrt::services::Language::AmericanEnglish || lang == nxrt::services::Language::BritishEnglish) {
++            if (scheme == 0) msg = nxrt::ui::term_en("xc2.nav.ribbon_aegis", msg);
++            else if (scheme == 3) msg = nxrt::ui::term_en("xc2.nav.ribbon_cyan", msg);
++        }
+     } else {
+         msg = (mode == 2) ? S.toast_full : (mode == 1) ? S.toast_beacon : S.toast_off;
+     }
+@@ -2371,24 +2380,36 @@
+     }
+ }
+ 
++namespace {
++
++// The F4 picker's own chrome (title, buttons, search placeholder, footer) in the runtime interface language. Used when
++// the callbacks are built and again by the overlay through PickerCallbacks::refresh_strings before every draw, so an
++// F1 menu-language change reaches an already-built (or open) picker without a restart. The picker's *items* are game
++// data - landmark / NPC / chest names - and never pass through here.
++void fill_picker_strings(const NavStrings& S, nxrt::gfx::PickerStrings& out) {
++    out.title = S.picker_title;
++    out.active_pin_prefix = S.picker_pin_prefix;
++    out.clear_pin_btn = S.picker_clear_pin;
++    out.search_hint = S.picker_search_hint;
++    out.tab_all = S.picker_tab_all;
++    out.tab_landmarks = S.picker_tab_landmarks;
++    out.tab_npcs = S.picker_tab_npcs;
++    out.tab_chests = S.picker_tab_chests;
++    out.tab_switch_hint = S.picker_tab_hint;
++    out.hide_opened_chests = S.picker_hide_opened;
++    out.status_unopened = S.picker_status_unopened;
++    out.status_opened = S.picker_status_opened;
++    out.status_unknown = S.picker_status_unknown;
++    out.empty_list = S.picker_empty;
++    out.footer_hint = S.picker_footer;
++}
++
++}  // namespace
++
+ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
+     nxrt::gfx::PickerCallbacks cb;
+-    const NavStrings& S = nav_strings();
+-    cb.strings.title = S.picker_title;
+-    cb.strings.active_pin_prefix = S.picker_pin_prefix;
+-    cb.strings.clear_pin_btn = S.picker_clear_pin;
+-    cb.strings.search_hint = S.picker_search_hint;
+-    cb.strings.tab_all = S.picker_tab_all;
+-    cb.strings.tab_landmarks = S.picker_tab_landmarks;
+-    cb.strings.tab_npcs = S.picker_tab_npcs;
+-    cb.strings.tab_chests = S.picker_tab_chests;
+-    cb.strings.tab_switch_hint = S.picker_tab_hint;
+-    cb.strings.hide_opened_chests = S.picker_hide_opened;
+-    cb.strings.status_unopened = S.picker_status_unopened;
+-    cb.strings.status_opened = S.picker_status_opened;
+-    cb.strings.status_unknown = S.picker_status_unknown;
+-    cb.strings.empty_list = S.picker_empty;
+-    cb.strings.footer_hint = S.picker_footer;
++    fill_picker_strings(nav_strings(), cb.strings);
++    cb.refresh_strings = [](nxrt::gfx::PickerStrings& out) { fill_picker_strings(nav_strings(), out); };
+ 
+     cb.query = [](std::vector<nxrt::gfx::PickerItem>& out_items, bool& out_has_pin, std::string& out_pin_name) {
+         out_items.clear();

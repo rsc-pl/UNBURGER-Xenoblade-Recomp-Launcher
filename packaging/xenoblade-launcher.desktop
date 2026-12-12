@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Xenoblade Recomp Launcher
+GenericName=Game Launcher
+Comment=Set up and play the Xenoblade recompilations with the native Linux runtime
+Exec=xenoblade-launcher
+Icon=xenoblade-launcher
+Terminal=false
+Categories=Game;Utility;
+Keywords=xenoblade;launcher;recomp;
+StartupNotify=true

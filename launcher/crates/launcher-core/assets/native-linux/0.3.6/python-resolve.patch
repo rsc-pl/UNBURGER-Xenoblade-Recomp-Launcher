@@ -1,0 +1,63 @@
+--- a/xc2_setup.py
++++ b/xc2_setup.py
+@@ -697,18 +697,29 @@
+ PYTHON_EXE = None
+ 
+ 
++def _is_native_executable(path):
++    """True only for an ELF executable: a native Linux interpreter, never the bundled Windows python.exe."""
++    try:
++        with open(path, "rb") as f:
++            return f.read(4) == b"\x7fELF"
++    except OSError:
++        return False
++
++
+ def resolve_python(payload):
+-    """The interpreter to spawn the package's own scripts with: the one that exists now, not the one we started from.
++    """The interpreter to spawn the package's own scripts with: a native one on Linux, never a Windows PE.
+ 
+-    Order: <payload>/tools/python/python.exe (what a package ships and where the migration just put it), then
+-    XC2_PYTHON if it still resolves (the launcher and new-test-install.ps1 export it), then sys.executable.
++    Order: XC2_PYTHON when it names a runnable interpreter (the launcher exports its managed venv), then
++    <payload>/tools/python/python.exe only on Windows (what a package ships), then sys.executable. On a native
++    Linux host the bundled python.exe is a PE file that cannot be executed; returning it is exactly the
++    Permission denied this function used to cause.
+     """
+-    cand = Path(payload) / "tools" / "python" / "python.exe"
+-    if cand.is_file():
+-        return cand
+     env = os.environ.get("XC2_PYTHON", "")
+-    if env and Path(env).is_file():
++    if env and Path(env).is_file() and (os.name == "nt" or _is_native_executable(env)):
+         return Path(env)
++    cand = Path(payload) / "tools" / "python" / "python.exe"
++    if os.name == "nt" and cand.is_file():
++        return cand
+     return Path(sys.executable)
+ 
+ 
+@@ -3007,15 +3018,19 @@
+         return restart_from_payload(repo, sys.argv[1:])
+     r.log("layout  %s" % repo)
+     PYTHON_EXE = resolve_python(repo)
+-    if (repo / "tools" / "python" / "python.exe").is_file():
+-        # The launcher exports <root>/tools/python/python.exe on every start, so an install that was migrated by an
+-        # earlier run still hands this process a dead path. Children inherit the variable; point it at the real one.
+-        os.environ["XC2_PYTHON"] = str(PYTHON_EXE)
++    # Always export the interpreter that actually exists: on Linux the launcher's managed venv (never the bundled
++    # python.exe), on Windows the package's own interpreter. Children inherit the variable, so step_lift_package and
++    # step_shaders_package cannot fall back to a PE file after a migration.
++    os.environ["XC2_PYTHON"] = str(PYTHON_EXE)
+ 
+     # Two shapes of the same tree. A package carries runtime/xc2_rt.dll and tools/{python,build/zig}, so nothing is
+     # built here and no toolchain has to exist; a checkout builds the runtime with cmake and clang-cl.
+     tools = package_tools(repo)
+     if tools:
++        if os.name != "nt" and PYTHON_EXE.is_file():
++            # package_tools() only knows the bundled Windows python.exe. A native host must run the launcher's
++            # managed venv for every child (doctor/lift/shaders), never the PE that cannot be executed.
++            tools = (PYTHON_EXE, tools[1], tools[2])
+         r.log("mode    package: the runtime and the compilers travel with it")
+         steps = [
+             ("doctor", lambda: step_doctor_package(r, repo, tools)),

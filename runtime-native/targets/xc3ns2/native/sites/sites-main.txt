@@ -1,0 +1,19 @@
+# XC3 3.0.0 (Switch 2 Edition) main: sitios de enganche usados por src/xc3_boot.cpp / sondas.
+entryhook 7100f71320   # cola de mensajes de tutoriales: procesa entradas (tipos 1, 2, 4, 5, 8)
+entryhook 7100f71900   # tipo 1
+entryhook 7100f71a00   # tipo 2: crea el objeto en +0x100
+entryhook 7100f71b60   # tipo 8: usa el objeto de +0x100 (nulo -> cuelgue)
+entryhook 7100fa36e0   # spinlock del juego: espera que cede el procesador (xc3_fixes.cpp)
+
+# Scene management (games/xc3ns2/xc3ns2_game.cpp) and play mode's single frame boundary.
+# Every word is checked at install time against games/xc3ns2/xc3ns2_scene_sites.h; a mismatching
+# ExeFS installs nothing. Verified on main Build ID D93B70BCB9347C11C815F29B6F18BDA0C4ACBEF1
+# (patched ExeFS).
+entryhook 710148d400   # per-frame loop body: play mode GamePlay::frame_update
+inline 7100fec414      # pin the primary scene size during target creation
+inline 7100fed068      # clear the timing feedback that re-evaluates dynamic resolution
+inline 7100fed098      # per-frame scene size / rebuild stage machine
+inline 7100fed180      # alternate resize: keep the pinned size and 1.0 shader ratios
+entryhook 7101079770   # scene-size writer answer
+inline 71010749ac      # allocate the reconstruction output when its size changes
+entryhook 710107a170   # use the same full-size effects for allocation and drawing

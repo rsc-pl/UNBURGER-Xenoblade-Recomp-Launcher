@@ -1,0 +1,2 @@
+id	stage	code_off	code_size	ctrl_off	ctrl_size	program_start	program_bytes	const_off	const_size	code_sha1_16	code_file	ctrl_file
+4188442577fa77f2	compute	0	16	0	216	0	16	0	0	4188442577fa77f2	code.bin	ctrl.bin

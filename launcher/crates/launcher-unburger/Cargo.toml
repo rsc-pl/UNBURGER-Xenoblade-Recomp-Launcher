@@ -1,0 +1,22 @@
+[package]
+name = "launcher-unburger"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "First-class Xenoblade UNBURGER provider for the Xenoblade Recomp Launcher: official release discovery, safe archive validation, mod-system import and IPS-before-lift planning."
+
+[dependencies]
+launcher-core = { path = "../launcher-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+
+[lib]
+name = "launcher_unburger"
+path = "src/lib.rs"
+
+[features]
+# Real official UNBURGER/GitHub release archives for the external acceptance suite.
+external-archive = []

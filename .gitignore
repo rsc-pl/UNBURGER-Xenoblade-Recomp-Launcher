@@ -1,0 +1,30 @@
+# Build output
+/target/
+/launcher/target/
+/runtime-native/build/
+/shader-harness/build/
+/shader-harness/**/bin/
+/shader-harness/**/obj/
+/shader-harness/**/TestResults/
+/dist/
+/out/
+
+# Generated packaging output
+/AppDir/
+/*.AppImage
+/*.AppImage.zsync
+
+# Private workspace
+/.local/
+
+# Local tool state
+*.log
+nxrt.log
+nxrt.log.prev
+*.tmp
+*.swp
+.DS_Store
+.vscode/
+.idea/
+__pycache__/
+*.pyc

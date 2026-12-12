@@ -1,0 +1,124 @@
+[
+  {
+    "tag_name": "V0.9.4",
+    "name": "V0.9.4",
+    "published_at": "2026-12-04T01:35:57Z",
+    "body": "## **V0.9.4 (04.12.26)**\r\n\r\nWhile working on the project's documentation, I discovered some additional translation inaccuracies, inconsistencies and terminology that had not been fully synchronized across the game. This update addresses those issues and includes the following changes:\r\n\r\n- Corrected numerous translation inaccuracies and restored missing nuances in the main story, Bonding Talks, Blade Quests and side quests.\r\n- Restored omitted information from the Japanese script.\r\n- Improved consistency in character names, titles, geographical names, item names and other terminology.\r\n- Improved the consistency of religious and lore-related terminology.\r\n- Corrected inconsistencies between the main story and Iira.\r\n- Fixed additional typos, grammatical errors and awkward phrasing.\r\n\r\nAll applicable corrections have been made to both the Nintendo Switch and Nintendo Switch 2 versions.\r\n\r\n#### Extensive Translation Documentation\r\nOne of the biggest additions accompanying this update is the release of extensive documentation dedicated to the original Japanese version of Xenoblade 2 and the changes made throughout the project. What began as an effort to document restored names and terminology has grown into a comprehensive examination of the game's writing, characters, world, cultural influences and the differences between the Japanese script and its Western localization.\r\n\r\nThe documentation covers the main story, Iira - The Golden Country, Blade Quests, Bonding Talks, field dialogue and selected side quests. It includes detailed character profiles, analyses of relationships and forms of address, individual speech patterns, Japanese humor and wordplay, as well as the origins and meanings of character names, locations, organizations, weapons and attack names. Separate articles explore the game's religious and philosophical themes, its extensive use of Christian, Jewish and Buddhist symbolism, the nature of Blades, the significance of memory and identity, and the connections to earlier Xenoblade and Xenosaga games.\r\n\r\nThroughout the documentation, the original Japanese text, official English localization and UNBURGER translation are presented side by side, accompanied by explanations of linguistic nuances, cultural references, changes in characterization, omitted information and differences in meaning. Rather than presenting a simple catalogue of translation changes, the articles examine the surrounding dialogue and narrative context, often connecting details from different parts of the game that might otherwise go unnoticed.\r\n\r\nThe research and preparation of this documentation also served as an extensive additional review of the translation itself. It helped identify and correct overlooked inconsistencies, missing nuances, terminology issues and other errors, further improving the patch.\r\n\r\nIt is intended both for players interested in understanding the reasons behind the translation choices and for anyone who wants to explore the original writing of Xenoblade 2 in greater depth. Even those already familiar with the Japanese version may find interesting connections, linguistic details and cultural references that are easy to overlook during a normal playthrough.\r\n\r\n[Read the full translation documentation](https://github.com/rsc-pl/Xenoblade-2-Unburger/blob/master/docs/ALST_AND_ITS_NATIONS.md)\r\n\r\nPlease note that the documentation contains extensive spoilers for both the main game and Iira - The Golden Country.\r\n\r\n#### Subtitles for Previously Unsubtitled Voice Lines (XC2 NS2 Recomp Only)\r\nXenoblade 2 contains thousands of voiced lines that were never accompanied by subtitles in the original game. These include battle cries, Arts and Special attack calls, post-battle conversations, exploration dialogue, interactions between Drivers and Blades, and various situational remarks.\r\n\r\nThanks to the custom voice subtitle support developed for XC2 NS2 Recomp, these lines can now be displayed as subtitles during gameplay.\r\n\r\nA complete UNBURGER English translation of these voice lines directly from the Japanese dialogue, following the same translation principles, terminology and character names as the main patch.",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "x2-wiki-local-companion-userscript-v1.0.0.zip",
+        "size": 2775813,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/x2-wiki-local-companion-userscript-v1.0.0.zip",
+        "content_type": "application/zip"
+      },
+      {
+        "name": "Xenoblade-2-Unburger-Switch1-0-9-4.zip",
+        "size": 4386180,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Unburger-Switch1-0-9-4.zip",
+        "content_type": "application/zip"
+      },
+      {
+        "name": "Xenoblade-2-Unburger-Switch2-0-9-4.zip",
+        "size": 3945406,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Unburger-Switch2-0-9-4.zip",
+        "content_type": "application/zip"
+      },
+      {
+        "name": "Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip",
+        "size": 387869,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip",
+        "content_type": "application/zip"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.9.3",
+    "name": "v0.9.3",
+    "published_at": "2026-11-26T20:06:59Z",
+    "body": "Switch 1 / Switch 2:\r\n\r\n- Fixed several instances where text was cut-off in the menu\r\n- Standardized item names\r\n- Fixed cut-off text in selection windows ",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "Xenoblade-2-Unburger-Switch1-0-9-3.zip",
+        "size": 4385863,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/v0.9.3/Xenoblade-2-Unburger-Switch1-0-9-3.zip",
+        "content_type": "application/zip"
+      },
+      {
+        "name": "Xenoblade-2-Unburger-Switch2-0-9-3.zip",
+        "size": 3945166,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/v0.9.3/Xenoblade-2-Unburger-Switch2-0-9-3.zip",
+        "content_type": "application/zip"
+      }
+    ]
+  },
+  {
+    "tag_name": "V0.9.2",
+    "name": "V0.9.2 - Switch 2 Compability Release",
+    "published_at": "2026-11-12T00:01:52Z",
+    "body": "##   Xenoblade 2 (SW2 Version) \r\n\r\n**Around 98% of the game's scripts are almost identical to the Switch 1 version, so the existing translations could be carried over directly. All newly added dialogue, item names, attack names, and other new text have been translated from scratch using the Japanese script, rather than relying on the official English localization.**\r\n\r\nThe technical side, however, was considerably more complicated.\r\n\r\nThe western Switch 1 release didn't include Japanese, which left an unused language slot that made replacing BDAT files through LayeredFS relatively straightforward. The Switch 2 Edition includes Japanese from the start, and the game prioritizes the BDAT files stored inside its own archives. Simply placing translated files in the Japanese language folder no longer works.\r\n\r\nGetting around this required reverse-engineering the game's file-loading routines and developing an IPS patch that redirects Japanese BDAT requests to a separate folder in LayeredFS. If a replacement file isn't present, the game falls back to its original data.\r\n\r\nThe downside is that this modification is tied to the game's executable, meaning future updates will require a corresponding IPS patch. Unlike the Switch 1 version, the translation files alone aren't enough. But there's also a positive side - the game includes a Japanese video for the ending cutscene, which was missing from the Western version of Switch 1. Because of this, you don't need to copy it separately into the patch folder.\r\n\r\n**Switch 2 emulation is also still highly experimental, so I haven't been able to test every part of the game. I've tested the patch as extensively as the current emulators allow, though, and everything I've been able to check has worked as intended.**\r\n\r\n**BEFORE STARTING THE GAME, SET THE LANGUAGE TO JAPANESE IN THE EMULATOR'S GAME SETTINGS. On the Switch 2, you'll likely need to set the console language to Japanese for the game to launch in that language, since there's no CFW available yet. In the future, I\u2019ll consider forcing this via a patch in the game\u2019s executable file.**\r\n\r\n##  Xenoblade 2 (SW1 Version) \r\n\r\n - a few revised monster names, a few very minor changes to the translation",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "x2-wiki-local-companion-userscript-v1.0.0.zip",
+        "size": 2775813,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.2/x2-wiki-local-companion-userscript-v1.0.0.zip",
+        "content_type": "application/zip"
+      },
+      {
+        "name": "Xenoblade-2-Unburger-0-9-2.zip",
+        "size": 4387253,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.2/Xenoblade-2-Unburger-0-9-2.zip",
+        "content_type": "application/zip"
+      },
+      {
+        "name": "Xenoblade-2-Unburger-Switch2-0-9-2.zip",
+        "size": 3945936,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.2/Xenoblade-2-Unburger-Switch2-0-9-2.zip",
+        "content_type": "application/zip"
+      }
+    ]
+  },
+  {
+    "tag_name": "0.9.1",
+    "name": "V0.9.1",
+    "published_at": "2026-11-08T08:58:15Z",
+    "body": "V0.9.1\r\n- Fixed a few minor grammatical errors\r\n- Fixed a few typos and line breaks",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "Xenoblade-2-Unburger-0-9-1.zip",
+        "size": 4344137,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/0.9.1/Xenoblade-2-Unburger-0-9-1.zip",
+        "content_type": "application/zip"
+      }
+    ]
+  },
+  {
+    "tag_name": "0.9.0",
+    "name": "V0.9.0",
+    "published_at": "2026-09-18T11:23:45Z",
+    "body": "# Patch 0.9.0 \u2014 Changelog\r\n\r\nPatch 0.9.0 is one of the largest updates so far, with corrections and improvements throughout the game.\r\n\r\n- Further revisions were made across the main story, Blade quests, regular and mini quests, DLC content, Bonding Talks, inn scenes, field dialogue and other side content. Lines that changed or obscured the original meaning were corrected, missing details were restored, additions that were not present in Japanese were removed, and awkward wording was cleaned up where needed.\r\n- A large number of localized names that were still present have been restored to the names used in Japanese, including character and NPC names, enemy names, weapon names, attacks, skills, locations and other proper names. Enemy naming in particular received a broad cleanup, removing many invented localization names that were still left in the patch.\r\n- Battle and system text received another major cleanup as well. This includes skill and Art names, status effects, effect descriptions and other gameplay text that was inconsistent, unclear or mechanically inaccurate. Several descriptions that gave the wrong condition, omitted part of an effect or used the wrong system terminology have been corrected.\r\n- Tutorials were also revised where their explanations were inaccurate, incomplete or based on older wording, including Challenge Battle tutorials that still used outdated text.\r\n- Nopon dialogue was cleaned up further to remove localization-only speech gimmicks. Invented forms such as Grampypon, Unclepon, biggipon/littlepon, brotherpon/sisterpon and similar -pon forms were removed where they do not exist in Japanese, along with forced broken English, automatic third-person self-reference and generic 'friends' added by the localization. Actual Nopon speech habits from the Japanese text are still preserved.\r\n- Terminology was made more consistent throughout the game, including Divine Beast, Assist Core, Down/Rising, Blade Resonance and related battle terms. Foreign words that are deliberately foreign in Japanese are kept where appropriate instead of being replaced with unrelated English names.\r\n- Text wrapping and compact UI labels were also adjusted where necessary so the corrected text fits the interface without changing the full terminology used elsewhere.\r\n\r\n## Notable name changes\r\n\r\nA large number of NPC, enemy, weapon, attack and skill names were changed throughout the game. Listing all of them here would make the changelog unnecessarily long, so the tables below only show some of the more notable character and location changes.\r\n\r\n### Main story characters\r\n\r\n| Japanese | Before | Current |\r\n|---|---|---|\r\n| \u30de\u30eb\u30d9\u30fc\u30cb | Marveni | Malbeni |\r\n| \u30e6\u30fc\u30b4 | Hugo | Yuugo |\r\n\r\n### Regions and places\r\n\r\n| Japanese | Before | Current |\r\n|---|---|---|\r\n| \u7b2c\u4e03\u5916\u90ed\u30a8\u30a2\u30dd\u30fc\u30c8 | 7th Perimeter Skyport | 7th Outer Perimeter Airport |\r\n| \u53e4\u4ee3\u90fd\u5e02\u30e6\u30fc\u30c7\u30a3\u30ad\u30a6\u30e0 | Lost Capital Judicium | Ancient City Judicium |\r\n| \u30c0\u30ca\u7802\u6f20 | Dannagh Desert | Dana Desert |\r\n| \u30a8\u30eb\u30d4\u30b9\u5927\u7a7a\u6d1e | Elpys Great Hall | Elpis Great Cavern |\r\n| \u30a8\u30eb\u30d4\u30b9\u970a\u6d1e | Spirit Crucible Elpys | Elpis Spirit Cavern |\r\n| \u5fd8\u308c\u3089\u308c\u305f\u5730 | Forgotten Waste | Forgotten Land |\r\n| \u30d5\u30a9\u30f3\u30b9\u30fb\u30de\u30a4\u30e0\u5546\u696d\u533a | Commercial District | Fons Maim Commercial District |\r\n| \u30d5\u30a9\u30f3\u30b9\u30fb\u30de\u30a4\u30e0\u5287\u5834\u533a | Entertainment District | Fons Maim Theater District |\r\n| \u30b2\u30f3\u30d6\u5927\u96ea\u539f | Genbu Drifts | Genbu Great Snowfield |\r\n| \u30b4\u30eb\u30c9\u30a2\u5927\u5e73\u539f | Garanti Plain | Goldoa Great Plain |\r\n| \u5927\u6a39\u306e\u5927\u884c\u8def | World Tree Root | Great Tree Passage |\r\n| \u30a2\u30fc\u30b1\u30c7\u30a3\u30a2\u6cd5\u738b\u5e81 | Acedian Holy See | Holy See of Acedia |\r\n| \u30a4\u30fc\u30e9\u53f3\u7ffc \u5ca9\u9aa8\u533a | Bone-rock area on Iira's right wing | Iira Right Wing, Bone-Rock Zone |\r\n| \u4e07\u7269\u306e\u7d42\u7740\u5cf6 | Isle of Terminomni | Island at the End of All Things |\r\n| \u4e09\u5263\u306e\u5b64\u5cf6 | Triedge Isle | Isle of the Three Swords |\r\n| \u8ecd\u5cf6 \u30ea\u30f3\u30c8\u30f4\u30eb\u30e0 | Island Base Lindwurm | Military Island Lindwurm |\r\n| \u30e2\u30eb\u30b9\u306e\u5165\u308a\u6c5f | Cliffs of Mors Inlet | Mors Inlet |\r\n| \u30ce\u30ad\u30eb\u30a2\u68ee\u6797\u533a | Nocclia Woods | Nokirua Forest District |\r\n| \u30e9\u30c0\u30de\u30f3\u30c6\u30a3\u30b9\u3000\u30a8\u30f3\u30c8\u30e9\u30f3\u30b9 | Rhadamanthus Portal | Rhadamanthus Entrance |\r\n| \u30bb\u30a4\u30ea\u30ea\u30aa\u30b9\u5e83\u5834 | Seoris Plaza | Seiririos Plaza |\r\n| \u30b9\u30da\u30eb\u30d3\u30a2\u8ecd\u30c8\u30ea\u30b4\u57fa\u5730 | Torigo Relay Base | Superbian Army Torigo Base |\r\n| \u30c6\u30aa\u30b9\u30a2\u30a6\u30ec\u5c45\u4f4f\u533a | Residential Area | Teos Aure Residential Area |\r\n| \u30a6\u30cb\u30f3\u5cf6 | Isle of Urchon | Unin Island |\r\n| \u30a2\u30e0\u30ec\u30c8\u652f\u67f1 | Amphoret Pillar | Amureto Pillar |\r\n\r\n## Companion wiki userscript\r\n\r\nA separate optional userscript for Tampermonkey and Violentmonkey is also available as an additional download. It replaces localized character names, location names, terminology and other text on many of the most widely used Xenoblade wikis so they match the patch, making those wikis much easier to use while playing.\r\n",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "x2-wiki-local-companion-userscript-v1.0.0.zip",
+        "size": 2775813,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/0.9.0/x2-wiki-local-companion-userscript-v1.0.0.zip",
+        "content_type": "application/zip"
+      },
+      {
+        "name": "Xenoblade-2-Unburger-0-9-0.zip",
+        "size": 4344171,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/0.9.0/Xenoblade-2-Unburger-0-9-0.zip",
+        "content_type": "application/zip"
+      }
+    ]
+  }
+]

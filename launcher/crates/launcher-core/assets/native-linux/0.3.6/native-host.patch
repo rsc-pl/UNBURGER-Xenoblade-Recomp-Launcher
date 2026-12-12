@@ -1,0 +1,592 @@
+--- a/xc2_setup.py
++++ b/xc2_setup.py
+@@ -43,7 +43,11 @@
+ 
+ def _redact_home(text):
+     home = os.path.expanduser("~")
+-    return text.replace(home, "%USERPROFILE%") if home and home in text else text
++    if not home or home not in text:
++        return text
++    # The log is pasted into issues on every host. On Windows the historic placeholder is kept;
++    # a native Linux log must not claim a %USERPROFILE% it never had.
++    return text.replace(home, "%USERPROFILE%" if os.name == "nt" else "~")
+ 
+ 
+ class Runner:
+@@ -887,11 +891,23 @@
+     if rc != 0:
+         return r.end_step("doctor", started, False, "the bundled Python cannot import the lifter (capstone/lz4/zstandard/nxrecomp)")
+     r.log("  python %s" % py)
+-    r.log("  zig    %s (%s)" % (zig, cpu_variant(zig)))
++    if os.name == "nt":
++        r.log("  zig    %s (%s)" % (zig, cpu_variant(zig)))
++    else:
++        # package_tools() names the bundled Windows zig.exe. A native Linux host must not try to
++        # execute it; the launcher's native link uses its own ELF Zig (find_native_zig), which the
++        # launcher doctor reports separately.
++        r.log("  zig    %s (Windows package toolchain; the launcher links with a native Linux Zig)" % zig)
+     r.log("  runtime %s" % lib)
+     val = repo / "tools" / "spirv-val" / "spirv-val.exe"
+     if val.is_file():
+-        r.log("  spirv-val %s (optional; package setup skips per-shader validation)" % val)
++        if os.name == "nt":
++            r.log("  spirv-val %s (optional; package setup skips per-shader validation)" % val)
++        else:
++            # step_shaders_package passes --no-val to build_cache.py, so no spirv-val.exe is
++            # spawned in package mode. Naming a Windows path here would advertise a tool that is
++            # never used.
++            r.log("  spirv-val not required in package mode (build_cache.py runs with --no-val)")
+     return r.end_step("doctor", started, True, "the package carries everything")
+ 
+ 
+@@ -1526,7 +1542,9 @@
+     shown = {}
+     mangled = sorted({name for _, _, name in entries if name.startswith("_Z")})
+     cxxfilt = repo / "tools" / "cxxfilt" / "llvm-cxxfilt.exe"
+-    if mangled and cxxfilt.is_file():
++    if mangled and cxxfilt.is_file() and os.name != "nt":
++        r.log("  guest names: Windows llvm-cxxfilt.exe is not executed on Linux; keeping mangled names")
++    elif mangled and cxxfilt.is_file():
+         try:
+             proc = subprocess.run([str(cxxfilt), "--no-params"], input="\n".join(mangled), capture_output=True,
+                                   text=True, timeout=300)
+@@ -1738,6 +1756,74 @@
+     return None
+ 
+ 
++def _native_pch_tool_signature(zig, flags):
++    """Identity of the exact compiler command that produces a module PCH."""
++    return _sha256_bytes(json.dumps({"zig": sha256_of(zig), "flags": flags}, sort_keys=True).encode("utf-8"))
++
++
++def _native_pch_state(funcs_h, cxx_h, pch_hdr, tool_sig):
++    """Inputs a module PCH must match: header bytes, header mtimes and the compiler command."""
++    return {
++        "version": 1,
++        "funcs": sha256_of(funcs_h),
++        "cxx": sha256_of(cxx_h),
++        "hdr": sha256_of(pch_hdr),
++        "funcs_mtime_ns": funcs_h.stat().st_mtime_ns,
++        "cxx_mtime_ns": cxx_h.stat().st_mtime_ns,
++        "tool": tool_sig,
++    }
++
++
++def _native_pch_stamp_path(pch_dir):
++    return Path(pch_dir) / "nx_pch.h.stamp"
++
++
++def _native_pch_write_stamp(pch_dir, state):
++    stamp = _native_pch_stamp_path(pch_dir)
++    tmp = stamp.with_suffix(".tmp")
++    tmp.write_text(json.dumps(state, sort_keys=True) + "\n", encoding="utf-8")
++    os.replace(tmp, stamp)
++
++
++def native_pch_is_current(pch_out, stamp_path, state):
++    """(usable, content_changed) for one module PCH.
++
++    Zig's global cache is content-addressed and ignores header mtimes. A re-lift that
++    rewrites funcs.h with the same bytes therefore lets the cache serve the *old* PCH with
++    a fresh file mtime; clang still sees the old header mtime recorded inside it and
++    rejects every -include-pch with "funcs.h has been modified since ... mtime changed".
++    The stamp makes validity content-based, and a missing stamp (an older adapter or an
++    interrupted build) is treated as changed so the dependent objects are rebuilt too.
++    """
++    if not pch_out.is_file():
++        return False, True
++    try:
++        previous = json.loads(stamp_path.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return False, True
++    content_changed = (not isinstance(previous, dict)
++                       or previous.get("version") != state["version"]
++                       or previous.get("funcs") != state["funcs"]
++                       or previous.get("cxx") != state["cxx"]
++                       or previous.get("hdr") != state["hdr"]
++                       or previous.get("tool") != state["tool"])
++    if content_changed:
++        return False, True
++    stat = pch_out.stat()
++    if stat.st_size == 0:
++        return False, True
++    # Upstream's mtime rule, extended to cxx.h: a header newer than the PCH invalidates it.
++    if stat.st_mtime_ns < max(state["funcs_mtime_ns"], state["cxx_mtime_ns"]):
++        return False, False
++    return True, False
++
++
++def _native_pch_mtime_error(text):
++    """True for clang's "header modified since the PCH was built" diagnostic."""
++    low = (text or "").lower()
++    return "precompiled header" in low and ("mtime changed" in low or "has been modified since" in low)
++
++
+ def step_link_package(r, repo, install, zig, rtlib, jobs, native_obj=None):
+     started = r.step("link")
+     exe = install / "xc2_boot.exe"
+@@ -1795,6 +1881,39 @@
+         objs.append(o)
+         if not o.is_file() or o.stat().st_mtime < s.stat().st_mtime:
+             todo.append((s, o))
++    if native_obj is not None:
++        # PCH validity is content-based, so it is checked even when no .cpp is newer: a lift
++        # that rewrites funcs.h (and rewrites the module sources with it) must invalidate the
++        # declarations cache. A content change also forces this module's objects to rebuild.
++        pre_cxx = inc / "nxrecomp" / "cxx.h"
++        if pre_cxx.is_file():
++            pre_tool = _native_pch_tool_signature(zig, flags)
++            pre_hdr = '#include <nxrecomp/cxx.h>\n#include "funcs.h"\n'
++            module_sources = collections.defaultdict(list)
++            for s in srcs:
++                module_sources[s.parent.name].append(s)
++            for mod_name, module_srcs in sorted(module_sources.items()):
++                if len([s for s in module_srcs if s.name.startswith("c_")]) < 2:
++                    continue
++                funcs_h = lift / mod_name / "funcs.h"
++                if not funcs_h.is_file():
++                    continue
++                pch_dir = obj / mod_name
++                pch_out = pch_dir / "nx_pch.h.pch"
++                if not pch_out.is_file():
++                    continue
++                pch_dir.mkdir(parents=True, exist_ok=True)
++                pch_hdr = pch_dir / "nx_pch.h"
++                if not pch_hdr.is_file() or pch_hdr.read_text(encoding="utf-8") != pre_hdr:
++                    pch_hdr.write_text(pre_hdr, encoding="utf-8", newline="\n")
++                state = _native_pch_state(funcs_h, pre_cxx, pch_hdr, pre_tool)
++                usable, content_changed = native_pch_is_current(pch_out, _native_pch_stamp_path(pch_dir), state)
++                if usable or not content_changed:
++                    continue
++                for s in module_srcs:
++                    stale = obj / mod_name / (s.stem + ".o")
++                    if not any(item == (s, stale) for item in todo):
++                        todo.append((s, stale))
+     if todo:
+         n = jobs if jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
+         from concurrent.futures import ThreadPoolExecutor, as_completed
+@@ -1805,6 +1924,8 @@
+         shard_counts = collections.Counter(s.parent.name for s, _ in todo if s.name.startswith("c_"))
+         pch_jobs = []
+         pch_map = {}
++        pch_states = {}
++        pch_tool = _native_pch_tool_signature(zig, flags) if native_obj is not None else ""
+         for mod_name, count in sorted(shard_counts.items()):
+             if count < 2:
+                 continue
+@@ -1819,23 +1940,57 @@
+             want_hdr = '#include <nxrecomp/cxx.h>\n#include "funcs.h"\n'
+             if not pch_hdr.is_file() or pch_hdr.read_text(encoding="utf-8") != want_hdr:
+                 pch_hdr.write_text(want_hdr, encoding="utf-8", newline="\n")
+-            deps_mtime = max(funcs_h.stat().st_mtime, cxx_mtime)
+-            if pch_out.is_file() and pch_out.stat().st_mtime >= deps_mtime:
+-                pch_map[mod_name] = pch_out
+-            else:
++            if native_obj is not None:
++                state = _native_pch_state(funcs_h, cxx_h, pch_hdr, pch_tool)
++                usable, content_changed = native_pch_is_current(pch_out, _native_pch_stamp_path(pch_dir), state)
++                if usable:
++                    pch_map[mod_name] = pch_out
++                    continue
++                # Invalidate only this module's PCH and, when the declarations changed, the
++                # objects compiled against them. Never delete the rest of the native cache.
++                pch_out.unlink(missing_ok=True)
++                _native_pch_stamp_path(pch_dir).unlink(missing_ok=True)
++                if content_changed:
++                    for stale in pch_dir.glob("*.o"):
++                        stale.unlink(missing_ok=True)
++                pch_states[mod_name] = state
+                 pch_jobs.append((mod_name, mod_dir, pch_hdr, pch_out))
++            else:
++                deps_mtime = max(funcs_h.stat().st_mtime, cxx_mtime)
++                if pch_out.is_file() and pch_out.stat().st_mtime >= deps_mtime:
++                    pch_map[mod_name] = pch_out
++                else:
++                    pch_jobs.append((mod_name, mod_dir, pch_hdr, pch_out))
++        if native_obj is not None and pch_jobs:
++            # A header can be touched again between validation and the build; record the state
++            # the PCH is actually built from, so the next run compares against reality.
++            for mod_name, mod_dir, pch_hdr, pch_out in pch_jobs:
++                pch_states[mod_name] = _native_pch_state(mod_dir / "funcs.h", cxx_h, pch_hdr, pch_tool)
++
++        def build_pch(item):
++            mod_name, mod_dir, pch_hdr, pch_out = item
++            extra = []
++            if native_obj is not None:
++                # Zig's content-addressed cache would return the old PCH bytes (with an old
++                # recorded funcs.h mtime) when only the mtime changed; a per-build define makes
++                # the cache key unique, and -fno-pch-timestamp keeps clang from validating
++                # timestamps at all.
++                extra = ["-Xclang", "-fno-pch-timestamp",
++                         "-DNX_NATIVE_PCH_BUILD=%d" % pch_states[mod_name]["funcs_mtime_ns"]]
++            p = subprocess.run(flags + extra + ["-I" + str(inc), "-I" + str(mod_dir), "-x", "c++-header", str(pch_hdr), "-o", str(pch_out)],
++                               cwd=str(repo), capture_output=True, text=True, errors="replace")
++            return mod_name, pch_out, p.returncode
++
+         if pch_jobs:
+-            def build_pch(item):
+-                mod_name, mod_dir, pch_hdr, pch_out = item
+-                p = subprocess.run(flags + ["-I" + str(inc), "-I" + str(mod_dir), "-x", "c++-header", str(pch_hdr), "-o", str(pch_out)],
+-                                   cwd=str(repo), capture_output=True, text=True, errors="replace")
+-                return mod_name, pch_out, p.returncode
+             with ThreadPoolExecutor(max_workers=min(n, len(pch_jobs))) as ex:
+                 for mod_name, pch_out, rc in ex.map(build_pch, pch_jobs):
+                     if rc == 0 and pch_out.is_file():
+                         pch_map[mod_name] = pch_out
++                        if native_obj is not None:
++                            _native_pch_write_stamp(pch_out.parent, pch_states[mod_name])
+                     elif native_obj is not None:
+                         pch_out.unlink(missing_ok=True)
++                        _native_pch_stamp_path(pch_out.parent).unlink(missing_ok=True)
+ 
+         # Longest-processing-time first keeps big main/sdk shards from forming a single-core tail.
+         todo.sort(key=lambda item: item[0].stat().st_size, reverse=True)
+@@ -1849,20 +2004,54 @@
+                                cwd=str(repo), capture_output=True, text=True, errors="replace")
+             if native_obj is not None and p.returncode != 0:
+                 o.unlink(missing_ok=True)
+-            return s, p.returncode, (p.stderr or "")[-400:]
++            return s, p.returncode, (p.stderr or "")[-2000:]
+ 
+-        done = 0
+-        with ThreadPoolExecutor(max_workers=n) as ex:
+-            futures = [ex.submit(build, t) for t in todo]
+-            for f in as_completed(futures):
+-                s, rc, err = f.result()
+-                done += 1
+-                r.note_progress("compile %d/%d" % (done, len(todo)), 100.0 * done / len(todo))
+-                if native_obj is not None and (done == 1 or done % 10 == 0 or done == len(todo)):
+-                    r.log("  native compile %d/%d" % (done, len(todo)))
+-                if rc != 0:
+-                    r.log("  %s failed: %s" % (s.name, err.strip()[:300]))
+-                    return r.end_step("link", started, False, "compiling %s failed" % s.name)
++        def compile_items(items):
++            failures = []
++            done = 0
++            with ThreadPoolExecutor(max_workers=n) as ex:
++                futures = [ex.submit(build, t) for t in items]
++                for f in as_completed(futures):
++                    s, rc, err = f.result()
++                    done += 1
++                    r.note_progress("compile %d/%d" % (done, len(items)), 100.0 * done / len(items))
++                    if native_obj is not None and (done == 1 or done % 10 == 0 or done == len(items)):
++                        r.log("  native compile %d/%d" % (done, len(items)))
++                    if rc != 0:
++                        r.log("  %s failed: %s" % (s.name, err.strip()[:300]))
++                        failures.append((s, err))
++            return failures
++
++        failures = compile_items(todo)
++        if failures and native_obj is not None and all(_native_pch_mtime_error(err) for _, err in failures):
++            # Bounded recovery for the one failure mode a content-addressed cache can still
++            # produce: clang rejects a PCH whose recorded header mtime is older than funcs.h.
++            # Rebuild only the affected PCHs with timestamps omitted and retry once.
++            affected = sorted({s.parent.name for s, _ in failures if s.parent.name in pch_map})
++            if affected:
++                r.log("  stale PCH detected for %s; rebuilding only that PCH and retrying once" % ", ".join(affected))
++                for mod_name in affected:
++                    mod_dir = lift / mod_name
++                    pch_dir = obj / mod_name
++                    pch_hdr = pch_dir / "nx_pch.h"
++                    pch_out = pch_dir / "nx_pch.h.pch"
++                    funcs_h = mod_dir / "funcs.h"
++                    if not funcs_h.is_file() or not pch_hdr.is_file():
++                        continue
++                    pch_out.unlink(missing_ok=True)
++                    _native_pch_stamp_path(pch_dir).unlink(missing_ok=True)
++                    state = _native_pch_state(funcs_h, cxx_h, pch_hdr, pch_tool)
++                    pch_states[mod_name] = state
++                    _, fresh, rc = build_pch((mod_name, mod_dir, pch_hdr, pch_out))
++                    if rc == 0 and fresh.is_file():
++                        pch_map[mod_name] = fresh
++                        _native_pch_write_stamp(pch_dir, state)
++                    else:
++                        pch_map.pop(mod_name, None)
++                retry = [(s, obj / s.parent.name / (s.stem + ".o")) for s, _ in failures]
++                failures = compile_items(retry)
++        if failures:
++            return r.end_step("link", started, False, "compiling %s failed" % failures[0][0].name)
+         r.log("  compiled %d file(s)" % len(todo))
+     rsp = obj / "objects.rsp"
+     if not r.dry:
+@@ -1921,13 +2110,26 @@
+             return 0
+         if not r.dry:
+             try:
+-                link.rmdir()                        # removes the junction, never what it points at
++                if os.name != "nt" and link.is_symlink():
++                    link.unlink()                   # a native host links with symlinks, not junctions
++                else:
++                    link.rmdir()                    # removes the junction, never what it points at
+             except OSError:
+                 pass
+     r.log("  linking %s -> %s" % (link, target))
+     if r.dry:
+         return 0
+     link.parent.mkdir(parents=True, exist_ok=True)
++    if os.name != "nt":
++        # A native Linux host has no cmd.exe or mklink. A symlink is the same "reuse the files,
++        # copy nothing" contract; Path.is_dir()/os path calls follow it, and install/exefs stays a
++        # window onto the player's read-only dump.
++        try:
++            os.symlink(str(target), str(link), target_is_directory=True)
++        except OSError as exc:
++            r.log("  linking %s -> %s failed: %s" % (link, target, exc))
++            return 1
++        return 0
+     return subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+ 
+@@ -2223,6 +2425,18 @@
+     return dict(GAME_ENV)
+ 
+ 
++def proton_wrapped(argv):
++    """Prefix a Windows executable with the launcher's explicit Proton runner on Linux.
++
++    The launcher only sets XC2_PROTON_RUNNER when the player selected the managed GE-Proton
++    backend. The Windows xc2_boot.exe is never executed directly from a Linux host.
++    """
++    runner = os.environ.get("XC2_PROTON_RUNNER", "")
++    if runner and os.name != "nt":
++        return [runner] + list(argv)
++    return list(argv)
++
++
+ def step_shaders_package(r, repo, install, py, jobs):
+     """Translate the game's shaders into the cache the runtime reads.
+ 
+@@ -2237,7 +2451,21 @@
+     """
+     started = r.step("shaders")
+     spirv = install / "shader_cache" / "spirv"
+-    harness = repo / "tools" / "spirv_harness" / "spirv_harness.exe"
++    # The launcher resolves an effective harness: a self-contained native Linux ELF by default,
++    # and only an explicitly selected managed-Proton wrapper otherwise. The Windows package's
++    # spirv_harness.exe is never executed directly on Linux (Permission denied).
++    harness_override = os.environ.get("XC2_SHADER_HARNESS", "")
++    if harness_override:
++        harness = Path(harness_override)
++        if not harness.is_file():
++            return r.end_step("shaders", started, False,
++                              "the launcher's shader harness is missing: " + str(harness))
++        r.log("  shader harness: %s" % harness)
++    else:
++        harness = repo / "tools" / "spirv_harness" / "spirv_harness.exe"
++        if os.name != "nt":
++            return r.end_step("shaders", started, False,
++                              "no native Linux shader harness was selected; the launcher must set XC2_SHADER_HARNESS")
+     # Two halves, two markers: results.tsv says the archive was walked, "prefilled" says the headless run named what no
+     # file contains. They are separate on purpose - a setup that dies between them used to look finished (12,132 in the
+     # cache, 5 missing, black title) and every later setup skipped the step entirely.
+@@ -2356,11 +2584,14 @@
+         env["NXRT_NVN_SHADER_CACHE"] = str(spirv)
+         r.log("  precompiling GPU pipeline cache from %s..." % programs.name)
+         r.note_progress("precompiling GPU pipeline cache")
+-        rc = r.run([str(exe), "--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless",
+-                    "--prepare-shaders", "--log", str(install / "setup" / "prepare.log")],
+-                   cwd=install, env=env)
+-        if rc != 0:
+-            r.log("  pipeline precompile returned exit %d (will retry automatically on launch)" % rc)
++        if os.name != "nt" and not os.environ.get("XC2_PROTON_RUNNER"):
++            r.log("  pipeline precompile skipped: no explicit Proton runner on Linux")
++        else:
++            rc = r.run(proton_wrapped([str(exe), "--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless",
++                                       "--prepare-shaders", "--log", str(install / "setup" / "prepare.log")]),
++                       cwd=install, env=env)
++            if rc != 0:
++                r.log("  pipeline precompile returned exit %d (will retry automatically on launch)" % rc)
+     return r.end_step("shaders", started, True)
+ 
+ 
+@@ -2508,7 +2739,10 @@
+     errlog = install / "setup" / "prefill.err.txt"
+     patched = install / "build" / "exefs-patched"
+     exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
+-    argv = [str(exe), "--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless", "--log", str(log)]
++    if os.name != "nt" and not os.environ.get("XC2_PROTON_RUNNER"):
++        r.log("  prefill: no explicit Proton runner (XC2_PROTON_RUNNER); xc2_boot.exe is not executed directly on Linux")
++        return "the headless prefill needs an explicit Proton runner (UMU + GE-Proton)"
++    argv = proton_wrapped([str(exe), "--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless", "--log", str(log)])
+     # rtld and main are the two modules every build loads first; a copy that lost them (an upgrade that moved the
+     # ExeFS, a half-finished junction) fails inside the loader, and the loader's message used to be discarded with
+     # stderr - so the pass looked like a crash with no cause (issue #122). Say it here instead.
+@@ -2846,6 +3080,73 @@
+         return 2
+ 
+ 
++def high_entropy_va_set(exe):
++    """True when IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA is still set; None for an unreadable PE."""
++    try:
++        with open(exe, "rb") as f:
++            f.seek(0x3C)
++            pe = int.from_bytes(f.read(4), "little")
++            f.seek(pe + 24)
++            if f.read(2) != b"\x0b\x02":
++                return None
++            f.seek(pe + 24 + 70)
++            dc = int.from_bytes(f.read(2), "little")
++            return bool(dc & 0x20)
++    except (OSError, ValueError):
++        return None
++
++
++def _manifest_for_write(install):
++    """The full manifest document, even when it predates MANIFEST_VERSION.
++
++    load_install_manifest() returns {} for a document without ``version``. Writing that back would
++    drop every upstream key (launcher_setup, lift, unburger), so an update re-reads the raw object.
++    """
++    try:
++        data = json.loads(manifest_path(install).read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return {}
++    return data if isinstance(data, dict) else {}
++
++
++def write_link_manifest(install, repo, rtlib, want_link):
++    """Record a validated link result atomically: link + runtime_dlls + link-stamp.json.
++
++    ``want_link is None`` means runtime_abi_signature() could not read an ABI; that is a hard
++    error, never a fabricated empty entry. The executable must import only symbols the current
++    xc2_rt.dll exports, must have HIGH_ENTROPY_VA cleared and must have the DLL beside it.
++    """
++    if want_link is None:
++        return False, ("cannot record the link: link_inputs_hash() is None because runtime_abi_signature() found no readable runtime ABI; "
++                       "expected app/runtime/xc2_rt.dll with PE exports (or app/runtime/xc2_rt.def), or xc2_rt.dll beside the install root")
++    exe = Path(install) / "xc2_boot.exe"
++    if not exe.is_file():
++        return False, "cannot record the link: xc2_boot.exe is missing"
++    if not exe_abi_compatible(exe, repo, install, rtlib):
++        return False, "cannot record the link: xc2_boot.exe does not import only symbols exported by runtime/xc2_rt.dll"
++    if not (Path(install) / "xc2_rt.dll").is_file():
++        return False, "cannot record the link: runtime/xc2_rt.dll was not copied beside xc2_boot.exe"
++    if high_entropy_va_set(exe) is not False:
++        clear_high_entropy_va(exe)
++        if high_entropy_va_set(exe) is not False:
++            return False, "cannot record the link: xc2_boot.exe still has IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA set"
++    manifest = _manifest_for_write(install)
++    manifest["link"] = want_link
++    manifest["runtime_dlls"] = [dll.name for dll in sorted(Path(rtlib).parent.glob("*.dll"))]
++    save_install_manifest(install, manifest, dry=False)          # tmp + os.replace, atomic
++    sig = runtime_signature(rtlib)
++    if sig is not None:
++        stamp = Path(install) / "build" / "link-stamp.json"
++        stamp.parent.mkdir(parents=True, exist_ok=True)
++        tmp = stamp.with_suffix(".tmp")
++        tmp.write_text(json.dumps(sig), encoding="utf-8")
++        os.replace(tmp, stamp)
++    saved = load_install_manifest(install)
++    if saved.get("link") != want_link:
++        return False, "install-manifest.json did not retain the recorded link entry after the atomic write"
++    return True, ""
++
++
+ def linux_link_only():
+     """Compile already-lifted game code with a Linux-hosted Zig, still targeting Windows."""
+     import platform
+@@ -2874,14 +3175,27 @@
+     version = subprocess.run([str(zig), "version"], capture_output=True, text=True, check=True).stdout.strip()
+     lift = install / "build" / "lift"
+     manifest = load_install_manifest(install)
+-    if not isinstance(manifest.get("lift"), dict) or not all((lift / m / ("module_%s.cpp" % m)).is_file() for m in MODULES):
+-        ap.error("the lift stage must have completed successfully in the launcher first")
++    if not isinstance(manifest.get("lift"), dict) or not manifest.get("lift"):
++        # A complete manifest can predate MANIFEST_VERSION (launcher_setup-only, or an old
++        # writer). A non-empty lift is real evidence; restoring the version keeps every key and
++        # lets step_link_package (which uses load_install_manifest) see the same lift.
++        raw = _manifest_for_write(install)
++        if isinstance(raw.get("lift"), dict) and raw.get("lift"):
++            save_install_manifest(install, raw, dry=False)
++            manifest = load_install_manifest(install)
++    manifest_lift = manifest.get("lift")
++    if not isinstance(manifest_lift, dict) or not manifest_lift:
++        ap.error("install-manifest.json has no non-empty `lift` entry; the lift stage must have completed successfully in the launcher first (an unreadable Wine ExeFS junction is not a substitute)")
++    missing = [m for m in MODULES if not (lift / m / ("module_%s.cpp" % m)).is_file()]
++    if missing:
++        ap.error("the lift stage is incomplete: build/lift/%s/module_%s.cpp is missing" % (missing[0], missing[0]))
+     # Compare against the exact successful lift, not a possibly unrelated dump.
+     patched = install / "build" / "exefs-patched"
+     exefs = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
+-    # Wine junctions may not resolve as Linux paths; the original Windows setup will recheck inputs on resume.
+-    if have_modules(exefs) and lift_inputs_hash(repo, exefs) != manifest["lift"]:
++    if have_modules(exefs) and lift_inputs_hash(repo, exefs) != manifest_lift:
+         ap.error("lift inputs have changed: run Setup again until the lift stage succeeds")
++    # A Wine junction can be unreadable as a Linux path. The non-empty manifest `lift` entry above
++    # is then the authority; never silently skip both (checked before the runner starts).
+     cpu = a.cpu
+     if cpu is None:
+         for logfile in (install / "setup.log", install / "setup" / "setup.log"):
+@@ -2897,21 +3211,67 @@
+     headers = [(p.relative_to(inc).as_posix(), p) for p in inc.rglob("*") if p.is_file()]
+     if not (inc / "nxrecomp" / "cxx.h").is_file():
+         ap.error("the nxrecomp C++ headers are missing")
+-    cache_key = _sha256_bytes(json.dumps({"lift": manifest["lift"], "compiler": sha256_of(zig), "version": version,
+-        "cpu": cpu, "flags": ZIG_FLAGS, "headers": _hash_named_files(headers), "root": str(install)}, sort_keys=True).encode("utf-8"))[:24]
++    # Every object in this directory is reused only while the *complete* compilation identity
++    # matches: the lift the code came from (patched ExeFS included), the compiler, flags, CPU,
++    # headers, the runtime ABI and the stub. A new IPS record changes the lift hash, so stale
++    # .o files can never be paired with a new exe.
++    abi = runtime_abi_signature(repo, install, rtlib)
++    stub_pairs = [("xc2/src/xc2_stub.cpp", repo / "xc2" / "src" / "xc2_stub.cpp"),
++                  ("xc2/src/xc2_modules.h", repo / "xc2" / "src" / "xc2_modules.h")]
++    cache_inputs = {"schema": 2, "lift": manifest_lift, "compiler": sha256_of(zig), "version": version,
++                    "cpu": cpu, "flags": ZIG_FLAGS, "headers": _hash_named_files(headers),
++                    "abi": abi, "stub": _hash_named_files(stub_pairs), "modules": list(MODULES),
++                    "root": str(install)}
++    cache_key = _sha256_bytes(json.dumps(cache_inputs, sort_keys=True).encode("utf-8"))[:24]
+     native_obj = install / "build" / "obj-zig-linux" / cache_key
+     r = Runner(install, False)
+     r.total_steps = 1
+     r.log("  native Linux Zig %s (%s), Windows target, CPU %s, jobs %d" % (version, zig, cpu, a.jobs))
+     r.log("  native object directory: %s" % native_obj)
+     if not have_modules(exefs):
+-        r.log("  native: Wine ExeFS link is not readable on Linux; using completed lift manifest, launcher will recheck on resume")
++        r.log("  native: Wine ExeFS link is not readable on Linux; using the completed lift manifest (verified non-empty)")
++    # The entry this run records must describe the current lift + CPU + runtime ABI. If the ABI
++    # cannot be read, say exactly what is missing instead of letting step_link_package write
++    # nothing and exiting 0.
++    want_link = link_inputs_hash(repo, install, rtlib, manifest_lift, cpu)
++    if want_link is None:
++        note = ("native link cannot record a manifest entry: runtime_abi_signature() returned None; "
++                "expected a readable app/runtime/xc2_rt.dll with PE exports (or app/runtime/xc2_rt.def)")
++        r.log("  " + note)
++        r.write_status(state="error", note=note)
++        return 1
++    stamp = install / "build" / "link-stamp.json"
++    sig = runtime_signature(rtlib)
++    exe = install / "xc2_boot.exe"
++    prev_link = _manifest_for_write(install).get("link")
++    if exe.is_file() and not prev_link and (link_stamp_matches(stamp, sig) or exe_abi_compatible(exe, repo, install, rtlib)):
++        # Upstream's legacy seeding trusts an ABI-compatible exe. Do the same before it can fall
++        # through to a relink: existing exe + objects are reused, never deleted or rebuilt.
++        copy_runtime_dlls(r, Path(rtlib).parent, install, prev_dlls=None)
++        seeded, detail = write_link_manifest(install, repo, rtlib, want_link)
++        if not seeded:
++            r.log("  " + detail)
++            r.write_status(state="error", note=detail)
++            return 1
++        r.log("  manifest: seeded link from existing xc2_boot.exe (ABI compatible, no recompile)")
+     ok = step_link_package(r, repo, install, zig, rtlib, a.jobs, native_obj=native_obj)
+     if not ok:
+         r.write_status(state="error", note="native link failed; see setup/setup.log")
+         return 1
+-    r.write_status(state="idle", note="native link complete; resume Setup in the Windows launcher")
+-    r.log("  native link complete; resume Setup in Heroic (shader and done steps remain)")
++    # Recompute after the step from the manifest it just wrote. A stale or empty value read
++    # before step_link_package must never leak into the recorded entry.
++    after = load_install_manifest(install)
++    after_lift = after.get("lift")
++    if not isinstance(after_lift, dict) or not after_lift:
++        after_lift = manifest_lift
++    want_link = link_inputs_hash(repo, install, rtlib, after_lift, cpu)
++    recorded, detail = write_link_manifest(install, repo, rtlib, want_link)
++    if not recorded:
++        r.log("  " + detail)
++        r.write_status(state="error", note=detail)
++        return 1
++    r.write_status(state="idle", note="native link complete")
++    r.log("  native link complete (the launcher continues with the shader and done steps)")
+     return 0
+ 
+ 

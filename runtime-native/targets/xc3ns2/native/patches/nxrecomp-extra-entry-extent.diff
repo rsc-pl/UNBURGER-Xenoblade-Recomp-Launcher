@@ -1,0 +1,34 @@
+--- a/nxrecomp/program.py
++++ b/nxrecomp/program.py
+@@ -360,11 +360,31 @@
+         self.ends = {}
+         for r in rows:
+             self.ends[self.base + r['start']] = self.base + r['end']
++        found = sorted(self.ends.items())
++        added = []
+         for off in list(self.cfg.extra_entries.get(self.img.name, ())) + list(extra):
+             a = self.base + off
+             if a not in self.ends:
+                 self.ends[a] = self.base + off + 4
++                added.append(a)
+         self.starts = sorted(self.ends)
++        # An extra entry with no analysed extent of its own runs to the next entry, or to the end
++        # of the analysed function that contains it - not to a single word. The sixteen libjpeg-
++        # turbo NEON routines that nn::image::JpegDecoder calls through the pointer table at
++        # sdk+0xe74ef8 have no symbol, no FDE and no branch into them, so discovery cannot find
++        # them, and without this each one lifted to one instruction followed by
++        # guest_trap("fell off the end of a function"). `rtld` is exempt: its extra entries are the
++        # one-word process entry (0x0) and the PLT0 stub (0x1470), and that module is byte-identical
++        # between both games, so its existing lift is kept exactly as it was.
++        if self.img.name != 'rtld':
++            for a in added:
++                i = bisect.bisect_right(found, (a, float('inf'))) - 1
++                j = bisect.bisect_right(self.starts, a)
++                nxt = self.starts[j] if j < len(self.starts) else self.text_hi
++                if i >= 0 and found[i][0] < a < found[i][1]:
++                    self.ends[a] = min(found[i][1], nxt)
++                else:
++                    self.ends[a] = nxt
+         # an extra entry splits the function it falls into: keep that function's end as is
+         return self.starts
+ 

@@ -1,0 +1,30 @@
+[package]
+name = "launcher-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Execution-backend abstraction and shared data layout for the Xenoblade Recomp Launcher."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+memchr = "2"
+flate2 = "1"
+zstd = "0.13"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+# Integration tests that install and run a real shader-harness release bundle. They need a
+# supplied archive identity and are not part of the hermetic `cargo test` run.
+external-harness = []
+# Integration tests that need the pinned upstream v0.3.6 package or a prepared upstream install.
+external-upstream = []
+
+[lib]
+name = "launcher_core"
+path = "src/lib.rs"

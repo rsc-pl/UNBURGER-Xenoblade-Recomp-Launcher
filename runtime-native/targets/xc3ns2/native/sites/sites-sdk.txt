@@ -1,0 +1,15 @@
+# xc3 hook sites for sdk (retail NS2 3.0.0). Shipped with the repository.
+#
+# sdk/subsdk0..3/rtld are byte-identical to Xenoblade 2 NS2 3.0.1 (same Build IDs), so the two
+# boot-loader sites that the XC2 package already ships apply unchanged: the thread manager and
+# VAMM initialisers read state the console's loader would have set up.
+#
+# Every line is an address the lifter turns into a hook; no game bytes are here. ASCII only.
+
+entryhook 7500170030   # nn::os::detail::ThreadManagerImplByHorizon ctor: reads the boot parameter block's thread handle
+entryhook 750016dcc0   # nn::os::detail::VammManager::AllocateAddressRegion: initialize the manager before the first use
+
+# XB3-only, from the older port's sites-sdk.txt (src/xc3_fixes.cpp memmove_hook). The sdk is byte-identical
+# to XB2's, so this is an XB3 payload detail, not a Linux adaptation: 0x798a20 is inside sdk text (NSO0 header:
+# text mem 0x0 size 0x87c4b0), and the lifted output already carries nx_hook_entry for it (sdk/c_001e.cpp).
+entryhook 7500798a20   # memmove: the lifted copy moves 16 bytes at a time through emulated vector registers

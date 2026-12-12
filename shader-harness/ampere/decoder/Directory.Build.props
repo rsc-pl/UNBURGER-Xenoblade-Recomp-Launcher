@@ -1,0 +1,11 @@
+<Project>
+  <!-- Build products go to the managed build root (git-ignored in a checkout), never next to the
+       sources. One obj directory per project. `XC2_HARNESS_BUILD_ROOT` is set by build.sh so a
+       normal run writes nothing into the public source tree. -->
+  <PropertyGroup>
+    <HarnessBuildRoot Condition="'$(XC2_HARNESS_BUILD_ROOT)' != ''">$(XC2_HARNESS_BUILD_ROOT)</HarnessBuildRoot>
+    <HarnessBuildRoot Condition="'$(HarnessBuildRoot)' == ''">$(MSBuildThisFileDirectory)../../build</HarnessBuildRoot>
+    <BaseIntermediateOutputPath>$(HarnessBuildRoot)/obj/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(HarnessBuildRoot)/bin/</BaseOutputPath>
+  </PropertyGroup>
+</Project>

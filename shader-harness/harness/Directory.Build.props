@@ -1,0 +1,13 @@
+<Project>
+  <!-- Build products go to build, never next to the sources. Must be set before the SDK is
+       imported, which is why it lives here and not in the .csproj. One obj directory per project (the harness and
+       translator/); both write their binaries to the same bin directory.
+       `XC2_HARNESS_BUILD_ROOT` lets the build script keep every intermediate file outside the
+       public source tree. -->
+  <PropertyGroup>
+    <HarnessBuildRoot Condition="'$(XC2_HARNESS_BUILD_ROOT)' != ''">$(XC2_HARNESS_BUILD_ROOT)</HarnessBuildRoot>
+    <HarnessBuildRoot Condition="'$(HarnessBuildRoot)' == ''">$(MSBuildThisFileDirectory)../build</HarnessBuildRoot>
+    <BaseIntermediateOutputPath>$(HarnessBuildRoot)/obj/$(MSBuildProjectName)/</BaseIntermediateOutputPath>
+    <BaseOutputPath>$(HarnessBuildRoot)/bin/</BaseOutputPath>
+  </PropertyGroup>
+</Project>

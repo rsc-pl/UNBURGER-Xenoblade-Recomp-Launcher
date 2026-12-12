@@ -1,0 +1,38 @@
+[package]
+name = "xenoblade-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Xenoblade Recomp Launcher: native Rust + Iced shell. View models only: no process execution, no Proton/Python paths, no file mutation."
+
+[features]
+# Production default: `wgpu` uses the hardware adapter through Vulkan/EGL and keeps Wayland, X11
+# and fractional scale support. `tiny-skia` is the retained software fallback for hosts whose
+# adapter or driver cannot be created; select it with `--no-default-features --features tiny-skia`.
+default = ["wgpu"]
+tiny-skia = ["iced/tiny-skia"]
+wgpu = ["iced/wgpu"]
+
+[dependencies]
+launcher-core = { path = "../launcher-core" }
+launcher-unburger = { path = "../launcher-unburger" }
+iced = { version = "=0.14.0", default-features = false, features = [
+    "wayland",
+    "x11",
+    "linux-theme-detection",
+    "thread-pool",
+    "crisp",
+] }
+rfd = { version = "=0.15.4", default-features = false, features = ["xdg-portal", "async-std"] }
+serde_json = "1"
+
+[lib]
+name = "launcher_gui"
+path = "src/lib.rs"
+
+[dev-dependencies]
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+[[bin]]
+name = "xenoblade-launcher"
+path = "src/main.rs"

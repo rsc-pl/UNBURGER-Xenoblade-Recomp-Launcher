@@ -1,0 +1,25 @@
+[
+  {
+    "tag_name": "V0.9.4",
+    "name": "V0.9.4",
+    "published_at": "2026-12-04T01:35:57Z",
+    "body": "Synthetic release metadata for the launcher view-model tests.",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "Xenoblade-2-Unburger-Switch2-0-9-4.zip",
+        "size": 3945406,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Unburger-Switch2-0-9-4.zip",
+        "digest": "sha256:e5cebbba750689f6c575f532761ed12017d863a34fc83f91359156fb5ac2ffbc",
+        "content_type": "application/zip"
+      },
+      {
+        "name": "Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip",
+        "size": 1048576,
+        "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip",
+        "content_type": "application/zip"
+      }
+    ]
+  }
+]

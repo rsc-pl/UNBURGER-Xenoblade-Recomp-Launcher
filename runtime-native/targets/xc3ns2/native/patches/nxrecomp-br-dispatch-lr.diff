@@ -1,0 +1,15 @@
+--- a/nxrecomp/program.py
++++ b/nxrecomp/program.py
+@@ -515,3 +515,4 @@
+     if fn.has_br_fallback:
+         out.append('  uint64_t jt = 0;')
++        out.append('  const uint64_t lr0 = c->x[30];')   # where the caller resumes: an indirect branch there is a return
+     if pads:
+@@ -537,4 +538,6 @@
+         out.append('L_dispatch: switch (jt) {')
+         out.extend('  case 0x%xULL: goto L_%x;' % (pc, pc) for pc, _ in lines)
+-        out.append('  default: call_indirect(c, jt); return; }')
++        # A routine returns with `br x30` (or through another register after restoring x30): the caller's return address
++        # is not a function entry, so it is a return, not a call into the middle of the caller.
++        out.append('  default: if (jt == lr0) return; call_indirect(c, jt); return; }')
+     out.append('}')

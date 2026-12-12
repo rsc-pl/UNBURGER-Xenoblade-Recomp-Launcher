@@ -1,0 +1,168 @@
+{
+  "schema": "nxrt.game_target/1",
+  "warning": "Declarative target facts for the native Linux build and the retained Windows/Proton route. No game data is present and no binary is produced.",
+  "id": "xc3ns2",
+  "title": "Xenoblade 3 (Switch 2 Edition)",
+  "product": "Xenoblade 3 NS2 PC",
+  "short_title": "Xenoblade 3",
+  "base_title_id": "010074F013262000",
+  "runtime_program_id": "010074F013262000",
+  "recompiled_program_id": "040074F013262001",
+  "recompiler_config_title_id": "040074F013262001",
+  "user_version": "NS2 Edition 3.0.0",
+  "nup_title_version": 0,
+  "platform": "Switch2",
+  "main_base": "0x7100000000",
+  "main_build_id": "D93B70BCB9347C11C815F29B6F18BDA0C4ACBEF1",
+  "main_build_id_note": "Published 40-hex Build ID. The installed NSO0 header carries the full 64-hex value; the launcher compares the documented 40-hex prefix and never pads it.",
+  "module_bases_note": "Only main's base is the console loader's; the other six reuse the XC2 NS2 layout until an XC3 boot trace confirms them. Lifting is base-relative.",
+  "modules": [
+    {
+      "name": "main",
+      "base": "0x7100000000",
+      "build_id": "D93B70BCB9347C11C815F29B6F18BDA0C4ACBEF1",
+      "module_index": 0,
+      "loader_position": 1
+    },
+    {
+      "name": "sdk",
+      "base": "0x7500000000",
+      "build_id": null,
+      "module_index": 1,
+      "loader_position": 6
+    },
+    {
+      "name": "subsdk0",
+      "base": "0x7600000000",
+      "build_id": null,
+      "module_index": 2,
+      "loader_position": 2
+    },
+    {
+      "name": "rtld",
+      "base": "0x7700000000",
+      "build_id": null,
+      "module_index": 3,
+      "loader_position": 0
+    },
+    {
+      "name": "subsdk1",
+      "base": "0x7640000000",
+      "build_id": null,
+      "module_index": 4,
+      "loader_position": 3
+    },
+    {
+      "name": "subsdk2",
+      "base": "0x7680000000",
+      "build_id": null,
+      "module_index": 5,
+      "loader_position": 4
+    },
+    {
+      "name": "subsdk3",
+      "base": "0x76C0000000",
+      "build_id": null,
+      "module_index": 6,
+      "loader_position": 5
+    }
+  ],
+  "loader_order": [
+    "rtld",
+    "main",
+    "subsdk0",
+    "subsdk1",
+    "subsdk2",
+    "subsdk3",
+    "sdk"
+  ],
+  "module_index_order": [
+    "main",
+    "sdk",
+    "subsdk0",
+    "rtld",
+    "subsdk1",
+    "subsdk2",
+    "subsdk3"
+  ],
+  "release_module_count": 7,
+  "retail_module_count": 7,
+  "windows_target": {
+    "note": "The native target is monolithic. The existing Windows xc2_boot.exe path remains untouched and is not reused as an XC3 binary."
+  },
+  "linux_target": {
+    "target": "x86_64-unknown-linux-gnu",
+    "executable": "xc3_boot",
+    "link_shape": "monolithic-elf",
+    "runtime_library": null,
+    "backend": "native-linux",
+    "module_count": 7,
+    "builder": "runtime-native/targets/xc3ns2/native/build_native_boot.sh",
+    "manifest_writer": "runtime-native/targets/xc3ns2/native/write_native_manifest.py",
+    "install_manifest": "build/native/install-manifest.json",
+    "link": {
+      "group_lifted_archives": true,
+      "runtime_archives_before_system_libs": true,
+      "rdynamic": true,
+      "linker_map": "xc3_boot.map",
+      "unresolved_symbols_ignored": false,
+      "ngx_optional": true,
+      "system_libs": [
+        "SDL3",
+        "dav1d",
+        "vpx",
+        "vorbis",
+        "ogg",
+        "opus",
+        "pthread",
+        "dl",
+        "m"
+      ]
+    },
+    "inputs": {
+      "install_env": "XC3_INSTALL",
+      "upstream_env": "XC3_UPSTREAM",
+      "runtime_build_env": "NXRT_GFX_BUILD",
+      "lifted_cpp": "<install>/build/lift/<module>",
+      "patched_exefs": "<install>/build/exefs-patched",
+      "shared_runtime_archives": "<NXRT_GFX_BUILD or runtime-native/build>"
+    },
+    "outputs": [
+      "<install>/xc3_boot",
+      "<install>/build/native/install-manifest.json",
+      "<install>/build/native/xc3_boot.map",
+      "<install>/work/native/"
+    ]
+  },
+  "romfs": {
+    "main_archive": "bf3.ard",
+    "dlc_layout": "dump/dlc/<title id>/romfs",
+    "aoc_key": "[aoc] dir"
+  },
+  "unburger": {
+    "layout": "romfs/bdat/ub/*.bdat + romfs/bdat/ub/sortkey.bin + exefs/<build-id>.ips",
+    "required_language": "Japanese",
+    "ips_before_lift": true,
+    "compatibility_fixture": {
+      "note": "Recorded against the v0.5.0 archive to validate the parser and layout; the launcher resolves the current release from the provider.",
+      "repo": "rsc-pl/Xenoblade-3-Unburger",
+      "release": "v0.5.0",
+      "main_build_id": "D93B70BCB9347C11C815F29B6F18BDA0C4ACBEF1",
+      "bdat_files": 4200
+    }
+  },
+  "manifest": {
+    "schema_version": 1,
+    "lift_shape": "object",
+    "link_shape": "non-empty-sha256-string",
+    "target_isolated": true,
+    "note": "Use the upstream lift_inputs_hash/link_inputs_hash. Do not share the Windows target's build directory or manifest."
+  },
+  "evidence": {
+    "game_info": "runtime-native/games/xc3ns2/xc3ns2_data.cpp",
+    "boot_source": "leitoga/XC3-PC-PORT: src/xc3_boot.cpp",
+    "fixes_source": "leitoga/XC3-PC-PORT: src/xc3_fixes.cpp",
+    "lift_script": "leitoga/XC3-PC-PORT: scripts/lift.sh",
+    "ini": "leitoga/XC3-PC-PORT: run/nxrt.ini"
+  }
+}

@@ -1,0 +1,32 @@
+--- a/nxrecomp/lift/tier2/misc.py
++++ b/nxrecomp/lift/tier2/misc.py
+@@ -113,7 +113,29 @@
+     def i_pacga(self, f, i, ops):
+         d, n = self.regop(i, ops[0]), self.regop(i, ops[1])
+         return d.w(n.r())            # identity: the value is the "signature"
++    # The register forms of the same instructions (ARMv8.3 PAC): the two-source PACIA..AUTDB and the
++    # single-source PACIZA..AUTDZB / XPACI / XPACD. Signing leaves the pointer plain and authentication
++    # never fails, so every one of them is the identity - the destination register keeps its value.
++    # Before the tier-1 opcode2 guard these words were lifted as RBIT/REV16/CLS with Rn == 31 (xzr),
++    # which overwrote the destination instead of preserving it.
++    i_pacia = i_nop
++    i_pacib = i_nop
++    i_pacda = i_nop
++    i_pacdb = i_nop
++    i_paciza = i_nop
++    i_pacizb = i_nop
++    i_pacdza = i_nop
++    i_pacdzb = i_nop
++    i_autia = i_nop
++    i_autib = i_nop
++    i_autda = i_nop
++    i_autdb = i_nop
++    i_autiza = i_nop
++    i_autizb = i_nop
++    i_autdza = i_nop
++    i_autdzb = i_nop
+     i_xpaci = i_nop
++    i_xpacd = i_nop
+     i_stg = i_nop
+     i_stzg = i_nop
+ 

@@ -1,0 +1,161 @@
+--- a/xc2_setup.py
++++ b/xc2_setup.py
+@@ -1811,7 +1811,7 @@
+     ]
+ 
+ 
+-def step_link_package(r, repo, install, zig, rtlib, jobs):
++def step_link_package(r, repo, install, zig, rtlib, jobs, native_obj=None):
+     started = r.step("link")
+     exe = install / "xc2_boot.exe"
+     stamp = install / "build" / "link-stamp.json"
+@@ -1849,7 +1849,7 @@
+             stamp.write_text(json.dumps(sig), encoding="utf-8")
+         return r.end_step("link", started, True, "the boot exe is already there")
+     lift = install / "build" / "lift"
+-    obj = install / "build" / "obj-zig"
++    obj = Path(native_obj) if native_obj is not None else install / "build" / "obj-zig"
+     inc = repo / "third_party" / "nxrecomp" / "recomp" / "include"
+     stub = repo / "xc2" / "src" / "xc2_stub.cpp"
+     if not stub.is_file():
+@@ -1923,6 +1923,8 @@
+                 for mod_name, pch_out, rc in ex.map(build_pch, pch_jobs):
+                     if rc == 0 and pch_out.is_file():
+                         pch_map[mod_name] = pch_out
++                    elif native_obj is not None:
++                        pch_out.unlink(missing_ok=True)
+ 
+         # Longest-processing-time first keeps big main/sdk shards from forming a single-core tail.
+         todo.sort(key=lambda item: item[0].stat().st_size, reverse=True)
+@@ -1937,6 +1939,8 @@
+             else:
+                 cmd = flags + extra + ["-I" + str(inc), "-I" + str(s.parent), "-c", str(s), "-o" + str(o)]
+             p = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, errors="replace")
++            if native_obj is not None and p.returncode != 0:
++                o.unlink(missing_ok=True)
+             return s, p.returncode, (p.stderr or "")[-400:]
+ 
+         done = 0
+@@ -1946,6 +1950,8 @@
+                 s, rc, err = f.result()
+                 done += 1
+                 r.note_progress("compile %d/%d" % (done, len(todo)), 100.0 * done / len(todo))
++                if native_obj is not None and (done == 1 or done % 10 == 0 or done == len(todo)):
++                    r.log("  native compile %d/%d" % (done, len(todo)))
+                 if rc != 0:
+                     r.log("  %s failed: %s" % (s.name, err.strip()[:300]))
+                     return r.end_step("link", started, False, "compiling %s failed" % s.name)
+@@ -1954,6 +1960,10 @@
+     if not r.dry:
+         obj.mkdir(parents=True, exist_ok=True)
+         rsp.write_text("".join('"%s"\n' % (str(o).replace("\\", "/") if use_cc1 else o) for o in objs), encoding="utf-8")
++    # Skip generating xc2_boot.pdb (469 MB) since sweep_leftovers deletes it right after link.
++    link_out = exe if native_obj is None else install / "xc2_boot.native-tmp.exe"
++    if native_obj is not None:
++        link_out.unlink(missing_ok=True)
+     if use_cc1:
+         stub_obj = obj / "xc2_stub_cc1.o"
+         if not stub_obj.is_file() or stub_obj.stat().st_mtime < stub.stat().st_mtime:
+@@ -1962,14 +1972,19 @@
+                 return r.end_step("link", started, False, "compiling xc2_stub.cpp failed")
+         argv = ([str(zig), "lld-link", "-lldmingw", "/NOLOGO", "/MACHINE:X64", "/SUBSYSTEM:CONSOLE",
+                  "/ENTRY:mainCRTStartup", "/HIGHENTROPYVA:NO", "/STACK:0x800000", "/OPT:REF", "/OPT:ICF",
+-                 "/OUT:" + str(exe), "@" + str(rsp), str(stub_obj), *(str(x) for x in crt_libs), str(rtlib)])
++                 "/OUT:" + str(link_out), "@" + str(rsp), str(stub_obj), *(str(x) for x in crt_libs), str(rtlib)])
+     else:
+-        # Skip generating xc2_boot.pdb (469 MB) since sweep_leftovers deletes it right after link.
+         argv = ([str(zig), "c++", "-target", "x86_64-windows-gnu", "-O1", "-w", "-fno-exceptions", "-fno-rtti",
+                  "-Wl,--strip-debug", "-DXC2_MODULES_7", "@" + str(rsp), str(stub),
+-                 "-I" + str(inc), "-I" + str(stub.parent), str(rtlib), "-o", str(exe)])
++                 "-I" + str(inc), "-I" + str(stub.parent), str(rtlib), "-o", str(link_out)])
+     if r.run(argv) != 0:
++        if native_obj is not None:
++            link_out.unlink(missing_ok=True)
+         return r.end_step("link", started, False, "the exe did not link")
++    if native_obj is not None and not r.dry:
++        if not exe_abi_compatible(link_out, repo, install, rtlib):
++            return r.end_step("link", started, False, "native output is missing expected xc2_rt.dll imports or ABI does not match")
++        os.replace(link_out, exe)
+     if not r.dry and exe.is_file() and clear_high_entropy_va(exe):
+         r.log("  patched %s: cleared HIGH_ENTROPY_VA" % exe.name)
+     copy_runtime_dlls(r, rtlib.parent, install, prev_dlls=manifest.get("runtime_dlls"))
+@@ -2968,8 +2983,79 @@
+         return 2
+ 
+ 
++def linux_link_only():
++    """Compile already-lifted game code with a Linux-hosted Zig, still targeting Windows."""
++    import platform
++    ap = argparse.ArgumentParser(description="Resume XC2 v0.3.6 at link with a native Linux Zig")
++    ap.add_argument("--linux-link", action="store_true", required=True)
++    ap.add_argument("--install", default=str(Path(__file__).resolve().parents[2]))
++    ap.add_argument("--zig", default="zig", help="native Linux Zig executable, not zig.exe")
++    ap.add_argument("--jobs", type=int, default=8)
++    ap.add_argument("--cpu", choices=("x86_64+cx16+fma", "x86_64+cx16+sse4_2+popcnt"))
++    a = ap.parse_args()
++    if platform.system() != "Linux" or a.jobs < 1:
++        ap.error("run from a Linux terminal with a positive --jobs value")
++    install = Path(a.install).resolve()
++    repo = install / "app"
++    tools = package_tools(repo)
++    if tools is None:
++        ap.error("expected an already migrated XC2 release package under --install/app")
++    _, wine_zig, rtlib = tools
++    found = shutil.which(os.path.expanduser(a.zig))
++    if not found:
++        ap.error("native zig not found; install Zig or use --zig /absolute/path/to/zig")
++    zig = Path(found).resolve()
++    with zig.open("rb") as f:
++        if f.read(4) != b"\x7fELF":
++            ap.error("--zig must refer to a native Linux ELF executable")
++    version = subprocess.run([str(zig), "version"], capture_output=True, text=True, check=True).stdout.strip()
++    lift = install / "build" / "lift"
++    manifest = load_install_manifest(install)
++    if not isinstance(manifest.get("lift"), dict) or not all((lift / m / ("module_%s.cpp" % m)).is_file() for m in MODULES):
++        ap.error("the lift stage must have completed successfully in the launcher first")
++    # Compare against the exact successful lift, not a possibly unrelated dump.
++    patched = install / "build" / "exefs-patched"
++    exefs = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
++    # Wine junctions may not resolve as Linux paths; the original Windows setup will recheck inputs on resume.
++    if have_modules(exefs) and lift_inputs_hash(repo, exefs) != manifest["lift"]:
++        ap.error("lift inputs have changed: run Setup again until the lift stage succeeds")
++    cpu = a.cpu
++    if cpu is None:
++        for logfile in (install / "setup.log", install / "setup" / "setup.log"):
++            if logfile.is_file():
++                matches = re.findall(r"zig\s+[^\r\n]*?\((x86_64\+cx16\+(?:fma|sse4_2\+popcnt))\)", logfile.read_text(encoding="utf-8", errors="replace"))
++                if matches:
++                    cpu = matches[-1]
++                    break
++    cpu = cpu or cpu_variant(zig)
++    _CPU_VARIANTS[str(zig)] = cpu
++    # Separate cache avoids reusing Windows-hosted PCH or partial objects from the failed Wine build.
++    inc = repo / "third_party" / "nxrecomp" / "recomp" / "include"
++    headers = [(p.relative_to(inc).as_posix(), p) for p in inc.rglob("*") if p.is_file()]
++    if not (inc / "nxrecomp" / "cxx.h").is_file():
++        ap.error("the nxrecomp C++ headers are missing")
++    cache_key = _sha256_bytes(json.dumps({"lift": manifest["lift"], "compiler": sha256_of(zig), "version": version,
++        "cpu": cpu, "flags": ZIG_FLAGS, "headers": _hash_named_files(headers), "root": str(install)}, sort_keys=True).encode("utf-8"))[:24]
++    native_obj = install / "build" / "obj-zig-linux" / cache_key
++    r = Runner(install, False)
++    r.total_steps = 1
++    r.log("  native Linux Zig %s (%s), Windows target, CPU %s, jobs %d" % (version, zig, cpu, a.jobs))
++    r.log("  native object directory: %s" % native_obj)
++    if not have_modules(exefs):
++        r.log("  native: Wine ExeFS link is not readable on Linux; using completed lift manifest, launcher will recheck on resume")
++    ok = step_link_package(r, repo, install, zig, rtlib, a.jobs, native_obj=native_obj)
++    if not ok:
++        r.write_status(state="error", note="native link failed; see setup/setup.log")
++        return 1
++    r.write_status(state="idle", note="native link complete; resume Setup in the Windows launcher")
++    r.log("  native link complete; resume Setup in Heroic (shader and done steps remain)")
++    return 0
++
++
+ def main():
+     global PYTHON_EXE
++    if "--linux-link" in sys.argv[1:]:
++        return linux_link_only()
+     if "--emit-env" in sys.argv[1:]:
+         # Prints GAME_ENV as KEY=VALUE lines. tools/run/play.ps1 sources this before launching, so a dev run gets the
+         # same switches a package gets from launch.env - the profile no longer keeps a copy that can drift (2026-11-26:

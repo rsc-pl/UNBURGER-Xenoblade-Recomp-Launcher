@@ -1,0 +1,20 @@
+fixture_tlsdesc_ifunc.txt - facts about tests/data/fixture_tlsdesc_ifunc.elf
+Built by tests/fixture/make_fixture_linux.py (clang + ld.lld, then the ifunc_ptr
+RELATIVE relocation is rewritten to R_AARCH64_IRELATIVE).
+
+[symbols]
+  order_check = 0x1000 (size 0x18, section 6)
+  ifunc_resolver = 0x1018 (size 0xc, section 6)
+  ifunc_ptr = 0x3130 (size 0x8, section 12)
+  tls_desc_a = 0x0 (size 0x4, section 7)
+  tls_desc_b = 0x4 (size 0x10, section 7)
+  get_tls_desc = 0x1024 (size 0x40, section 6)
+
+[relocations]
+  .rela.dyn:
+    R_AARCH64_TLSDESC at 0x2110 addend 0x0
+    R_AARCH64_TLSDESC at 0x2120 addend 0x4
+    R_AARCH64_IRELATIVE at 0x3130 -> resolver 0x1018
+
+[tls]
+  TLS segment: .tdata 0x14 bytes; tp_offset = align_up(16, 4) = 16

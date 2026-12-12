@@ -1,0 +1,268 @@
+--- a/xc3_boot.cpp
++++ b/xc3_boot.cpp
+@@ -51,6 +51,8 @@
+ #include "nxrt/nvn_backend.h"
+ #include "nxrt/platform.h"
+ #include "nxrt/play.h"
++#include "play_types.h"   // play::InputId / parse_input (the XC3_INPUT_PROBE diagnostic below)
++#include "play_mouse_cam.h"   // play::MouseCamera: the shared mouse -> right-stick conversion
+ 
+ #include <memory>
+ #include <atomic>
+@@ -255,6 +257,91 @@
+     const HWND fg = ::GetForegroundWindow();
+     const bool focused = own && fg == own;
+     const bool menu_blocked = nxrt::play::overlay_blocks_game();
++    // XC3_INPUT_PROBE=<key>[,<key>...] (diagnostic): push synthetic keys (down after 3 s, up after 8 s) into the
++    // platform queue, so a hidden/headless run can prove the binding engine -> pad -> hid shared-memory path without
++    // a person at the keyboard. The event is the same POD the SDL pump produces; play's keyboard service drains it.
++    const bool probe_active = std::getenv("XC3_INPUT_PROBE") != nullptr;
++    if (const char *probe_spec = std::getenv("XC3_INPUT_PROBE"); probe_spec && *probe_spec) {
++        static const std::vector<nxrt::play::InputId> probe_keys = [probe_spec] {
++            std::vector<nxrt::play::InputId> keys;
++            std::string rest = probe_spec;
++            for (;;) {
++                const size_t comma = rest.find(',');
++                std::string one = rest.substr(0, comma);
++                const size_t a = one.find_first_not_of(" \t"), b = one.find_last_not_of(" \t");
++                one = (a == std::string::npos) ? std::string() : one.substr(a, b - a + 1);
++                if (!one.empty()) {
++                    nxrt::play::InputId id{};
++                    if (nxrt::play::parse_input(one.c_str(), &id) && id.kind == nxrt::play::InKind::Key) {
++                        keys.push_back(id);
++                    } else {
++                        NXLOG_W("input", "XC3_INPUT_PROBE: '%s' is not a key name", one.c_str());
++                    }
++                }
++                if (comma == std::string::npos) break;
++                rest = rest.substr(comma + 1);
++            }
++            return keys;
++        }();
++        if (!probe_keys.empty()) {
++            using probe_clock = std::chrono::steady_clock;
++            // When the press lands: a boot needs a while before the hid sampler runs, so a longer, steady-state run can
++            // put the probe after the shader compiles with XC3_INPUT_PROBE_AT_MS / XC3_INPUT_PROBE_UP_MS (ms since start).
++            static const long probe_down_ms = [] {
++                const char* s = std::getenv("XC3_INPUT_PROBE_AT_MS");
++                const long v = s ? std::atol(s) : 3000;
++                return v > 0 ? v : 3000;
++            }();
++            static const long probe_up_ms = [] {
++                const char* s = std::getenv("XC3_INPUT_PROBE_UP_MS");
++                const long v = s ? std::atol(s) : 8000;
++                return v > probe_down_ms + 500 ? v : probe_down_ms + 500;
++            }();
++            static const probe_clock::time_point probe_t0 = probe_clock::now();
++            static int probe_phase = 0;
++            const auto probe_ms =
++                std::chrono::duration_cast<std::chrono::milliseconds>(probe_clock::now() - probe_t0).count();
++            if (probe_phase == 0 && probe_ms >= probe_down_ms) {
++                probe_phase = 1;
++                for (const nxrt::play::InputId &id : probe_keys) {
++                    nxrt::input::Event e;
++                    e.type = nxrt::input::EventType::KeyDown;
++                    e.u.key.scancode = id.code;
++                    nxrt::input::queue_push(e);
++                }
++                NXLOG_I("input", "probe: %s down at %ld ms", probe_spec, probe_down_ms);
++            } else if (probe_phase == 1 && probe_ms >= probe_up_ms) {
++                probe_phase = 2;
++                for (const nxrt::play::InputId &id : probe_keys) {
++                    nxrt::input::Event e;
++                    e.type = nxrt::input::EventType::KeyUp;
++                    e.u.key.scancode = id.code;
++                    nxrt::input::queue_push(e);
++                }
++                NXLOG_I("input", "probe: %s up at %ld ms", probe_spec, probe_up_ms);
++            }
++        }
++    }
++    // Mouse camera (the behaviour Xenoblade 2 uses, xc2_boot.cpp): capture the pointer (relative, raw and unaccelerated
++    // counts) while the game has the focus and no page is open, and turn the counts into right-stick deflection for
++    // this poll. [xc2] mouse_capture = 0 leaves the pointer to the game; [mouse] camera_capture and stick_scale are
++    // the F1 page's live values (controls.ini).
++    static const bool ini_mouse_cam = nxrt::config_get_bool("xc2", "mouse_capture", true);
++    const bool mouse_cam = ini_mouse_cam && nxrt::play::live_pad_config().mouse_camera_capture;
++    static const bool mouse_invert_y = nxrt::config_get_bool("xc2", "mouse_invert_y", false);
++    static bool mouse_held = false;
++    static nxrt::play::MouseCamera mouse_cam_state;   // mouse counts -> right stick, one bucket per presented frame
++    // A headless diagnostic run has no window to focus, so XC3_INPUT_PROBE also turns the camera on: the pointer would
++    // be captured for real with a window, and with the probe the motion comes from XC3_INPUT_PROBE_MOUSE instead.
++    const bool want_mouse = mouse_cam && ((own != nullptr && focused && !menu_blocked) || probe_active);
++    if (want_mouse != mouse_held) {
++        mouse_held = want_mouse;
++        nxrt::play::set_external_mouse_capture(mouse_held);
++        nxrt::platform::set_relative_mouse(mouse_held);
++        if (mouse_held) nxrt::input::mouse_delta_take();   // drop whatever piled up before the capture
++        else mouse_cam_state.reset();                      // no leftover deflection or counts after a release
++        NXLOG_I("input", "mouse camera %s", mouse_held ? "on (pointer captured)" : "off");
++    }
+     // one line the first time a mapped key is down, so a hands-on session can be told from "the keyboard is not seen"
+     static bool said_focus = false;
+     if (!said_focus && own && (down('W') || down(VK_SPACE) || down(VK_RETURN) || down(VK_ESCAPE) || down('A'))) {
+@@ -262,29 +349,69 @@
+         NXLOG_I("input", "keyboard seen: window %p, foreground %p (%s)", static_cast<void *>(own), static_cast<void *>(fg),
+                 focused ? "keys go to the game" : "the game does not have the focus: keys are ignored");
+     }
+-    if (focused && !menu_blocked) {
+-        // left stick: WASD or the arrow keys; right stick (camera): IJKL
+-        if (down('W') || down(VK_UP)) ky += 32767;
+-        if (down('S') || down(VK_DOWN)) ky -= 32767;
+-        if (down('D') || down(VK_RIGHT)) kx += 32767;
+-        if (down('A') || down(VK_LEFT)) kx -= 32767;
+-        if (down('I')) kly += 32767;
+-        if (down('K')) kly -= 32767;
+-        if (down('L')) klx += 32767;
+-        if (down('J')) klx -= 32767;
+-        // face buttons and shoulders: Space/Enter = A, Backspace/Esc = B, U = X, O = Y, Q/E = L/R, 1/2 = ZL/ZR
+-        if (down(VK_SPACE) || down(VK_RETURN)) kb |= btn(kBtnA);
+-        if (down(VK_BACK)) kb |= btn(kBtnB);   // ESC queda libre para el menú in-game (overlay_key)
+-        if (down('U')) kb |= btn(kBtnX);
+-        if (down('O')) kb |= btn(kBtnY);
+-        if (down('Q')) kb |= btn(kBtnL);
+-        if (down('E')) kb |= btn(kBtnR);
+-        if (down('1')) kb |= btn(kBtnZL);
+-        if (down('2')) kb |= btn(kBtnZR);
+-        if (down(VK_TAB) || down(VK_OEM_PLUS)) kb |= btn(kBtnPlus);
+-        if (down(VK_OEM_MINUS)) kb |= btn(kBtnMinus);
+-        if (down(VK_SHIFT)) kb |= btn(kBtnStickL);
+-        if (down(VK_CONTROL)) kb |= btn(kBtnStickR);
++    // Keyboard and mouse buttons: play mode's binding engine owns them (the factory defaults are the xc3ns2 adapter's
++    // table, rebindable in the F1 page). This source replaces play's own PlaySource on purpose, so ask the engine
++    // directly; the same table supplies the d-pad and stick bindings.
++    if ((focused && !menu_blocked) || probe_active) {
++        uint64_t eb = 0;
++        float blx = 0, bly = 0, brx = 0, bry = 0;
++        if (nxrt::play::binding_output(nxrt::FrameLimiter::now_ns(), &eb, &blx, &bly, &brx, &bry)) {
++            kb |= eb;
++            if (blx != 0.0f || bly != 0.0f) {
++                kx += static_cast<int>(std::lround(blx * 32767.0f));
++                ky += static_cast<int>(std::lround(bly * 32767.0f));
++            }
++            if (brx != 0.0f || bry != 0.0f) {
++                klx += static_cast<int>(std::lround(brx * 32767.0f));
++                kly += static_cast<int>(std::lround(bry * 32767.0f));
++            }
++        }
++        if (mouse_held) {
++            // XC3_INPUT_PROBE_MOUSE=dx,dy (diagnostic): feed the same accumulator the SDL motion handler feeds, spread
++            // over the first ~120 ms, so a headless run proves the mouse -> right stick -> hid path without a pointer.
++            static const nxrt::input::MouseDelta probe_mouse = [] {
++                nxrt::input::MouseDelta d{};
++                if (const char* s = std::getenv("XC3_INPUT_PROBE_MOUSE")) std::sscanf(s, "%lf,%lf", &d.dx, &d.dy);
++                return d;
++            }();
++            static int probe_mouse_ticks = (probe_mouse.dx != 0.0 || probe_mouse.dy != 0.0) ? 24 : 0;
++            if (probe_mouse_ticks > 0) {
++                --probe_mouse_ticks;
++                nxrt::input::mouse_delta_add(probe_mouse.dx / 24.0, probe_mouse.dy / 24.0);
++            }
++            // This source is polled every 5 ms but the guest samples the pad once a frame, at a phase we do not
++            // control: the hid sampler overwrites the shared pad memory 200 times a second while the guest reads it
++            // once per frame. Bucketing the counts per game frame (stats().frames, one per Update hook) and *holding*
++            // that deflection for the whole frame makes the stick the guest reads independent of where in its frame
++            // it reads: the counts that arrived in that frame divided by the counts for full deflection, and the
++            // excess carried over the next two frames. A per-poll decay would instead show a slow move for one poll
++            // and lose it before the guest reads, while a fast move would depend on the sampling phase. Holding the
++            // frame bucket keeps both cases stable.
++            const nxrt::input::MouseDelta d = nxrt::input::mouse_delta_take();
++            mouse_cam_state.add(d.dx, d.dy);
++            const double full = (std::max)(1.0, static_cast<double>(nxrt::play::live_pad_config().mouse_stick_scale));
++            const nxrt::play::MouseCamera::Output out =
++                mouse_cam_state.sample(nxrt::play::stats().frames, full, mouse_invert_y);
++            if (out.x != 0.0 || out.y != 0.0) {
++                klx += static_cast<int>(std::lround(out.x * 32767.0));
++                kly += static_cast<int>(std::lround(out.y * 32767.0));
++            }
++        }
++    }
++    // XC3_INPUT_DEBUG=1: one line whenever the binding engine's contribution changes, so a run's log shows what the
++    // keyboard/mouse path produced before it is merged with the pad (the hid service's readback shows the memory).
++    static const bool input_dbg = std::getenv("XC3_INPUT_DEBUG") != nullptr;
++    if (input_dbg) {
++        static uint64_t last_kb = ~0ull;
++        static int last_kx = 0, last_ky = 0, last_klx = 0, last_kly = 0;
++        if (kb != last_kb || kx != last_kx || ky != last_ky || klx != last_klx || kly != last_kly) {
++            last_kb = kb;
++            last_kx = kx;
++            last_ky = ky;
++            last_klx = klx;
++            last_kly = kly;
++            NXLOG_I("input", "xb3 binding: buttons=0x%llx move %d,%d camera %d,%d", static_cast<unsigned long long>(kb), kx, ky, klx, kly);
++        }
+     }
+     if (focused) {
+         // F12: write the next presented frame as shots_manual/shot_NNNN.png (RGBA8). Works any time, also mid-cutscene.
+@@ -352,8 +479,11 @@
+     // mouse -> touch (HANDOVER 86.14): the 3.0.0 guest ignores the pad's button bits, so the menu can still be driven by clicking
+     // it. Left button down = one finger at the pointer, scaled from the window's client area to the 1280x720 touch screen.
+     // XC2_NO_TOUCH=1 turns it off.
++    // With the camera capturing the pointer, the absolute cursor position is frozen (the OS cursor is parked while
++    // relative mode is on), so an absolute touch there would click the same screen point again and again. The keyboard
++    // and pad bindings drive the menus; the pointer touch stays available with camera capture off (F1 Mouse tab).
+     static const bool touch_off = std::getenv("XC2_NO_TOUCH") != nullptr;
+-    if (!touch_off && focused && own && !menu_blocked) {
++    if (!touch_off && !mouse_held && focused && own && !menu_blocked) {
+         POINT pt{};
+         RECT rc{};
+         if (::GetCursorPos(&pt) && ::ScreenToClient(own, &pt) && ::GetClientRect(own, &rc)) {
+@@ -2585,16 +2715,12 @@
+                 return 0;
+             }
+         }
+-        nxrt::play::StartOptions po;
+-        po.device = gfx_device.get();
+-        po.renderer = gfx_renderer.get();
+-        po.window = !headless;
+-        po.overlay = !headless;
+-        nxrt::play::start(po);
+     }
+     // Input: the hid service reads this source every 5 ms. It is live (keyboard + first gamepad, see LiveInput above)
+     // and carries the scripted XC2_PRESS presses on top, so a run can be driven by a script, by a human, or both.
+-    // Must be set after play::start, which installs its own source.
++    // The source is registered *after* play::start below: play::start installs play mode's own PlaySource, which
++    // would otherwise replace this live source and drop the mouse-camera path (play::start now runs after the
++    // module loop, so the registration had to move with it).
+     auto input_src = std::make_shared<LiveInput>();
+     {
+         nxrt::hid::InputSnapshot snap{};
+@@ -2604,11 +2730,11 @@
+         snap.npad[9].style = nxrt::hid::NpadStyle::Handheld;
+         input_src->set(snap);
+         route::g_route_t0 = std::chrono::steady_clock::now();   // the origin XC2_ROUTE_OUT and XC2_ROUTE share
+-        nxrt::hid::set_input_source(input_src);
+         std::fprintf(stderr,
+-                     "input: live keyboard/gamepad on (WASD or arrows = move, IJKL = camera, Space/Enter = A, "
+-                     "Backspace/Esc = B, U = X, O = Y, Q = L, E = R, 1/2 = ZL/ZR, Tab or + = PLUS, - = MINUS, "
+-                     "Shift/Ctrl = stick clicks, F12 = screenshot into shots_manual\\\\); XC2_NO_INPUT=1 turns it off\n");
++                     "input: live keyboard/mouse/gamepad on (WASD or arrows = move, IJKL = look, E/Mouse1/Enter = A, "
++                     "Space/Backspace/Esc = B, 1/2/3/4 = Y/A/B/X, Q/R = ZL/ZR, G/F = L/R, Tab = PLUS, V = MINUS, "
++                     "M = left stick, Z/C or the wheel = d-pad, Left Ctrl = right stick, mouse = camera; every key is "
++                     "rebindable in F1, F12 = screenshot); XC2_NO_INPUT=1 turns it off\n");
+     }
+     if (const char* press = std::getenv("XC2_PRESS")) {
+         std::shared_ptr<nxrt::hid::ManualInputSource> src = input_src;   // presses land in the live source too
+@@ -2741,6 +2867,22 @@
+     g_sdk_base = module_base("sdk");
+     g_rtld_base = module_base("rtld");
+ 
++    // play::start installs the game's install_render hooks, and the XC3 scene hooks verify the
++    // guest words of `main` before binding anything. The guest image must therefore be mapped first;
++    // play::start used to run before the module loop above, which made every scene-site check fail on
++    // an unmapped main. Everything play::start needs (device, renderer, window mode, config) exists.
++    {
++        nxrt::play::StartOptions po;
++        po.device = gfx_device.get();
++        po.renderer = gfx_renderer.get();
++        po.window = !headless;
++        po.overlay = !headless;
++        nxrt::play::start(po);
++        // play::start installs its own PlaySource. Register the live keyboard/mouse/gamepad source after it so the
++        // binding engine (F1 rebindings) and the mouse-camera accumulator above are the ones the hid service samples.
++        nxrt::hid::set_input_source(input_src);
++    }
++
+     // Model-spawn probe (XC2_MODEL_PROBE=1): "did the engine ever create this model?", logged with its arguments. Works
+     // without a re-lift: both site addresses are already in build\sites-main.txt (HANDOVER 19.9, step P3).
+ #if 0  // XC3: ganchos del main de XC2, no aplican
