@@ -45,7 +45,7 @@ pub const XB3_NATIVE_MANIFEST_REL: &str = "build/native/install-manifest.json";
 pub const XB3_SHADER_CACHE_REL: &str = "shader_cache/spirv";
 /// The runtime language slot UNBURGER Switch 2 needs (the Switch name, not `ja`).
 pub const XB3_REQUIRED_LANGUAGE: &str = "Japanese";
-/// The UNBURGER mod folder name. The same name is used by both titles' providers.
+/// The UNBURGER mod folder name. The other providers use the same name.
 pub const XB3_MOD_DIR_NAME: &str = "UNBURGER";
 /// The NUP `--dlc` add-on directory relative to the XB3 install root.
 pub const XB3_DLC_REL: &str = "dump/dlc";

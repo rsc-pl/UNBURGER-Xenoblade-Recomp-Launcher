@@ -254,8 +254,8 @@ void pipeline_cache_flush() {
 }
 
 bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
-// Word by word: byte by byte it was ~300 dependent multiplies a lookup, and the render thread looks up a key for most draws (~1,700 a
-// frame in Dagsion; rt agent). Only the in-memory map g_gfx uses it. Keys are zeroed before they are filled (padding too).
+// Word by word: byte by byte it costs a dependent multiply per byte, and the render thread hashes a key for most draws.
+// Only the in-memory map g_gfx uses it. Keys are zeroed before they are filled (padding too).
 uint64_t GraphicsKey::hash() const {
     static_assert(sizeof(GraphicsKey) % 8 == 0, "GraphicsKey is hashed in 8-byte words");
     const uint8_t* p = reinterpret_cast<const uint8_t*>(this);
@@ -1279,7 +1279,7 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     return pipe;
 }
 
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, DeferPolicy may_defer) {
     const uint64_t h = key.hash();
     GfxFastSlot& fs = g_gfx_fast[h & (kGfxFastSlots - 1)];
     if (fs.gen == g_gfx_fast_gen && fs.hash == h && fs.key == key) {
@@ -1319,7 +1319,7 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     }
     std::shared_ptr<PipeUpgrade> up;
     bool pending = false;
-    pipe = gpl_link(key, layout, later ? nullptr : &up, &pending); // linked from shader parts compiled ahead (null: not eligible or a part failed)
+    pipe = gpl_link(key, layout, later ? nullptr : &up, &pending, may_defer); // linked from shader parts compiled ahead (null: not eligible or a part failed)
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
     if (pending && !later) return VK_NULL_HANDLE;   // its parts are compiling in the background: the draw is skipped, the next one asks again

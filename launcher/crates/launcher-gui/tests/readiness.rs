@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! One authoritative installation readiness drives every Play control.
 //!
-//! Every fixture lives under `/tmp`. No worker thread is started, no process is spawned, no
-//! socket is opened, and the real install (if any) is never touched. A fake execution backend is
-//! injected and locked so a rescan stays deterministic and hermetic.
+//! Every fixture lives in the system temporary directory. No worker thread is started, no process
+//! is spawned, no socket is opened, and the real install (if any) is never touched. A fake
+//! execution backend is injected and locked so a rescan stays deterministic and hermetic.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -449,6 +449,10 @@ fn tab_switching_preserves_the_same_play_decision() {
 
     for tab in Tab::ALL {
         let _ = update(&mut app, Message::TabSelected(tab));
+        if !app.tab_available(tab) {
+            assert_ne!(app.tab, tab, "{} is not offered", tab.label());
+            continue;
+        }
         assert_eq!(app.tab, tab);
         assert!(
             app.play_availability().enabled,

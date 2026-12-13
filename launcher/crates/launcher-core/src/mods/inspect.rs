@@ -9,24 +9,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::game::GameKind;
+
 use super::cheat::{parse_cheat_file, CheatItem};
+use super::compat::{self, ModEdition};
 use super::conflicts::{compute_conflicts, ConflictGroup, ModConflict};
 use super::options::{parse_mod_json, ModOptionSpec};
 use super::patch::{
     build_id_matches, parse_ips, parse_pchtxt, read_nso_info, sha256_hex, IpsMagic, NsoInfo,
-    APP_ID, RETAIL_BUILD_ID, TARGET_MAIN_BUILD_ID_40,
+    RETAIL_BUILD_ID, TARGET_MAIN_BUILD_ID_40,
 };
 use super::state::{read_cheats_enabled, read_choices, read_mods_state, ModsState};
-
-pub const NS2_COMMON_BDAT_TABLES: u32 = 926;
-pub const NS1_COMMON_BDAT_TABLES: u32 = 844;
-#[allow(dead_code)]
-pub const SUPPORTED_GAME_VERSION: &str = "3.0.1";
 
 /// Paths the mod manager reads. `save` is recorded so deletion can prove it never leaves `mods/`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,17 +31,28 @@ pub struct ModsPaths {
     pub root: PathBuf,
     pub config: PathBuf,
     pub exefs: PathBuf,
+    /// The selected title, or `None` for a structural-only scan without a title context.
+    pub game: Option<GameKind>,
+    /// The installed RomFS the game's own data files are read from.
+    pub romfs: PathBuf,
     pub build: PathBuf,
     pub logs: PathBuf,
     pub save: PathBuf,
 }
 
 impl ModsPaths {
-    pub fn from_layout(layout: &crate::storage::StorageLayout) -> Self {
+    pub fn from_layout(layout: &crate::storage::StorageLayout, game: GameKind) -> Self {
+        let romfs = if layout.shared.romfs.is_dir() {
+            layout.shared.romfs.clone()
+        } else {
+            layout.shared.romfs_mount.clone()
+        };
         Self {
             root: layout.shared.mods.clone(),
             config: layout.shared.config.clone(),
             exefs: layout.shared.exefs.clone(),
+            game: Some(game),
+            romfs,
             // The M3 state is shared by both targets: the patched ExeFS and the lift inputs are
             // the same files, so `m3_pending.json`/`m3_applied.json` live under the shared
             // `build/` directory. A native manifest lives under `build/native/`, but it is link
@@ -58,16 +66,27 @@ impl ModsPaths {
         }
     }
 
+    /// A structural-only scan for a test or utility caller. Production callers name the selected
+    /// title through [`Self::from_layout`] so the data comparison never guesses.
     pub fn for_root(root: impl Into<PathBuf>) -> Self {
-        let root = root.into();
+        let root: PathBuf = root.into();
         Self {
             root: root.join("mods"),
             config: root.join("nxrt.ini"),
             exefs: root.join("exefs"),
+            game: None,
+            romfs: root.join("romfs"),
             build: root.join("build"),
             logs: root.join("work").join("logs"),
             save: root.join("save"),
         }
+    }
+
+    /// The same paths as [`Self::for_root`], with the selected title for data compatibility.
+    pub fn for_root_for(root: impl Into<PathBuf>, game: GameKind) -> Self {
+        let mut paths = Self::for_root(root);
+        paths.game = Some(game);
+        paths
     }
 
     pub fn setup_log(&self) -> PathBuf {
@@ -148,6 +167,9 @@ pub struct ModItem {
     pub meta_error: Option<String>,
     pub version_mismatch: bool,
     pub empty: bool,
+    /// The edition the mod's own tree belongs to, from structural markers only.
+    pub edition: ModEdition,
+    /// A container, data-count or edition defect. `None` means the checks that could run passed.
     pub bdat_error: Option<String>,
     pub options: Vec<ModOptionSpec>,
     pub cheats: Vec<CheatItem>,
@@ -323,17 +345,32 @@ pub fn resolve_order(present: &[String], ini_order: &[String]) -> Vec<String> {
     out
 }
 
-pub fn base_romfs_dir(mod_dir: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![
-        mod_dir.join("romfs"),
-        mod_dir
-            .join("atmosphere")
-            .join("contents")
-            .join(APP_ID)
-            .join("romfs"),
-        mod_dir.join("contents").join(APP_ID).join("romfs"),
-        mod_dir.join(APP_ID).join("romfs"),
-    ];
+/// The application directories an emulator-style mod tree may use for the selected title. The
+/// names differ per title; the shared base Title ID alone is not enough for XBX.
+fn title_app_ids(game: Option<GameKind>) -> Vec<String> {
+    let Some(game) = game else {
+        return Vec::new();
+    };
+    let profile = game.profile();
+    vec![
+        format!("{:016X}", profile.base_title_id),
+        format!("{:016X}", profile.program_title_id),
+    ]
+}
+
+pub fn base_romfs_dir(mod_dir: &Path, game: Option<GameKind>) -> Option<PathBuf> {
+    let mut candidates = vec![mod_dir.join("romfs")];
+    for app_id in title_app_ids(game) {
+        candidates.push(
+            mod_dir
+                .join("atmosphere")
+                .join("contents")
+                .join(&app_id)
+                .join("romfs"),
+        );
+        candidates.push(mod_dir.join("contents").join(&app_id).join("romfs"));
+        candidates.push(mod_dir.join(&app_id).join("romfs"));
+    }
     if let Ok(entries) = fs::read_dir(mod_dir.join("atmosphere").join("contents")) {
         for entry in entries.flatten() {
             if entry.path().join("romfs").is_dir() {
@@ -344,18 +381,21 @@ pub fn base_romfs_dir(mod_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_dir())
 }
 
-pub fn patch_roots(mod_dir: &Path) -> Vec<PathBuf> {
+pub fn patch_roots(mod_dir: &Path, game: Option<GameKind>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for candidate in [
-        mod_dir.join("exefs"),
-        mod_dir
-            .join("atmosphere")
-            .join("contents")
-            .join(APP_ID)
-            .join("exefs"),
-        mod_dir.join("contents").join(APP_ID).join("exefs"),
-        mod_dir.join(APP_ID).join("exefs"),
-    ] {
+    let mut candidates = vec![mod_dir.join("exefs")];
+    for app_id in title_app_ids(game) {
+        candidates.push(
+            mod_dir
+                .join("atmosphere")
+                .join("contents")
+                .join(&app_id)
+                .join("exefs"),
+        );
+        candidates.push(mod_dir.join("contents").join(&app_id).join("exefs"));
+        candidates.push(mod_dir.join(&app_id).join("exefs"));
+    }
+    for candidate in candidates {
         if candidate.is_dir() {
             roots.push(candidate);
         }
@@ -376,18 +416,21 @@ pub fn patch_roots(mod_dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
-pub fn cheat_roots(mod_dir: &Path) -> Vec<PathBuf> {
+pub fn cheat_roots(mod_dir: &Path, game: Option<GameKind>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for candidate in [
-        mod_dir.join("cheats"),
-        mod_dir
-            .join("atmosphere")
-            .join("contents")
-            .join(APP_ID)
-            .join("cheats"),
-        mod_dir.join("contents").join(APP_ID).join("cheats"),
-        mod_dir.join(APP_ID).join("cheats"),
-    ] {
+    let mut candidates = vec![mod_dir.join("cheats")];
+    for app_id in title_app_ids(game) {
+        candidates.push(
+            mod_dir
+                .join("atmosphere")
+                .join("contents")
+                .join(&app_id)
+                .join("cheats"),
+        );
+        candidates.push(mod_dir.join("contents").join(&app_id).join("cheats"));
+        candidates.push(mod_dir.join(&app_id).join("cheats"));
+    }
+    for candidate in candidates {
         if candidate.is_dir() {
             roots.push(candidate);
         }
@@ -481,102 +524,12 @@ fn archive_record_count(layers: &[PathBuf]) -> usize {
     count
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BdatCheck {
-    Ok { tables: u32, compressed: bool },
-    Mismatch { tables: u32, compressed: bool },
-    Invalid(String),
-}
-
-fn inspect_common_bdat(path: &Path) -> BdatCheck {
-    let Ok(mut file) = fs::File::open(path) else {
-        return BdatCheck::Invalid("cannot open common.bdat".into());
-    };
-    let mut head = [0u8; 0x30];
-    let read = match file.read(&mut head) {
-        Ok(read) => read,
-        Err(error) => return BdatCheck::Invalid(format!("cannot read common.bdat: {error}")),
-    };
-    if read < 8 {
-        return BdatCheck::Invalid("common.bdat is too small (< 8 bytes)".into());
-    }
-    if &head[..4] == b"xbc1" {
-        if read < 0x30 {
-            return BdatCheck::Invalid("truncated xbc1 header in common.bdat".into());
-        }
-        let mut decoder = flate2::read::ZlibDecoder::new(file);
-        let mut raw = [0u8; 8];
-        if let Err(error) = decoder.read_exact(&mut raw) {
-            return BdatCheck::Invalid(format!("failed to decompress xbc1 common.bdat: {error}"));
-        }
-        let tables = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        return if tables == NS2_COMMON_BDAT_TABLES {
-            BdatCheck::Ok {
-                tables,
-                compressed: true,
-            }
-        } else {
-            BdatCheck::Mismatch {
-                tables,
-                compressed: true,
-            }
-        };
-    }
-    let tables = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-    if tables == NS2_COMMON_BDAT_TABLES {
-        BdatCheck::Ok {
-            tables,
-            compressed: false,
-        }
-    } else {
-        BdatCheck::Mismatch {
-            tables,
-            compressed: false,
-        }
-    }
-}
-
-fn check_layers_common_bdat(layers: &[PathBuf]) -> Option<String> {
-    fn find(dir: &Path) -> Option<PathBuf> {
-        let entries = fs::read_dir(dir).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(hit) = find(&path) {
-                    return Some(hit);
-                }
-            } else if path.is_file()
-                && entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case("common.bdat")
-            {
-                return Some(path);
-            }
-        }
-        None
-    }
-    for layer in layers {
-        if let Some(bdat) = find(layer) {
-            match inspect_common_bdat(&bdat) {
-                BdatCheck::Ok { .. } => {}
-                BdatCheck::Mismatch { tables, .. } => {
-                    return Some(format!(
-                        "common.bdat has {tables} tables (NS2 3.0.1 requires {NS2_COMMON_BDAT_TABLES}; NS1 has {NS1_COMMON_BDAT_TABLES})"
-                    ));
-                }
-                BdatCheck::Invalid(message) => return Some(message),
-            }
-        }
-    }
-    None
-}
-
 /// True when the mod carries a DLC-style LayeredFS tree instead of only the base game overlay.
-pub fn has_dlc_layeredfs(mod_dir: &Path) -> bool {
+pub fn has_dlc_layeredfs(mod_dir: &Path, game: Option<GameKind>) -> bool {
     if mod_dir.join("aoc").is_dir() {
         return true;
     }
+    let base_ids = title_app_ids(game);
     for base in [
         mod_dir.join("atmosphere").join("contents"),
         mod_dir.join("contents"),
@@ -586,7 +539,7 @@ pub fn has_dlc_layeredfs(mod_dir: &Path) -> bool {
         };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.eq_ignore_ascii_case(APP_ID) {
+            if base_ids.iter().any(|id| name.eq_ignore_ascii_case(id)) {
                 continue;
             }
             if name.len() >= 16 && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -624,10 +577,14 @@ struct DiscoveredPatch {
     build_id: String,
 }
 
-fn scan_mod_patches(mod_name: &str, mod_dir: &Path) -> Vec<DiscoveredPatch> {
+fn scan_mod_patches(
+    mod_name: &str,
+    mod_dir: &Path,
+    game: Option<GameKind>,
+) -> Vec<DiscoveredPatch> {
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut out = Vec::new();
-    for root in patch_roots(mod_dir) {
+    for root in patch_roots(mod_dir, game) {
         let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
@@ -697,6 +654,7 @@ struct ScannedCheats {
 fn scan_mod_cheats(
     mod_name: &str,
     mod_dir: &Path,
+    game: Option<GameKind>,
     main_build_id: Option<&str>,
     main_text_end: u64,
     enabled_titles: Option<&BTreeSet<String>>,
@@ -706,7 +664,7 @@ fn scan_mod_cheats(
         code_patches: Vec::new(),
     };
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    for root in cheat_roots(mod_dir) {
+    for root in cheat_roots(mod_dir, game) {
         let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
@@ -986,13 +944,17 @@ pub fn compute_snapshot(paths: &ModsPaths) -> ModsSnapshot {
     let mut path_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut module_owners: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
+    let supported_game = paths
+        .game
+        .map(|game| game.profile().required_game_version());
+
     for (index, folder) in ordered.iter().enumerate() {
         let mod_dir = paths.root.join(folder);
         let enabled = !state.disabled.contains(folder);
-        let parsed = parse_mod_json(&mod_dir, choices.get(folder));
+        let parsed = parse_mod_json(&mod_dir, choices.get(folder), supported_game);
 
         let mut layers = Vec::new();
-        if let Some(base) = base_romfs_dir(&mod_dir) {
+        if let Some(base) = base_romfs_dir(&mod_dir, paths.game) {
             layers.push(base);
         }
         for option in &parsed.options {
@@ -1014,11 +976,13 @@ pub fn compute_snapshot(paths: &ModsPaths) -> ModsSnapshot {
         }
         let has_romfs = !logical_paths.is_empty();
         let has_archive = layers.iter().any(|layer| has_archive_content(layer));
-        let dlc_layeredfs = has_dlc_layeredfs(&mod_dir);
-        let bdat_error = check_layers_common_bdat(&layers);
+        let dlc_layeredfs = has_dlc_layeredfs(&mod_dir, paths.game);
+        let edition = compat::detect_edition(&mod_dir, &layers);
+        let bdat_error =
+            compat::check_mod(paths.game, &paths.romfs, &paths.config, &layers, edition);
         let archive_records = archive_record_count(&layers);
 
-        let patches = scan_mod_patches(folder, &mod_dir);
+        let patches = scan_mod_patches(folder, &mod_dir, paths.game);
         let mut matched = 0usize;
         let mut unmatched = 0usize;
         let mut matches: Vec<(String, DiscoveredPatch)> = Vec::new();
@@ -1038,6 +1002,7 @@ pub fn compute_snapshot(paths: &ModsPaths) -> ModsSnapshot {
         let scanned_cheats = scan_mod_cheats(
             folder,
             &mod_dir,
+            paths.game,
             Some(&main_build_id),
             main_text_end,
             cheats_enabled.get(folder),
@@ -1124,6 +1089,7 @@ pub fn compute_snapshot(paths: &ModsPaths) -> ModsSnapshot {
             meta_error: parsed.error,
             version_mismatch: parsed.version_mismatch,
             empty,
+            edition,
             bdat_error,
             options: parsed.options,
             cheats: scanned_cheats.items,
@@ -1217,7 +1183,7 @@ pub fn rebuild_plan(paths: &ModsPaths) -> RebuildPlan {
             continue;
         }
         let mut matches = Vec::new();
-        for patch in scan_mod_patches(&item.folder, &mod_dir) {
+        for patch in scan_mod_patches(&item.folder, &mod_dir, paths.game) {
             if let Some((module, info)) = exefs_info
                 .iter()
                 .find(|(_, info)| build_id_matches(&patch.build_id, &info.build_id))
@@ -1229,6 +1195,7 @@ pub fn rebuild_plan(paths: &ModsPaths) -> RebuildPlan {
         let cheats = scan_mod_cheats(
             &item.folder,
             &mod_dir,
+            paths.game,
             Some(&snapshot.main_build_id),
             exefs_info
                 .get("main")

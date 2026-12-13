@@ -417,7 +417,7 @@ pub fn executable_path(game: GameKind, install_root: &Path) -> PathBuf {
 
 /// The directory the runtime resolves relative `[nvn] pipeline_cache` / `pipeline_keys` against:
 /// the Play working directory. XB2 runs from `work/native` (the literal `exefs\<module>` links),
-/// XB3 and XB1 from the install root.
+/// XB1, XB3 and XBX from the install root.
 pub fn runtime_work_dir(game: GameKind, install_root: &Path) -> PathBuf {
     match game {
         GameKind::Xc2 => install_root.join("work").join("native"),
@@ -425,6 +425,8 @@ pub fn runtime_work_dir(game: GameKind, install_root: &Path) -> PathBuf {
         // The XB1 boot runs with the install root as its working directory (see `xb1::boot_plan`),
         // so its `pipeline_keys.bin` and `pipeline_cache.bin` sit beside `xc1_boot`.
         GameKind::Xc1 => install_root.to_path_buf(),
+        // The XBX boot uses the same install-root working directory.
+        GameKind::Xcx => install_root.to_path_buf(),
     }
 }
 
@@ -1372,6 +1374,18 @@ programs: 2\nprepared: 2\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         )
         .unwrap();
         assert!(compute_only.is_ready());
+    }
+
+    #[test]
+    fn xcx_prepare_paths_follow_the_install_root_working_directory() {
+        let (root, _) = installed("xcx");
+        write(&root.path().join("pipeline_keys.bin"), b"NXPKEYS2root");
+        let (keys, cache) = prepare_paths(GameKind::Xcx, root.path());
+        assert_eq!(keys, root.path().join("pipeline_keys.bin"));
+        assert_eq!(cache, root.path().join("pipeline_cache.bin"));
+        // The XBX boot runs from the install root, so the prefill watches the same file Play
+        // appends and the preparation reads.
+        assert!(!keys.starts_with(root.path().join("work")));
     }
 
     #[test]

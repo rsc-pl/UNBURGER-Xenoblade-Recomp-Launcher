@@ -184,6 +184,10 @@ pub enum Message {
     UpscalerRefresh,
     RefreshPreview,
     SettingChanged(String, String),
+    /// Move one character slider. The value is a percentage; the page clamps it to 20 to 140.
+    CharacterBustChanged(u32, u8),
+    /// Return one character to its original appearance (100 percent) in the draft only.
+    CharacterRowReset(u32),
     /// Choose the per-game CPU scheduling policy. Persisted in the launcher document; it applies
     /// at the next Play and never starts Setup or invalidates the shader cache.
     SchedPolicySelected(launcher_core::sched::SchedPolicy),

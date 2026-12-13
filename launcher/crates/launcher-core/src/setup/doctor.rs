@@ -471,7 +471,12 @@ fn check_native_runtime_tools() -> DoctorCheck {
     }
 }
 
-fn check_dlc(input: &GameInput, aoc_dir: Option<&Path>) -> DoctorCheck {
+fn check_dlc(
+    game: crate::game::GameKind,
+    input: &GameInput,
+    install_root: &Path,
+    aoc_dir: Option<&Path>,
+) -> DoctorCheck {
     if let Some(dir) = aoc_dir {
         return DoctorCheck {
             id: "dlc",
@@ -488,6 +493,9 @@ fn check_dlc(input: &GameInput, aoc_dir: Option<&Path>) -> DoctorCheck {
             },
         };
     }
+    if game == crate::game::GameKind::Xcx {
+        return check_xcx_dlc(input, install_root);
+    }
     let found = dump_root(input)
         .map(|root| root.join("dlc").is_dir())
         .unwrap_or(false);
@@ -500,6 +508,39 @@ fn check_dlc(input: &GameInput, aoc_dir: Option<&Path>) -> DoctorCheck {
             "dlc/ was found in the dump and will be linked when present".into()
         } else {
             "no dlc/ folder was found; add-on content is optional".into()
+        },
+    }
+}
+
+/// XBX keeps the add-on titles beside the extracted `base/` tree (`nup_dump/dlc/<title>/romfs`),
+/// not under `<dump_root>/dlc`. The same folder must be found whether Setup receives the dump
+/// root, the extracted `base/` folder, or the resumed install-root ExeFS view. The runtime reads
+/// that folder through `NXRT_AOC_DIR`; this check only reports it.
+fn check_xcx_dlc(input: &GameInput, install_root: &Path) -> DoctorCheck {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(root) = dump_root(input) {
+        candidates.push(root.join("dlc"));
+        if root.file_name().and_then(|name| name.to_str()) == Some("base") {
+            if let Some(parent) = root.parent() {
+                candidates.push(parent.join("dlc"));
+            }
+        }
+    }
+    candidates.push(install_root.join("nup_dump").join("dlc"));
+    candidates.push(install_root.join("dump").join("dlc"));
+    candidates.push(install_root.join("game").join("dlc-301"));
+    let found = candidates.into_iter().find(|dir| dir.is_dir());
+    DoctorCheck {
+        id: "dlc",
+        title: "Add-on content",
+        ok: true,
+        warning: found.is_none(),
+        detail: match found {
+            Some(dir) => format!(
+                "add-on content was found at {}; the runtime will read it",
+                dir.display()
+            ),
+            None => "no add-on content folder was found; it is optional".into(),
         },
     }
 }
@@ -652,7 +693,12 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
         checks.push(dump);
     }
 
-    checks.push(check_dlc(inputs.input, inputs.aoc_dir));
+    checks.push(check_dlc(
+        inputs.game,
+        inputs.input,
+        inputs.install_root,
+        inputs.aoc_dir,
+    ));
 
     // The evidence the *matching* setup step records. XB3's lift runs inside the native link and
     // records `build/lift/<module>/module_<module>.cpp`; the Windows/XB2 path records the `lift`
@@ -663,6 +709,9 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
         crate::game::GameKind::Xc2 => lift_is_reusable(inputs.install_root),
         crate::game::GameKind::Xc1 => {
             crate::setup::xb1::xb1_patched_exefs_complete(inputs.install_root)
+        }
+        crate::game::GameKind::Xcx => {
+            crate::setup::xcx::xcx_patched_exefs_complete(inputs.install_root)
         }
     };
     checks.push(DoctorCheck {
@@ -806,6 +855,100 @@ mod tests {
         assert!(report.jobs >= 1);
         assert!(report.checks.iter().any(|c| c.id == "dump" && c.ok));
         assert!(report.checks.iter().any(|c| c.id == "lift"));
+    }
+
+    fn xcx_module_nso(module: &str) -> Vec<u8> {
+        let profile = crate::game::GameKind::Xcx.profile();
+        let build_id = profile
+            .module_build_id(module)
+            .or_else(|| (module == "main").then(|| profile.main_build_id()))
+            .expect("the XBX profile records every module identity");
+        let mut bytes = vec![0u8; 0x60];
+        bytes[..4].copy_from_slice(b"NSO0");
+        for index in 0..20 {
+            bytes[0x40 + index] =
+                u8::from_str_radix(&build_id[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        bytes
+    }
+
+    fn xcx_dump_tree(root: &Path) -> PathBuf {
+        // This install is flat: `nup_dump/exefs` and `nup_dump/romfs`, with the add-on titles
+        // beside them under `nup_dump/dlc`. The BaseDir `base/` shape is covered by the `.nup`
+        // extraction tests.
+        let nup = root.join("nup_dump");
+        let exefs = nup.join("exefs");
+        let romfs = nup.join("romfs");
+        fs::create_dir_all(&exefs).unwrap();
+        fs::create_dir_all(&romfs).unwrap();
+        for module in crate::game::GameKind::Xcx.profile().modules {
+            fs::write(exefs.join(module), xcx_module_nso(module)).unwrap();
+        }
+        fs::write(romfs.join("sts.ard"), b"archive").unwrap();
+        for title in ["0100453019AA9001", "0100453019AA9002"] {
+            let addon = nup.join("dlc").join(title).join("romfs");
+            fs::create_dir_all(&addon).unwrap();
+            fs::write(addon.join("data.bin"), b"addon").unwrap();
+        }
+        nup
+    }
+
+    #[test]
+    fn xcx_dump_and_resumed_install_report_the_same_addon_content() {
+        let root = TempDir::new("xcx-dlc");
+        let (python, zig, _) = fixture(&root.0);
+        let nup = xcx_dump_tree(&root.0);
+
+        let dump_input = crate::setup::install_input::restore(crate::game::GameKind::Xcx, &root.0)
+            .input()
+            .cloned()
+            .expect("the extracted dump is a valid input");
+        assert!(
+            matches!(dump_input, GameInput::Dump(ref path) if path == &nup),
+            "{dump_input:?}"
+        );
+
+        std::os::unix::fs::symlink(nup.join("exefs"), root.0.join("exefs")).unwrap();
+        std::os::unix::fs::symlink(nup.join("romfs"), root.0.join("romfs")).unwrap();
+        assert!(
+            crate::setup::xcx::xcx_ingest_complete(&root.0),
+            "the resumed install must expose the ingested ExeFS and sts.ard: {:?}",
+            crate::setup::xcx::xcx_ingest(&root.0, &GameInput::Dump(nup.clone())).err()
+        );
+        let resumed = crate::setup::install_input::restore(crate::game::GameKind::Xcx, &root.0)
+            .input()
+            .cloned()
+            .expect("the ingested install is a valid input");
+        assert!(matches!(resumed, GameInput::Exefs { .. }), "{resumed:?}");
+
+        let expected = nup.join("dlc");
+        for (label, input) in [("dump", dump_input), ("resumed", resumed)] {
+            let mut d = inputs(&root.0, &input, &python, &zig);
+            d.game = crate::game::GameKind::Xcx;
+            d.build_target = crate::runtime::BuildTarget::LinuxGnu;
+            let report = evaluate_doctor(&d);
+            let check = report
+                .checks
+                .iter()
+                .find(|check| check.id == "dlc")
+                .expect("dlc check");
+            assert!(!check.warning, "{label}: {}", check.detail);
+            assert!(
+                check.detail.contains("add-on content was found"),
+                "{label}: {}",
+                check.detail
+            );
+            assert!(
+                check.detail.contains(&expected.display().to_string()),
+                "{label}: {}",
+                check.detail
+            );
+        }
+
+        // The runtime mapping is unchanged: the same folder the diagnostic names is the folder
+        // `NXRT_AOC_DIR` receives.
+        let paths = crate::setup::xcx::XcxPaths::new(&root.0);
+        assert_eq!(paths.aoc_dir(), Some(expected));
     }
 
     #[test]

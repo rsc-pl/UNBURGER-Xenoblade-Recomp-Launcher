@@ -47,6 +47,7 @@ pub mod shader_census;
 pub mod venv;
 pub mod xb1;
 pub mod xb3;
+pub mod xcx;
 
 pub use archive_shaders::{
     known_archive_names, native_shaders_complete, native_shaders_step_complete,

@@ -16,7 +16,8 @@ corresponding license texts are stored next to the sources under
 ## Shader harness
 
 `shader-harness/licenses/` contains the license texts for the harness components: Mesa NAK,
-Ryubing (Ryujinx), Sascha Willems' Vulkan samples, Smo-recomp and SuperMarioWonderRecomp. The
+Ryubing (Ryujinx), Sascha Willems' Vulkan samples, Smo-recomp, SuperMarioWonderRecomp and the .NET
+runtime (`Microsoft.NETCore.App`, MIT). The
 harness uses the Ryubing shader compiler and SPIR-V generator sources pinned in
 `shader-harness/third_party/ryubing/`; their license files are kept with that source tree.
 

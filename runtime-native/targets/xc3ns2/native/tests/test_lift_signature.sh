@@ -135,6 +135,7 @@ INSTALL="$FAKE/install"
 mkdir -p "$NATIVE" "$FRT/targets/shared" "$FRT/recomp/include/nxrecomp" "$FRT/recomp/include/nxrt" \
   "$INSTALL/work/native/obj"
 cp "$SCRIPT" "$NATIVE/build_native_boot.sh"
+cp "$REPO_TARGETS/shared/prepare_runtime_build.sh" "$FRT/targets/shared/prepare_runtime_build.sh"
 cp "$REPO_TARGETS/shared/runtime_freshness.sh" "$FRT/targets/shared/runtime_freshness.sh"
 cp "$REPO_TARGETS/shared/codegen_signature.sh" "$FRT/targets/shared/codegen_signature.sh"
 printf '#pragma once\n// ctx\n' >"$FRT/recomp/include/nxrecomp/ctx.h"

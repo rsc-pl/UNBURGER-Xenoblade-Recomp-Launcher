@@ -857,6 +857,9 @@ pub struct DiagnosticRequest<'a> {
     pub layout: &'a StorageLayout,
     pub launcher_version: String,
     pub upstream_version: Option<String>,
+    /// The selected title. The mod status uses it so a data comparison never borrows another
+    /// title's expectations.
+    pub game: GameKind,
     pub game_version: String,
     pub capability: Option<&'a CapabilityReport>,
     pub target: Option<&'a LaunchTarget>,
@@ -874,6 +877,7 @@ impl<'a> DiagnosticRequest<'a> {
             layout,
             launcher_version: crate::version::LAUNCHER_PRODUCT_VERSION.to_string(),
             upstream_version: None,
+            game,
             game_version: game.profile().required_game_version().to_string(),
             capability: None,
             target: None,
@@ -929,7 +933,7 @@ pub fn collect_diagnostics(request: &DiagnosticRequest<'_>) -> DiagnosticReport 
     let (proton, ge_proton) = collect_proton_manifest(request.proton_manifest.as_deref());
     let unburger = collect_unburger_manifest(&request.unburger_manifest);
     let config = collect_config_validation(layout);
-    let mods = collect_mods_status(layout);
+    let mods = collect_mods_status(layout, request.game);
     let voice = collect_voice_status(layout);
     let setup_log = read_log_tail_since(
         &DiagnosticsLayout::from_storage(layout).setup_log,
@@ -1311,8 +1315,8 @@ fn unmanaged_keys(nxrt: &Option<Ini>, controls: &Option<Ini>) -> Vec<String> {
     out
 }
 
-fn collect_mods_status(layout: &StorageLayout) -> ContentStatus {
-    let snapshot = ModsManager::from_layout(layout).snapshot();
+fn collect_mods_status(layout: &StorageLayout, game: GameKind) -> ContentStatus {
+    let snapshot = ModsManager::from_layout(layout, game).snapshot();
     let mut details = Vec::new();
     if snapshot.needs_rebuild {
         details.push(format!(
@@ -1325,6 +1329,19 @@ fn collect_mods_status(layout: &StorageLayout) -> ContentStatus {
     }
     for item in snapshot.mods.iter().filter(|item| !item.enabled).take(8) {
         details.push(format!("disabled: {}", item.folder));
+    }
+    for item in snapshot
+        .mods
+        .iter()
+        .filter(|item| item.meta_error.is_some() || item.bdat_error.is_some())
+        .take(8)
+    {
+        if let Some(error) = item.bdat_error.as_ref() {
+            details.push(format!("rejected: {}: {error}", item.folder));
+        }
+        if let Some(error) = item.meta_error.as_ref() {
+            details.push(format!("metadata: {}: {error}", item.folder));
+        }
     }
     ContentStatus {
         summary: format!(
@@ -1918,13 +1935,39 @@ mod tests {
         let s = layout(temp.path());
         let xb2 = collect_diagnostics(&DiagnosticRequest::for_layout(&s, GameKind::Xc2));
         let xb3 = collect_diagnostics(&DiagnosticRequest::for_layout(&s, GameKind::Xc3));
+        let xb1 = collect_diagnostics(&DiagnosticRequest::for_layout(&s, GameKind::Xc1));
+        let xcx = collect_diagnostics(&DiagnosticRequest::for_layout(&s, GameKind::Xcx));
         assert_eq!(xb2.versions.game, "3.0.1");
         assert_eq!(xb3.versions.game, "3.0.0");
+        assert_eq!(xb1.versions.game, "2.0.0");
+        assert_eq!(xcx.versions.game, "2.0.0");
         assert!(xb3
             .versions
             .lines()
             .iter()
             .any(|line| line == "required game version: 3.0.0"));
+        assert!(xcx
+            .versions
+            .lines()
+            .iter()
+            .any(|line| line == "required game version: 2.0.0"));
+    }
+
+    #[test]
+    fn the_mod_status_names_the_selected_title_and_version() {
+        let temp = TempDir::new("mod-status-title");
+        let install = temp.path().join("install");
+        let mods = install.join("mods/Switch1");
+        fs::create_dir_all(mods.join("romfs/mod/bdat")).unwrap();
+        fs::create_dir_all(mods.join("exefs")).unwrap();
+        write(&mods.join("exefs/subsdk9"), "code");
+        write(&mods.join("exefs/main.npdm"), "npdm");
+        let layout = layout(&install);
+        let status = collect_mods_status(&layout, GameKind::Xcx);
+        assert_eq!(status.invalid, 1);
+        let joined = status.details.join("\n");
+        assert!(joined.contains("XBX 2.0.0"), "{joined}");
+        assert!(joined.contains("Switch 1"), "{joined}");
     }
 
     #[test]

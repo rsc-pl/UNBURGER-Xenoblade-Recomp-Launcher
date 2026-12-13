@@ -102,16 +102,30 @@ impl ModsManager {
         Self { paths }
     }
 
-    pub fn from_layout(layout: &crate::storage::StorageLayout) -> Self {
-        Self::new(ModsPaths::from_layout(layout))
+    pub fn from_layout(
+        layout: &crate::storage::StorageLayout,
+        game: crate::game::GameKind,
+    ) -> Self {
+        Self::new(ModsPaths::from_layout(layout, game))
     }
 
     pub fn for_root(root: impl Into<PathBuf>) -> Self {
         Self::new(ModsPaths::for_root(root))
     }
 
+    /// A structural-only scan with the selected title for the data comparison.
+    pub fn for_root_for(root: impl Into<PathBuf>, game: crate::game::GameKind) -> Self {
+        Self::new(ModsPaths::for_root_for(root, game))
+    }
+
     pub fn paths(&self) -> &ModsPaths {
         &self.paths
+    }
+
+    fn supported_game_version(&self) -> Option<&'static str> {
+        self.paths
+            .game
+            .map(|game| game.profile().required_game_version())
     }
 
     pub fn layout(&self) -> ModsLayout {
@@ -359,7 +373,7 @@ impl ModsManager {
         let target = self.require_mod(name)?;
         let mut choices = read_choices(&self.paths.root);
         let saved = choices.get(name);
-        let parsed = parse_mod_json(&target, saved);
+        let parsed = parse_mod_json(&target, saved, self.supported_game_version());
         let Some(option) = parsed.options.iter().find(|option| option.key == key) else {
             return Err(ModsError::InvalidOption(format!(
                 "mod {name:?} has no option {key:?}"
@@ -456,7 +470,7 @@ impl ModsManager {
     pub fn options(&self, name: &str) -> Result<Vec<super::options::ModOptionSpec>, ModsError> {
         let target = self.require_mod(name)?;
         let choices = read_choices(&self.paths.root);
-        Ok(parse_mod_json(&target, choices.get(name)).options)
+        Ok(parse_mod_json(&target, choices.get(name), self.supported_game_version()).options)
     }
 
     pub fn save_choices(

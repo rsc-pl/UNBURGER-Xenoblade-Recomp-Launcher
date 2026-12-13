@@ -2041,13 +2041,13 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
     const uint64_t first = off / kPageBytes, last = std::min<uint64_t>((off + size - 1) / kPageBytes, m.npages - 1);
     g_wr_calls[use % 6]++;
     g_wr_pages[use % 6] += static_cast<int64_t>(last - first + 1);
-    // word by word (page by page this was ~3.5 % of the render thread: draws note their storage buffers, MiBs each;)
+    // word by word: a draw notes storage buffers that span many pages
     const bool stale = mem::ww::any_valid(m.ww, first, last - first + 1);
     if (mirror_capture_on()) {
         // Under mirror_capture the copies are what the GPU reads and writes, and the capture poll owns them: m.gpu_wr (CPU
         // snapshots waiting for a submission) and m.want (pages a draw asked for) are never consulted. Only the CPU write-watch
-        // must learn the pages now hold GPU bytes. Skipping both page loops here removes the render thread's #2 hotspot (4.06 %:
-        // every storage-buffer binding noted MiBs of pages one by one).
+        // must learn the pages now hold GPU bytes. Skipping both page loops here avoids noting MiBs of pages for every
+        // storage-buffer binding.
         if (stale) mem::ww::invalidate(m.ww, first, last - first + 1);
         return stale;
     }
@@ -2307,8 +2307,8 @@ std::atomic<uint64_t> g_ob_end{0}, g_ob_gpu{0}, g_ob_fault{0}, g_ob_inval{0};
 std::atomic<uint64_t> g_why_bytes[kOutWhyCount], g_why_n[kOutWhyCount];   // GPU-reader copy-backs by reason
 std::atomic<uint64_t> g_on_fault{0}, g_on_inval{0}, g_on_deferred{0}, g_on_eager_read{0}, g_on_eager_noguard{0}, g_on_gpu_flush{0};
 
-// A word (64 pages) at a time: page by page, one locked RMW each, it was ~6 % of the render thread in Dagsion crowds (out_add on every
-// draw binding a storage buffer of hundreds of pages). A word already in the wanted state is left alone (no RMW, no cache-line write).
+// A word (64 pages) at a time: page by page, one locked RMW each. A word already in the wanted state is left alone (no RMW,
+// no cache-line write).
 void bits_set(std::atomic<uint64_t>* bm, uint64_t first, uint64_t last, bool on) {
     if (first > last) return;
     for (uint64_t w = first >> 6, wl = last >> 6; w <= wl; ++w) {
@@ -2339,8 +2339,7 @@ void out_register(Mirror* m) {
     std::call_once(once, [] { mem::ww::set_guard_handler([](uint64_t addr) { out_fetch(addr, kPageBytes, true); }); });
 }
 
-// every page current in the copy, or newer there (a GPU result) and armed: the CPU has not written it since. 64 pages at a time: page by page
-// it was a third of the render thread in Dagsion
+// every page current in the copy, or newer there (a GPU result) and armed: the CPU has not written it since. Checked 64 pages at a time.
 bool new_servable(const Mirror& m, uint64_t first, uint64_t last) {
     return mem::ww::all_valid_or_armed(m.ww, first, last - first + 1, m.gpu_new.get());
 }
@@ -2447,7 +2446,7 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
     Mirror* m = hit.pool && hit.pool->gpu ? hit.pool->gpu->mirror : nullptr;
     std::lock_guard<std::mutex> lk(g_out_mu);
     // Entries are unique by (addr, size, m) (only this function adds them), so a remembered index that still matches is the entry the walk
-    // would find. Draws add the same ranges again and again; the walk over ~160 entries was ~3 % of the render thread.
+    // would find. Draws add the same ranges again and again, so the walk over every held entry is not paid per binding.
     static size_t recent[64];                                            // direct mapped by the range
     static bool recent_init = false;
     if (!recent_init) { std::fill(std::begin(recent), std::end(recent), SIZE_MAX); recent_init = true; }
@@ -2505,15 +2504,13 @@ bool out_overlaps(uint64_t addr, uint64_t size) {
     const uint64_t lo = addr & ~(kPageBytes - 1), hi = size >= UINT64_MAX - addr ? UINT64_MAX : (addr + size + kPageBytes - 1) & ~(kPageBytes - 1);
     if (hi <= (g_out_lo.load(std::memory_order_relaxed) & ~(kPageBytes - 1)) || lo >= g_out_hi.load(std::memory_order_relaxed) + kPageBytes) return false;
     // The live entries (not copied back, or written again) as page ranges sorted by start, with the running maximum of their ends: a binary
-    // search instead of a walk over every held result for every buffer a draw binds (the walk was 15 % of the render thread in Dagsion
-    // with about 160 results held). Rebuilt when g_out_gen moved. The index is per thread and searched without the lock
-    // (the lock on every query was ~3 % of the render thread); a change right after the check is the same as one right after
-    // the lock was released.
+    // search instead of a walk over every held result for every buffer a draw binds. Rebuilt when g_out_gen moved. The index is per thread
+    // and searched without the lock; a change right after the check is the same as one right after the lock was released.
     thread_local uint64_t gen = ~0ull;
     thread_local std::vector<uint64_t> a0, a1max;
     thread_local std::vector<std::pair<uint64_t, uint64_t>> iv;
-    // The live pages hashed into 2^15 bits: a query of a few pages whose bits are all clear holds no result (the common answer; rt agent,
-    //). Empty when the live entries span too many pages to say anything.
+    // The live pages hashed into 2^15 bits: a query of a few pages whose bits are all clear holds no result (the common answer). Empty when
+    // the live entries span too many pages to say anything.
     constexpr size_t kBloomWords = 512;
     constexpr uint64_t kBloomMaxPages = 8192;
     thread_local std::vector<uint64_t> bloom;

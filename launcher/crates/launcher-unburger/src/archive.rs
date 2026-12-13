@@ -260,7 +260,8 @@ pub fn inspect_archive(
         let s = rel.to_string_lossy().replace('\\', "/");
         if s.starts_with("romfs/ub/") && s.to_ascii_lowercase().ends_with(".bdat") {
             romfs_ub += 1;
-        } else if s.starts_with("romfs/bdat/") {
+        } else if s.starts_with("romfs/bdat/") || s.starts_with("romfs/mod/bdat/") {
+            // XB2 and XB1 use `romfs/bdat`; the XBX Switch 1 archive uses `romfs/mod/bdat`.
             romfs_bdat_jp += 1;
         } else if let Some(name) = s.strip_prefix("exefs/") {
             if name.contains('/') {
@@ -499,6 +500,26 @@ mod tests {
         );
         let p = inspect_archive(&zip_path, None).unwrap();
         assert!(!p.compatible());
+        assert!(p.reason.unwrap().contains("Switch 1"));
+    }
+
+    #[test]
+    fn rejects_the_xcx_switch1_layout_with_its_own_mod_bdat_path() {
+        let dir = std::env::temp_dir().join(format!("ub-archive-xcx-s1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("xcx-sw1.zip");
+        write_zip(
+            &zip_path,
+            &[
+                ("Xenoblade X Unburger/romfs/mod/bdat/jp/a_ms.bdat", b"BDAT"),
+                ("Xenoblade X Unburger/exefs/subsdk9", b"code"),
+            ],
+            &["Xenoblade X Unburger/"],
+        );
+        let p = inspect_archive(&zip_path, None).unwrap();
+        assert!(!p.compatible());
+        assert_eq!(p.structure.romfs_bdat_jp_files, 1);
         assert!(p.reason.unwrap().contains("Switch 1"));
     }
 

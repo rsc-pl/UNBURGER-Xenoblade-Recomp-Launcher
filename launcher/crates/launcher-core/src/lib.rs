@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Core types for the XC2 NS2 launcher.
+//! Core types for the Xenoblade launcher.
 //!
 //! The crate draws the boundary the architecture requires: the GUI never constructs a game process,
 //! never chooses a compiler target and never decides where build output lives. It asks the
@@ -21,6 +21,7 @@
 
 pub mod app_service;
 pub mod backend;
+pub mod character_prefs;
 pub mod config;
 pub mod diagnostics;
 pub mod game;
@@ -37,3 +38,4 @@ pub mod updates;
 pub mod upscaler;
 pub mod version;
 pub mod voice;
+pub mod xcx_character;

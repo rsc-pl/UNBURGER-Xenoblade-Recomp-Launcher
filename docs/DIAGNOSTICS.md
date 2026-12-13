@@ -15,7 +15,7 @@ install, and never reads data outside the paths named below. Export is a separat
 
 | Section id | Contents |
 |---|---|
-| `versions` | launcher version, upstream runtime version (`PAYLOAD-VERSION`), active GE-Proton, required game version of the selected title (`3.0.1` for Xenoblade 2, `3.0.0` for Xenoblade 3) |
+| `versions` | launcher version, upstream runtime version (`PAYLOAD-VERSION`), active GE-Proton, required game version of the selected title (`3.0.1` for Xenoblade 2, `3.0.0` for Xenoblade 3, `2.0.0` for Xenoblade 1 Definitive Edition and Xenoblade X Definitive Edition) |
 | `backend` | selected backend, availability, reason, capability details, launch-plan notes where available |
 | `setup` | setup log tail (including the orchestrator's `discovery:` and `pipeline:` progress lines), install manifest presence, ExeFS/RomFS/executable presence |
 | `config` | checked setting count, invalid values, unmanaged keys, missing config files, parse errors |
@@ -36,8 +36,9 @@ Both are deterministic except for `generated_at`.
 - The active GE-Proton version comes from the managed manifest; without one it is
   `not configured`.
 - The target game content version is the required version of the selected title
-  (`GameProfile::required_game_version`): `3.0.1` for Xenoblade 2 and `3.0.0` for Xenoblade 3. It is
-  not inferred from a dump or from the install directory name.
+  (`GameProfile::required_game_version`): `3.0.1` for Xenoblade 2, `3.0.0` for Xenoblade 3 and
+  `2.0.0` for Xenoblade 1 Definitive Edition and Xenoblade X Definitive Edition. It is not inferred
+  from a dump or from the install directory name.
 
 ### System facts (read-only, no process)
 

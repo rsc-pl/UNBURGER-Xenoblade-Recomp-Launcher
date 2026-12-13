@@ -1,0 +1,9 @@
+# Xenoblade X (Switch 2 Edition) rtld: the loader helper.
+#
+# rtld+0x16b0 is the helper at the point the XC2 3.0.1 image has its PLT0 helper: it sets a flag
+# at rtld+0x3000 and returns to its caller. The reference port declared it and never reached it.
+# The site is declared so the lift roots the address; the native boot answers it in the host.
+#
+# Every line is an address the lifter turns into a hook; no game bytes are here. ASCII only.
+
+entryhook 77000016b0

@@ -3,11 +3,12 @@
 // DLAA (Streamline, temporal_dlss.cpp). Both SDKs are loaded at run time; nothing is linked.
 //
 // Inputs ("Temporal upscaling"):
-//   colour   the HDR scene the tone-map draw samples (the same interception as the spatial scene upscaler, nvn_replay.cpp)
+//   colour   the scene: the HDR scene a tone-map draw samples, or an LDR post-tonemap picture a title's own upscale pass reads
 //   depth    the depth target of the G-buffer pass (D24S8 in Pokopia), reversed-Z, NDC z = depth (NVN depth mode NEAR_IS_ZERO)
-//   camera   the G-buffer vertex shaders' uniform block c3 (NVN uniform slot 0 of the vertex stage): floats 0..15 the view-projection
-//            (column-major, jittered), floats 52..67 the view matrix. The projection is VP * inverse(V); its z-column x / y terms are the
-//            sub-pixel jitter (zero without the game's TAA, about +-1 / width with [pkp] game_taa).
+//   camera   the G-buffer vertex shaders' uniform block c3 (NVN uniform slot 0 of the vertex stage). The shared layout is column-major:
+//            floats 0..15 the view-projection (jittered), floats 52..67 the view matrix. Xenoblade X publishes a row-major
+//            block instead: view 0..11, projection 12..27, view-projection 28..43. In both, the projection's x / y w-column terms are
+//            the sub-pixel jitter (zero without the game's TAA, about +-1 / width with [pkp] game_taa).
 //   motion   made here by a compute pass from depth, the current jittered and the previous unjittered view-projection (camera motion only).
 // The projection jitter is added by the runtime (temporal_jitter_block): the game's own TAA jitter does not reach the scene camera.
 #pragma once
@@ -17,6 +18,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "nxrt/extras.h"
 
 namespace nxrt::extras {
 
@@ -55,20 +58,38 @@ public:
 };
 
 // ---- what the replay calls (nvn_replay.cpp) --------------------------------------------------------------------------------------
-bool temporal_wanted();   // a temporal mode is selected
+// The active render region a temporal evaluation uses: the colour picture. The depth target may be the title's DRS-sized G-buffer; the
+// input pass resamples it to this region instead of treating the smaller extent as a crop.
+inline bool temporal_render_extent(uint32_t color_w, uint32_t color_h, uint32_t depth_w, uint32_t depth_h, uint32_t* out_w,
+                                   uint32_t* out_h) {
+    if (!color_w || !color_h || !depth_w || !depth_h) return false;
+    if (out_w) *out_w = color_w;
+    if (out_h) *out_h = color_h;
+    return true;
+}
+// The temporal mode the scene upscale should use. Normally [upscale] mode. A title whose only upscale is its own 1080p->4K compute
+// pass (Xenoblade X) has no [upscale] mode of its own: its scene upscaler follows [dlss] upscaler when that names a
+// temporal backend, so the F1 Upscaler control reaches the scene pass as well.
+UpscaleMode scene_upscale_mode();
+bool temporal_wanted();   // a temporal mode is selected (scene_upscale_mode() is FSR 3, DLSS or DLAA)
 // A G-buffer draw: `words` is the vertex stage's uniform slot 0 (bytes / 4 words). Keeps the first block that holds a valid camera this frame.
 void temporal_note_gbuffer(const uint32_t* words, size_t n_words);
 bool temporal_camera_ready();   // a camera was kept since the last evaluation
 // The scene camera's jitter. Pokopia's own TAA jitter (0x7102574a18, written into a view object's projection at +0xc0) never reaches the
-// G-buffer camera block (its view-projection stays unjittered with the enable forced, run b7), so the runtime jitters every vertex uniform
-// slot 0 block that holds a valid camera: adds a Halton(2, 3) offset of the frame (8 phases, +-0.5 px of width x height) to the view-projection in
-// `words` (a copy the draw then binds). False: not a camera block, already jittered, or [upscale] jitter = 0.
+// G-buffer camera block (its view-projection stays unjittered with the enable forced), so the runtime jitters every vertex uniform
+// slot 0 block that holds a valid camera: a Halton(2, 3) offset of the frame (8 phases; 16 for the Xenoblade X row-major block)
+// of +-0.5 px of width x height is added to the view-projection in `words` (a copy the draw then binds). False: not a camera block,
+// already jittered, or [upscale] jitter = 0.
 bool temporal_jitter_block(uint32_t* words, size_t n_words, uint32_t width, uint32_t height, uint64_t frame);
 // The tone-map draw: colour (view in SHADER_READ_ONLY_OPTIMAL) and depth (depth-aspect view, layout depth_layout) of the scene, both at least
 // `render` large; depth_neg_one: NVN depth mode NEAR_IS_MINUS_W (NDC z = 2 d - 1). Returns the result (`out` large, GENERAL layout, readable by
 // fragment shaders after the recorded barrier) or null (nothing recorded: the draw keeps its own input).
 VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView color, VkImageView depth, VkImageLayout depth_layout, VkExtent2D render,
                               VkExtent2D out, bool depth_neg_one, bool is_hdr = true);
+// The same evaluation with an explicit backend mode, for a title whose upscale pass is not [upscale] mode (XBX follows
+// [dlss] upscaler). The mode must be FSR 3, DLSS or DLAA; history resets when it differs from the previous evaluation.
+VkImageView temporal_evaluate_as(UpscaleMode mode, void* gfx_device, VkCommandBuffer cb, VkImageView color, VkImageView depth,
+                                 VkImageLayout depth_layout, VkExtent2D render, VkExtent2D out, bool depth_neg_one, bool is_hdr = true);
 // The image the last evaluate() wrote (VK_NULL_HANDLE before the first one), for a caller that binds it directly.
 VkImage temporal_last_output_image();
 

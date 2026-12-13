@@ -5,7 +5,8 @@
 //!
 //! * a dump folder with `exefs/` + `romfs/`, or a root with `base/` and `updates/<version>/`;
 //! * a `.nup` package (format 1) unpacked into `base/`, `updates/<version>/` and `dlc/<id>/`;
-//! * the accepted Build ID is the retail 3.0.1 `main` (40 hex characters at NSO0 offset 0x40);
+//! * the accepted identities and module list come from the game profile (the `main` Build ID is
+//!   40 hex characters at NSO0 offset 0x40);
 //! * every candidate check is reported, so the Setup page can show why a path is refused.
 //!
 //! Nothing here writes into the chosen dump. A `.nup` is unpacked below the install root only
@@ -133,7 +134,7 @@ fn check_independent_root(out: &Path, game: GameKind) -> Result<(), String> {
     // Installs imported before the marker existed (and dumps made by the upstream tools) carry
     // the base `main` NSO Build ID instead: XC2's Switch 1 dump is `base/exefs/main`, the flat
     // Switch 2 shape is `exefs/main`, a nested legacy dump is `dump/exefs/main`, and the
-    // Switch 2 `.nup` import (XB2 and XB3 alike) writes `nup_dump/exefs/main`. A unique
+    // Switch 2 `.nup` import (every title) writes `nup_dump/exefs/main`. A unique
     // identification is proof; an unknown folder stays allowed because nothing is guessed.
     for relative in [
         "exefs/main",
@@ -165,6 +166,7 @@ fn check_candidate(
     version: &str,
     dir: &Path,
     root_romfs: Option<&Path>,
+    modules: &[&str],
     builds: &[String],
     romfs_archive: Option<&str>,
 ) -> DumpCandidate {
@@ -176,7 +178,7 @@ fn check_candidate(
     } else {
         dir.join("romfs")
     };
-    let mut checks: Vec<DumpCheck> = EXEFS_FILES
+    let mut checks: Vec<DumpCheck> = modules
         .iter()
         .map(|name| DumpCheck {
             label: format!("exefs/{name}"),
@@ -339,7 +341,7 @@ fn version_order(left: &str, right: &str) -> std::cmp::Ordering {
 /// Scan a dump path. `builds` is the accepted `main` Build ID list; pass
 /// [`crate::mods::patch::TARGET_MAIN_BUILD_ID_40`] for the retail 3.0.1 build.
 pub fn scan(path: &Path, builds: &[String]) -> DumpReport {
-    scan_inner(path, builds, None)
+    scan_inner(path, &EXEFS_FILES, builds, None)
 }
 
 /// Profile-aware scan. The accepted Build IDs and the required RomFS archive come from the
@@ -348,11 +350,23 @@ pub fn scan(path: &Path, builds: &[String]) -> DumpReport {
 pub fn scan_for_game(path: &Path, game: GameKind) -> DumpReport {
     let profile = game.profile();
     // Keep the XC2 archive check out of the legacy `scan` path; the reference XC2 installer
-    // checks `bf2.ard`, and the profile records it, so both titles get the same proof.
-    scan_inner(path, &game.supported_builds(), profile.romfs_archive)
+    // checks `bf2.ard`, and the profile records it, so every title gets the same proof. The
+    // module list comes from the profile too: XBX ships four modules, not the seven the
+    // Xenoblade 1/2/3 dumps carry.
+    scan_inner(
+        path,
+        profile.modules,
+        &game.supported_builds(),
+        profile.romfs_archive,
+    )
 }
 
-fn scan_inner(path: &Path, builds: &[String], romfs_archive: Option<&str>) -> DumpReport {
+fn scan_inner(
+    path: &Path,
+    modules: &[&str],
+    builds: &[String],
+    romfs_archive: Option<&str>,
+) -> DumpReport {
     let mut report = DumpReport {
         path: path.to_path_buf(),
         exists: path.is_dir(),
@@ -381,6 +395,7 @@ fn scan_inner(path: &Path, builds: &[String], romfs_archive: Option<&str>) -> Du
             "",
             path,
             root_romfs.as_deref(),
+            modules,
             builds,
             romfs_archive,
         ));
@@ -404,6 +419,7 @@ fn scan_inner(path: &Path, builds: &[String], romfs_archive: Option<&str>) -> Du
                 &version,
                 &dir,
                 root_romfs.as_deref(),
+                modules,
                 builds,
                 romfs_archive,
             ));
@@ -417,6 +433,7 @@ fn scan_inner(path: &Path, builds: &[String], romfs_archive: Option<&str>) -> Du
             "",
             &dir,
             root_romfs.as_deref(),
+            modules,
             builds,
             romfs_archive,
         ));
@@ -433,6 +450,7 @@ fn scan_inner(path: &Path, builds: &[String], romfs_archive: Option<&str>) -> Du
                 }),
                 &dir,
                 root_romfs.as_deref(),
+                modules,
                 builds,
                 romfs_archive,
             ));
@@ -471,8 +489,10 @@ fn scan_inner(path: &Path, builds: &[String], romfs_archive: Option<&str>) -> Du
             "These game files are a different version from the one this recomp supports. Dump the supported update."
                 .into()
         } else {
-            "No usable game files found. The folder needs exefs/ (main, sdk, subsdk0, subsdk1, subsdk2, subsdk3, rtld, decrypted) and romfs/."
-                .into()
+            format!(
+                "No usable game files found. The folder needs exefs/ ({}) and romfs/.",
+                modules.join(", ")
+            )
         });
     }
     report
@@ -527,6 +547,44 @@ fn choose_base(nup: &Nup) -> Option<usize> {
     chosen
 }
 
+/// The Switch 2 program title: the package whose title id is the profile's recorded program id.
+/// A Switch 2 Edition package also carries the Switch 1 base title (whose ExeFS is a different
+/// executable set), so selection by title id keeps the two program identities apart. A package
+/// without the recorded program title is refused rather than falling back to the base title.
+fn choose_program(nup: &Nup, program_title_id: u64) -> Option<usize> {
+    nup.packages
+        .iter()
+        .position(|package| package.title_id == program_title_id && package.exefs_dir != NO_DIR)
+}
+
+/// The profile-aware form: prefer the recorded program title id, then the highest-version ExeFS
+/// title that is not the base title and whose `main` Build ID is the supported program Build ID.
+/// The second step accepts a package whose update title id differs from the program id while still
+/// refusing the Switch 1 base executable set. A package with neither is refused.
+fn choose_program_for_profile(file: &mut File, nup: &Nup, profile: &GameProfile) -> Option<usize> {
+    if let Some(index) = choose_program(nup, profile.program_title_id) {
+        return Some(index);
+    }
+    let mut best: Option<(usize, u32, u64)> = None;
+    for (index, package) in nup.packages.iter().enumerate() {
+        if package.exefs_dir == NO_DIR || package.title_id == profile.base_title_id {
+            continue;
+        }
+        let Some(build_id) = read_package_main_build_id(file, nup, index) else {
+            continue;
+        };
+        if !profile.matches_build_id(&build_id) {
+            continue;
+        }
+        let candidate = (index, package.version, package.title_id);
+        best = match best {
+            Some(current) if (current.1, current.2) >= (candidate.1, candidate.2) => Some(current),
+            _ => Some(candidate),
+        };
+    }
+    best.map(|(index, _, _)| index)
+}
+
 /// The data title: among titles without ExeFS, the one with the largest RomFS. Only relevant when
 /// the base title has no RomFS of its own (the Switch 2 Edition shape).
 fn choose_data_title(nup: &Nup, base: usize) -> Option<usize> {
@@ -568,7 +626,8 @@ pub struct NupTitle {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NupIdentity {
     pub titles: Vec<NupTitle>,
-    /// Title index chosen as the base (highest version with ExeFS).
+    /// Title index chosen for the executable set: the profile's Switch 2 program title when the
+    /// package records one, otherwise the highest-version title with an ExeFS.
     pub base_index: Option<usize>,
     /// Title index chosen as the game RomFS data title (Switch 2 shape), when needed.
     pub data_index: Option<usize>,
@@ -689,6 +748,18 @@ pub fn read_build_id_bytes(header: &[u8]) -> Option<String> {
     )
 }
 
+/// Read one package's `exefs/main` NSO0 Build ID without extracting the archive.
+fn read_package_main_build_id(file: &mut File, nup: &Nup, package: usize) -> Option<String> {
+    let package = nup.packages.get(package)?;
+    if package.exefs_dir == NO_DIR {
+        return None;
+    }
+    let file_index = find_file_in_dir(nup, package.exefs_dir, "main", 0)?;
+    let node = nup.files.get(file_index)?;
+    let header = read_file_prefix(file, node, 0x54).ok()?;
+    read_build_id_bytes(&header)
+}
+
 /// Identify a `.nup` from its title table and the base `main` header, before any extraction.
 ///
 /// The returned candidates come from [`crate::game::identify`]. A title id family match is enough
@@ -715,18 +786,11 @@ pub fn identify_nup(nup_path: &Path) -> Result<NupIdentity, String> {
             },
         });
     }
-    let base_index = choose_base(&nup);
+    let mut base_index = choose_base(&nup);
     let mut data_index = base_index.and_then(|base| choose_data_title(&nup, base));
     let mut main_build_id = None;
     if let Some(base) = base_index {
-        let package = &nup.packages[base];
-        if let Some(file_index) = find_file_in_dir(&nup, package.exefs_dir, "main", 0) {
-            if let Some(node) = nup.files.get(file_index) {
-                if let Ok(header) = read_file_prefix(&mut file, node, 0x54) {
-                    main_build_id = read_build_id_bytes(&header);
-                }
-            }
-        }
+        main_build_id = read_package_main_build_id(&mut file, &nup, base);
     }
     let title_ids: Vec<u64> = titles.iter().map(|title| title.title_id).collect();
     let candidates = crate::game::identify(&title_ids, main_build_id.as_deref());
@@ -734,10 +798,17 @@ pub fn identify_nup(nup_path: &Path) -> Result<NupIdentity, String> {
         [profile] => Some(profile.kind),
         _ => None,
     };
-    // The XB1 Switch 2 shape keeps the game RomFS in program index 0, which also ships an ExeFS.
-    // The size-based rule deliberately skips ExeFS titles, so the recorded program-zero title id
-    // decides the data index once the profile is known.
     if let Some(profile) = detected.map(|kind| kind.profile()) {
+        // A Switch 2 Edition package carries both the Switch 1 base title and the Switch 2
+        // program. Report the program's own ExeFS identity: the base title's Build ID belongs to
+        // a different executable set and must never be shown as the package's main module.
+        if let Some(program) = choose_program_for_profile(&mut file, &nup, profile) {
+            base_index = Some(program);
+            main_build_id = read_package_main_build_id(&mut file, &nup, program);
+        }
+        // The XB1 Switch 2 shape keeps the game RomFS in program index 0, which also ships an
+        // ExeFS. The size-based rule deliberately skips ExeFS titles, so the recorded
+        // program-zero title id decides the data index once the profile is known.
         if let Some(id) = profile.romfs_program_title_id {
             data_index = titles
                 .iter()
@@ -1159,9 +1230,12 @@ pub fn extract_nup_with_progress(
 /// * [`NupLayout::Switch2Dlc`]: the upstream `--dlc` shape: the highest-version ExeFS title
 ///   becomes `exefs/`, the largest RomFS-only data title becomes `dlc/<id>/romfs` with `romfs`
 ///   pointing at it, and the remaining add-on titles become normal `dlc/<id>/romfs` folders.
+/// * [`NupLayout::Switch2Program`]: the recorded Switch 2 program title becomes `exefs/`, every
+///   ExeFS-bearing title with RomFS is merged into `romfs/` in ascending version order, and every
+///   add-on becomes a normal `dlc/<id>/romfs` folder.
 ///
-/// When the profile names a RomFS archive (`bf2.ard`/`bf3.ard`) the extracted tree must contain
-/// it; an incomplete package is an error, never a silently accepted dump.
+/// When the profile names a RomFS archive (`bf2.ard`/`bf3.ard`/`sts.ard`) the extracted tree must
+/// contain it; an incomplete package is an error, never a silently accepted dump.
 pub fn extract_nup_for_game(
     nup_path: &Path,
     out: &Path,
@@ -1175,17 +1249,20 @@ pub fn extract_nup_for_game(
         nup_path,
         out,
         profile.nup_layout,
+        Some(profile),
         profile.program_title_id,
         profile.romfs_program_title_id,
         cancel,
         progress,
     )?;
-    // The Switch 2 shape splits the game RomFS into a data title, so a missing `bf3.ard` means the
-    // package did not carry the game at all. The original BaseDir flow reports the same fact
-    // through `scan_for_game`; it is left unchanged here to keep XC2 imports compatible. XB1
-    // records the program-zero title id instead of an archive name, because its RomFS has no
-    // verified archive file name.
-    if profile.nup_layout == NupLayout::Switch2Dlc {
+    // A missing `bf3.ard` or `sts.ard` means the package did not carry the game data at all. The
+    // original BaseDir flow reports the same fact through `scan_for_game`; it is left unchanged
+    // here to keep XC2 imports compatible. XB1 records the program-zero title id instead of an
+    // archive name, because its RomFS has no verified archive file name.
+    if matches!(
+        profile.nup_layout,
+        NupLayout::Switch2Dlc | NupLayout::Switch2Program
+    ) {
         if let Some(archive) = profile.romfs_archive {
             if !extracted.join("romfs").join(archive).is_file() {
                 return Err(format!(
@@ -1194,7 +1271,32 @@ pub fn extract_nup_for_game(
                 ));
             }
         }
-    } else if profile.nup_layout == NupLayout::Switch2ProgramZero {
+    }
+    if profile.nup_layout == NupLayout::Switch2Program {
+        // The program title supplies the whole ExeFS. Refuse a mixed or base-only executable
+        // set instead of letting a later step discover it.
+        for module in profile.modules {
+            let path = extracted.join("exefs").join(module);
+            match read_build_id(&path) {
+                Some(build_id) if profile.matches_module_build_id(module, &build_id) => {}
+                Some(build_id) => {
+                    return Err(format!(
+                        "The extracted ExeFS {module} Build ID {build_id} is not the {} program identity {}; the package did not supply a coherent {} executable set.",
+                        profile.label,
+                        profile.module_build_id(module).unwrap_or("<unrecorded>"),
+                        profile.label
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "The extracted game files have no readable NSO0 {} ExeFS {module} module; this .nup is incomplete for {}.",
+                        profile.label, profile.label
+                    ))
+                }
+            }
+        }
+    }
+    if profile.nup_layout == NupLayout::Switch2ProgramZero {
         let romfs = extracted.join("romfs");
         let has_content = romfs.is_dir()
             && std::fs::read_dir(&romfs)
@@ -1220,17 +1322,19 @@ pub fn extract_nup_with_layout(
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(NupProgress),
 ) -> Result<PathBuf, String> {
-    extract_nup_with_layout_for(nup_path, out, layout, 0, None, cancel, progress)
+    extract_nup_with_layout_for(nup_path, out, layout, None, 0, None, cancel, progress)
 }
 
-/// The extraction core with the XB1 program/index facts. `program_title_id` and
-/// `romfs_title_id` are zero/None for the other layouts; the XB1 shape uses them to select the
-/// Switch 2 program and program index 0 by recorded title id instead of guessing from size.
+/// The extraction core with the per-title program facts. `profile` supplies the identity and
+/// module contract for the Switch 2 program layout. `program_title_id` and `romfs_title_id` are
+/// zero/None for the other layouts; the XB1 shape uses them to select the Switch 2 program and
+/// program index 0 by recorded title id instead of guessing from size.
 #[allow(clippy::too_many_arguments)]
 fn extract_nup_with_layout_for(
     nup_path: &Path,
     out: &Path,
     layout: NupLayout,
+    profile: Option<&GameProfile>,
     program_title_id: u64,
     romfs_title_id: Option<u64>,
     cancel: &dyn Fn() -> bool,
@@ -1264,6 +1368,7 @@ fn extract_nup_with_layout_for(
         NupLayout::BaseDir => "base",
         NupLayout::Switch2Dlc => "switch2",
         NupLayout::Switch2ProgramZero => "switch2-p0",
+        NupLayout::Switch2Program => "switch2-program",
     };
     let stamp = format!(
         "{}:{}{}:{}",
@@ -1427,6 +1532,73 @@ fn extract_nup_with_layout_for(
                 });
             }
             Some(data_index)
+        }
+        NupLayout::Switch2Program => {
+            let program_index = match profile {
+                Some(profile) => choose_program_for_profile(&mut file, &nup, profile),
+                None => choose_program(&nup, program_title_id),
+            }
+            .ok_or_else(|| {
+                format!(
+                    "This .nup has no Switch 2 program ExeFS title (expected {:016X}); it cannot be imported as this title.",
+                    program_title_id
+                )
+            })?;
+            let program = &nup.packages[program_index];
+            jobs.push(ExtractJob {
+                package: program,
+                destination: staging.clone(),
+                exefs: true,
+                // A program title's RomFS, when present, is merged with the other ExeFS titles
+                // below. Only one executable set is ever written.
+                romfs: false,
+                label: "program".into(),
+            });
+            // The base and update carry their own game data. Extract in ascending version order so
+            // the update's files win, exactly as the reference extractor does. Extracting an
+            // update over the base keeps base-only files and replaces changed ones.
+            let mut romfs_titles: Vec<usize> = nup
+                .packages
+                .iter()
+                .enumerate()
+                .filter(|(_, package)| package.exefs_dir != NO_DIR && package.romfs_dir != NO_DIR)
+                .map(|(index, _)| index)
+                .collect();
+            romfs_titles.sort_by_key(|index| {
+                let package = &nup.packages[*index];
+                (package.version, package.title_id)
+            });
+            for index in romfs_titles {
+                let package = &nup.packages[index];
+                jobs.push(ExtractJob {
+                    package,
+                    destination: staging.clone(),
+                    exefs: false,
+                    romfs: true,
+                    label: format!("romfs {:016X}", package.title_id),
+                });
+            }
+            let mut addons: Vec<usize> = nup
+                .packages
+                .iter()
+                .enumerate()
+                .filter(|(_, package)| package.exefs_dir == NO_DIR && package.romfs_dir != NO_DIR)
+                .map(|(index, _)| index)
+                .collect();
+            addons.sort_by_key(|index| nup.packages[*index].title_id);
+            for index in addons {
+                let package = &nup.packages[index];
+                jobs.push(ExtractJob {
+                    package,
+                    destination: staging
+                        .join("dlc")
+                        .join(format!("{:016X}", package.title_id)),
+                    exefs: false,
+                    romfs: true,
+                    label: format!("dlc {:016X}", package.title_id),
+                });
+            }
+            None
         }
     };
     let has_game_title = jobs.iter().any(|job| job.exefs || job.romfs);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! First-class UNBURGER provider for the XC2 NS2 launcher.
+//! First-class UNBURGER provider for the Xenoblade launcher.
 //!
 //! UNBURGER is part of the initial Setup flow, not a later manual step, and stays manageable
 //! from the normal Mods page afterwards. This crate owns the parts that are specific to that mod:
@@ -34,6 +34,7 @@ pub mod update;
 pub mod xb1;
 pub mod xb3;
 pub mod xb3_nso;
+pub mod xcx;
 
 pub use manager::{
     select_link_policy, ChangePlan, ChangeRequest, CompatibilityView, Conflict, ConflictKind,
@@ -80,4 +81,19 @@ pub use xb3::{
     RELEASE_050_BDAT_FILES, RELEASE_050_SHA256, RELEASE_050_TAG, REPO as XB3_REPO,
     REPO_URL as XB3_REPO_URL, REQUIRED_LANGUAGE as XB3_REQUIRED_LANGUAGE,
     TARGET_BUILD_ID_40 as XB3_TARGET_BUILD_ID_40, TARGET_GAME_VERSION as XB3_TARGET_GAME_VERSION,
+};
+pub use xcx::{
+    classify_asset as classify_xcx_asset, default_manifest as xcx_default_manifest,
+    inspect_archive as inspect_xcx_archive, install_archive as install_xcx_archive,
+    read_manifest as read_xcx_manifest, select_compatible_release as select_xcx_release,
+    set_enabled as set_xcx_enabled, uninstall as uninstall_xcx, validate as validate_xcx,
+    write_manifest as write_xcx_manifest, xcx_build_id_matches, XcxCandidateProbe,
+    XcxInstallOutcome, XcxPaths, XcxProvider, XcxSelectedPackage, XcxSelectedRelease,
+    XcxSelectionError, XcxTranslationChoice, XcxValidatedPackage, XcxValidationReport,
+    MOD_DIR_NAME as XCX_MOD_DIR_NAME, RELEASE_050_ASSET as XCX_RELEASE_050_ASSET,
+    RELEASE_050_BDAT_FILES as XCX_RELEASE_050_BDAT_FILES,
+    RELEASE_050_BYTES as XCX_RELEASE_050_BYTES, RELEASE_050_SHA256 as XCX_RELEASE_050_SHA256,
+    RELEASE_050_TAG as XCX_RELEASE_050_TAG, RELEASE_050_VERSION as XCX_RELEASE_050_VERSION,
+    REPO as XCX_REPO, REPO_URL as XCX_REPO_URL, REQUIRED_LANGUAGE as XCX_REQUIRED_LANGUAGE,
+    TARGET_BUILD_ID_40 as XCX_TARGET_BUILD_ID_40, TARGET_GAME_VERSION as XCX_TARGET_GAME_VERSION,
 };

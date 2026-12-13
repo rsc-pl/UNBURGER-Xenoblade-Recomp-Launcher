@@ -62,7 +62,9 @@ Decompression contract:
 Selection is structural and comes from the title table, never from a hard-coded title id:
 
 1. `games` are the titles with `exefs != 0xFFFFFFFF`; if none, all titles.
-2. The base title is `--title N` when given, otherwise the game with the highest `version`.
+2. The base title is `--title N` when given, otherwise the game with the highest `version`. The
+   launcher's Switch 2 program layout instead selects the profile's recorded program title id, so
+   a Switch 1 base title with a higher version cannot displace the Switch 2 executable set.
 3. `addons` are the other titles with `exefs == 0xFFFFFFFF` and `romfs != 0xFFFFFFFF`.
 4. If `--title` was given, the base title has its own RomFS, or `--only exefs` was requested, the
    add-ons are extracted only with `--dlc`.
@@ -83,20 +85,32 @@ the launcher.
   `exefs/main` NSO0 header. It returns title ids, versions, the `main` Build ID and the detected
   profile. The GUI calls it before extraction, so a wrong-game package is not unpacked.
 - `extract_nup_with_layout(path, out, layout, cancelled, progress)` is the explicit layout entry
-  point: `BaseDir` for Xenoblade 2, `Switch2Dlc` for Xenoblade 3 and `Switch2ProgramZero` for
-  Xenoblade 1 Definitive Edition.
+  point: `BaseDir` for Xenoblade 2, `Switch2Dlc` for Xenoblade 3, `Switch2ProgramZero` for
+  Xenoblade 1 Definitive Edition and `Switch2Program` for Xenoblade X Definitive
+  Edition.
 - The Xenoblade 1 Definitive Edition shape extracts the program title's ExeFS to `exefs/` and the
   program index 0 title's RomFS to `romfs/`. The Switch 2 program's own RomFS is a five-byte
   placeholder and is never used as game data. Remaining add-ons go to `dlc/<id>/romfs`. The
   completeness check is a non-empty `romfs/` root, because no XB1 RomFS archive file name is
   verified.
+- The Xenoblade X Definitive Edition shape extracts only the title recorded as the
+  Switch 2 program into `exefs/`. The Switch 1 base title also carries an ExeFS, so the program is
+  selected by title id, never by version alone and never by merging the two module sets. Every
+  ExeFS-bearing title with a RomFS is extracted over `romfs/` in ascending version order, so the
+  update's files replace the base's files while base-only files remain. Add-ons go to
+  `dlc/<id>/romfs`. The profile verifies each module's Build ID and `sts.ard` before accepting the
+  tree.
 - `extract_nup_for_game(path, out, game, cancelled, progress)` selects the layout from the profile
-  and verifies the archive's own marker (`bf2.ard` or `bf3.ard`) before reporting success.
-- The result is the `dump/` layout the upstream steps expect: `base/`, `updates/<version>/`,
-  `dlc/<id>/`, plus the profile-specific RomFS placement.
-- Synthetic coverage is in `launcher/crates/launcher-core/tests/nup_xc3.rs` and `nup_xc1.rs`.
-  Both generate a format-1 NUP in a temporary directory; the tests assert title-table identity,
-  the base NSO0 Build ID, the Switch 2 symlink/copy shape, the `bf3.ard` proof and rejection of a
-  package without `bf3.ard`. The XB1 tests assert the program-title ExeFS, the program index 0
-  RomFS at the root, the separate add-on directory and rejection of a package without the program
-  or its RomFS. No real `.nup` is opened by the public suite.
+  and verifies the archive's own marker (`bf2.ard`, `bf3.ard` or `sts.ard`) before reporting
+  success; Xenoblade 1 Definitive Edition proves a non-empty RomFS root instead.
+- The result is the `dump/` layout the upstream steps expect: `base/`, `updates/<version>/` and
+  `dlc/<id>/` for `BaseDir`, or a flat `exefs/` + `romfs/` for the Switch 2 program layouts.
+- Synthetic coverage is in `launcher/crates/launcher-core/tests/nup_xc3.rs`, `nup_xc1.rs` and
+  `nup_xcx.rs`. They generate a format-1 NUP in a temporary directory; the tests assert
+  title-table identity, the NSO0 Build IDs, the Switch 2 symlink/copy shape, the archive proofs and
+  rejection of incomplete packages. The XB1 tests assert the program-title ExeFS, the program
+  index 0 RomFS at the root, the separate add-on directory and rejection of a package without the
+  program or its RomFS. The XBX tests carry both the Switch 1 base and Switch 2 program ExeFS,
+  assert that only the program's coherent module set is extracted, that the update RomFS wins, and
+  that a package without the program title is refused. No real `.nup` is opened by the public
+  suite.

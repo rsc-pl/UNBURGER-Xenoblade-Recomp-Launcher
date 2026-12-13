@@ -27,6 +27,7 @@ use crate::xb1::{Xb1Paths, Xb1Provider, Xb1TranslationChoice};
 use crate::xb3::{
     Xb3CompatibilityContext, Xb3Paths, Xb3Provider, Xb3SelectedPackage, Xb3TranslationChoice,
 };
+use crate::xcx::{XcxPaths, XcxProvider, XcxSelectedPackage, XcxTranslationChoice};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnburgerRunState {
@@ -429,8 +430,8 @@ fn finish_error(inner: &SessionInner, error: String) {
     snapshot.error = Some(error);
 }
 
-/// Which provider owns an update. Both titles share the update contract but not their package
-/// format or Build ID, so the session never guesses.
+/// Which provider owns an update. The providers share the update contract; their package format
+/// and Build ID differ, so the session never guesses.
 #[derive(Clone, Debug)]
 pub enum UpdateTarget {
     Xc2 {
@@ -444,6 +445,9 @@ pub enum UpdateTarget {
     },
     Xc1 {
         paths: Xb1Paths,
+    },
+    Xcx {
+        paths: XcxPaths,
     },
 }
 
@@ -460,6 +464,10 @@ pub enum UpdateRequest {
     },
     Xc1 {
         choice: Xb1TranslationChoice,
+        expected_build_id: Option<String>,
+    },
+    Xcx {
+        choice: XcxTranslationChoice,
         expected_build_id: Option<String>,
     },
 }
@@ -527,6 +535,10 @@ impl UnburgerUpdateSession {
                 let provider = Xb1Provider::new(paths.clone());
                 provider.check_update(manual, now)
             }
+            UpdateTarget::Xcx { paths } => {
+                let provider = XcxProvider::new(paths.clone());
+                provider.check_update(manual, now)
+            }
         }
     }
 
@@ -550,6 +562,7 @@ impl UnburgerUpdateSession {
             (UpdateTarget::Xc2 { .. }, UpdateRequest::Xc2 { .. })
                 | (UpdateTarget::Xc3 { .. }, UpdateRequest::Xc3 { .. })
                 | (UpdateTarget::Xc1 { .. }, UpdateRequest::Xc1 { .. })
+                | (UpdateTarget::Xcx { .. }, UpdateRequest::Xcx { .. })
         );
         if mismatch {
             let mut snapshot = self.inner.lock();
@@ -606,6 +619,22 @@ impl UnburgerUpdateSession {
                 ) => {
                     let provider = Xb1Provider::new(paths);
                     run_update_xc1(
+                        inner,
+                        &provider,
+                        &choice,
+                        expected_build_id.as_deref(),
+                        enable,
+                    );
+                }
+                (
+                    UpdateTarget::Xcx { paths },
+                    UpdateRequest::Xcx {
+                        choice,
+                        expected_build_id,
+                    },
+                ) => {
+                    let provider = XcxProvider::new(paths);
+                    run_update_xcx(
                         inner,
                         &provider,
                         &choice,
@@ -748,6 +777,45 @@ fn run_update_xc1(
     enable: bool,
 ) {
     let package = match provider.select(choice, expected_build_id) {
+        Ok(package) => package,
+        Err(error) => {
+            finish_error(&inner, error);
+            return;
+        }
+    };
+    let selected = package
+        .release
+        .as_ref()
+        .map(|release| release.tag_name.clone())
+        .or_else(|| {
+            package
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if !begin_update_apply(&inner, selected, &package.source) {
+        return;
+    }
+    match provider.update(&package, enable) {
+        Ok(outcome) => finish_update(
+            &inner,
+            outcome.installed.version,
+            outcome.installed.enabled,
+            outcome.changed_modules,
+        ),
+        Err(error) => finish_error(&inner, error),
+    }
+}
+
+fn run_update_xcx(
+    inner: Arc<SessionInner>,
+    provider: &XcxProvider,
+    choice: &XcxTranslationChoice,
+    expected_build_id: Option<&str>,
+    enable: bool,
+) {
+    let package: XcxSelectedPackage = match provider.select(choice, expected_build_id) {
         Ok(package) => package,
         Err(error) => {
             finish_error(&inner, error);

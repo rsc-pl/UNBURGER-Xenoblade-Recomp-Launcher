@@ -7,6 +7,7 @@
 #include "play_ui.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
@@ -1852,6 +1853,131 @@ void draw_game_choices(const GameDefaults& gd, const GameToggle& t, Page& p) {
 }
 
 // ---- Tab 4: Gameplay & Extras (runtime save safety + title-registered live toggles) ------------------------------------------------
+void draw_character_customization(const GameDefaults& gd, Page& p) {
+    const GameCharacterCustomization* table = gd.character_customization;
+    if (!table || !table->available || !table->available()) return;
+
+    std::array<GameCharacterRow, 32> rows{};
+    const unsigned count = table->rows ? table->rows(rows.data(), static_cast<unsigned>(rows.size())) : 0;
+
+    card_group("角色胸部比例 (仅 XBX)", "Character Chest Scale (XBX only)");
+    if (count == 0) {
+        const char* error = table->error ? table->error() : "";
+        ImGui::TextColored(kDimText, "%s",
+                           *error ? error : tr("角色数据或有效文本不可用，未显示任何角色。",
+                                               "The character data or effective text is unavailable, so no rows are shown."));
+        return;
+    }
+
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const char* reset_text = tr("重置", "RESET");
+    const float reset_w = ImGui::CalcTextSize(reset_text).x + style.FramePadding.x * 2.0f;
+    const float percent_w = ImGui::CalcTextSize("140%").x;
+    const float state_w = std::max(ImGui::CalcTextSize(tr("原始", "Original")).x,
+                                   ImGui::CalcTextSize(tr("自定义", "Custom")).x);
+    const char* desc_zh =
+        "胸部比例，70% 到 140%。100% 为游戏设定的原始比例：队伍角色使用 DEF_PcList，即使存档中的数值不同也会恢复；Avatar 使用创建时的数值。写入 nxrt.ini 的 [xcx] 段，与启动器共用同一个键。"
+        "队伍角色的修改在运行库看到模型后实时生效；Avatar 的修改在下一次外观应用时生效。模型尚未被看到时，会在下一次建立时应用。只在数值变化时写入，不会每帧重复写入。";
+    const char* desc_en =
+        "Chest scale, 70% to 140%. 100% is the game-defined original: DEF_PcList for party characters, even if the save differs; the Avatar uses its creation values. Writes the [xcx] section of nxrt.ini, "
+        "the same key the launcher uses. A party change applies live after the runtime has seen the "
+        "model; an Avatar change applies at its next appearance update. A model not seen yet applies "
+        "at its next build. The runtime writes only when the value changes, not every frame.";
+
+    for (unsigned i = 0; i < count; ++i) {
+        GameCharacterRow& row = rows[i];
+        const bool avatar = row.avatar;
+        const std::string name = avatar ? tr("Avatar", "Avatar") : (row.name ? row.name : "");
+        if (name.empty()) continue;
+
+        const float row_w = ImGui::GetContentRegionAvail().x;
+        const float name_w = ImGui::CalcTextSize(name.c_str()).x;
+        const float marker_w = row.runtime_confirmed ? 0.0f : ImGui::CalcTextSize("!").x + style.ItemSpacing.x;
+        float slider_w = row_w - name_w - marker_w - reset_w - percent_w - state_w - style.ItemSpacing.x * 5.0f;
+        slider_w = std::max(px(120.0f), slider_w);
+
+        ImGui::PushID(row.pc_id);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(name.c_str());
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(slider_w);
+        int value = row.bust;
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.04f, 0.08f, 0.13f, 0.90f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.11f, 0.30f, 0.36f, 0.90f));
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab, kGold);
+        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, kEmerald);
+        const bool changed = ImGui::SliderInt("##bust", &value, 70, 140, "", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::PopStyleColor(4);
+        const bool slider_hovered = ImGui::IsItemHovered();
+        const bool slider_focused = ImGui::IsItemFocused();
+        if (changed) {
+            row.bust = value;
+            if (!table->set || !table->set(row.pc_id, row.bust)) {
+                const char* error = table->error ? table->error() : "";
+                set_notice(p, *error ? error : tr("无法保存胸部比例", "Could not save the chest scale"), true);
+            } else {
+                set_notice(p, tr("胸部比例已保存；队伍角色在运行库看到模型后实时更新，Avatar 在下一次外观应用时更新。",
+                                 "Chest scale saved; party models update live once seen, an Avatar at its next appearance."),
+                           false);
+            }
+        }
+
+        ImGui::SameLine();
+        ImGui::TextColored(value == 100 ? kEmerald : kGold, "%d%%", value);
+        ImGui::SameLine();
+        ImGui::TextColored(kDimText, "%s", value == 100 ? tr("原始", "Original") : tr("自定义", "Custom"));
+        bool marker_hovered = false;
+        if (!row.runtime_confirmed) {
+            ImGui::SameLine();
+            ImGui::TextColored(kOrange, "!");
+            marker_hovered = ImGui::IsItemHovered();
+            if (marker_hovered)
+                ImGui::SetTooltip("%s", tr("运行时尚未确认该角色的身份，数值已保存但未应用。",
+                                           "Runtime identity is not confirmed; the value is stored but not applied."));
+        }
+        ImGui::SameLine();
+        const bool reset_clicked = ImGui::SmallButton(reset_text);
+        const bool reset_hovered = ImGui::IsItemHovered();
+        if (reset_clicked) {
+            if (!table->reset || !table->reset(row.pc_id)) {
+                const char* error = table->error ? table->error() : "";
+                set_notice(p, *error ? error : tr("无法重置该角色", "Could not reset this character"), true);
+            } else {
+                row.bust = 100;
+                set_notice(p, tr("已恢复原始外观", "Original appearance restored"), false);
+            }
+        }
+
+        std::string desc = tr(desc_zh, desc_en);
+        if (!row.runtime_confirmed) {
+            desc += tr(" 运行库看到该角色模型后才会应用。",
+                       " This row is applied after the runtime has seen the character's model.");
+        }
+        record_desc(name.c_str(), desc.c_str(), false, false, slider_hovered || marker_hovered || reset_hovered,
+                    slider_focused);
+        ImGui::PopID();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::SmallButton(tr("全部重置", "Reset all"))) {
+        if (!table->reset_all || !table->reset_all()) {
+            const char* error = table->error ? table->error() : "";
+            set_notice(p, *error ? error : tr("无法全部重置", "Could not reset all characters"), true);
+        } else {
+            set_notice(p, tr("全部角色已恢复游戏设定的原始比例", "All characters restored to their game-defined original proportions"), false);
+        }
+    }
+
+    const char* note = g_zh ? (table->note_zh ? table->note_zh() : "") : (table->note_en ? table->note_en() : "");
+    if (note && *note) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(kDimText, "%s", note);
+        ImGui::PopTextWrapPos();
+    }
+    const char* error = table->error ? table->error() : "";
+    if (error && *error) ImGui::TextColored(kOrange, "%s", error);
+}
+
 void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
     pane_begin("tab_gameplay", bottom_h);
 
@@ -1898,6 +2024,8 @@ void tab_gameplay(const LiveStatus& live, Page& p, float bottom_h) {
 
     draw_game_toggles(false, "游戏体验增强 (实时生效)", "Game Enhancements (Live)");
     draw_game_toggles(true, "实验性玩法功能 (实时生效)", "Experimental Gameplay (Live)");
+
+    if (const GameDefaults* gd = game_defaults()) draw_character_customization(*gd, p);
 
     card_group("存档与系统 (实时生效)", "Save & System (Live)");
     {

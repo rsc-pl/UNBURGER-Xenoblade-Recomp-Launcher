@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -14,6 +15,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
+#include "nxrt/game.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 
@@ -75,7 +77,81 @@ struct Camera {
     double fwd[3] = {}, pos[3] = {}, right[3] = {}, up[3] = {};
 };
 
-bool parse_camera(const uint32_t* w, size_t n, Camera& cam) {
+// Xenoblade X's G-buffer vertex block is row-major and packs view, projection and view-projection together. A title that
+// uses the runtime's column-major block (view-projection floats 0..15, view 52..67) must not be read through this layout.
+bool parse_camera_xcx(const uint32_t* w, size_t n, Camera& cam) {
+    if (n < 44) return false;
+    float f[44];
+    std::memcpy(f, w, sizeof f);
+    for (float x : f) if (!std::isfinite(x)) return false;
+
+    M4 v, p, vp;
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 4; ++c) v.at(r, c) = f[r * 4 + c];
+    v.at(3, 0) = v.at(3, 1) = v.at(3, 2) = 0.0;
+    v.at(3, 3) = 1.0;
+
+    for (int r = 0; r < 3; ++r) {
+        double len = 0;
+        for (int c = 0; c < 3; ++c) len += v.at(r, c) * v.at(r, c);
+        if (std::fabs(len - 1.0) > 0.02) return false;
+    }
+    for (int r0 = 0; r0 < 3; ++r0)
+        for (int r1 = r0 + 1; r1 < 3; ++r1) {
+            double d = 0;
+            for (int c = 0; c < 3; ++c) d += v.at(r0, c) * v.at(r1, c);
+            if (std::fabs(d) > 0.02) return false;
+        }
+
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            p.at(r, c) = f[12 + r * 4 + c];
+            vp.at(r, c) = f[28 + r * 4 + c];
+        }
+    if (std::fabs(std::fabs(p.at(3, 2)) - 1.0) > 0.01 || std::fabs(p.at(3, 0)) > 1e-3 || std::fabs(p.at(3, 1)) > 1e-3 || std::fabs(p.at(3, 3)) > 1e-3)
+        return false;
+    if (std::fabs(p.at(0, 1)) > 1e-3 || std::fabs(p.at(1, 0)) > 1e-3 || p.at(0, 0) < 0.05 || std::fabs(p.at(1, 1)) < 0.05)
+        return false;
+
+    const M4 check = mul(p, v);
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 3; ++c)
+            if (std::fabs(check.at(r, c) - vp.at(r, c)) > 0.05) return false;
+
+    M4 vinv;
+    if (!inverse(v, vinv)) return false;
+
+    cam.view = v;
+    cam.vpj = vp;
+    cam.p32 = p.at(3, 2);
+    cam.zsgn = cam.p32 > 0 ? 1.0 : -1.0;
+    cam.jit[0] = p.at(0, 2) / cam.p32;
+    cam.jit[1] = p.at(1, 2) / cam.p32;
+    cam.p22 = p.at(2, 2);
+    cam.p23 = p.at(2, 3);
+    cam.vpu = cam.vpj;
+    for (int c = 0; c < 4; ++c) {
+        cam.vpu.at(0, c) -= cam.jit[0] * cam.vpj.at(3, c);
+        cam.vpu.at(1, c) -= cam.jit[1] * cam.vpj.at(3, c);
+    }
+    cam.proj_u = mul(cam.vpu, vinv);
+    for (int i = 0; i < 3; ++i) {
+        cam.right[i] = v.at(0, i);
+        cam.up[i] = v.at(1, i);
+        cam.fwd[i] = cam.zsgn * v.at(2, i);
+        cam.pos[i] = vinv.at(i, 3);
+    }
+    return true;
+}
+
+bool parse_camera(const uint32_t* w, size_t n, Camera& cam, bool* is_xcx = nullptr) {
+    if (is_xcx) *is_xcx = false;
+    // The row-major layout is this title's contract. Trying it for another title would let an unrelated 44-float block that happens to
+    // pass the structural checks be read as a camera.
+    if (std::strcmp(game::info().id, "xcxns2") == 0 && n >= 44 && parse_camera_xcx(w, n, cam)) {
+        if (is_xcx) *is_xcx = true;
+        return true;
+    }
     if (n < 68) return false;
     float f[68];
     std::memcpy(f, w, sizeof f);
@@ -347,7 +423,36 @@ void temporal_note_game_jitter(float x_ndc, float y_ndc) {
     g_game_jit_y.store(y_ndc, std::memory_order_relaxed);
 }
 
-bool temporal_wanted() { return upscale_temporal(); }
+UpscaleMode scene_upscale_mode() {
+    const UpscaleMode configured = upscale_mode();
+    // FSR 1 and NIS are the post-present window sharpener, not a scene upscaler: only a temporal
+    // [upscale] mode selects a scene backend.
+    if (configured == UpscaleMode::Fsr3 || configured == UpscaleMode::Dlss || configured == UpscaleMode::Dlaa) return configured;
+    // XBX's picture is finished by its own compute pass, not by the game's NVN DLSS calls, so [upscale] mode is normally unset.
+    // This title has no separate scene-upscaler key: the F1 Upscaler control ([dlss] upscaler) selects the backend for that pass.
+    if (std::strcmp(game::info().id, "xcxns2") != 0) return UpscaleMode::Off;
+    std::string up = config_get_str("dlss", "upscaler", "taau");
+    for (char& c : up) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    UpscaleMode effective = UpscaleMode::Off;
+    if (up == "dlss") effective = UpscaleMode::Dlss;
+    else if (up == "fsr3") effective = UpscaleMode::Fsr3;
+    else if (up == "auto") effective = temporal_dlss_started() ? UpscaleMode::Dlss : (temporal_ffx_available() ? UpscaleMode::Fsr3 : UpscaleMode::Off);
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true)) {
+        const char* configured_name = configured == UpscaleMode::Fsr1   ? "fsr1"
+                                    : configured == UpscaleMode::Nis   ? "nis"
+                                    : configured == UpscaleMode::Off   ? "off"
+                                                                       : mode_name(configured);
+        NXLOG_I(kTag, "XBX scene upscaler: [dlss] upscaler=%s, [upscale] mode=%s -> %s", up.c_str(), configured_name,
+                effective == UpscaleMode::Dlss ? "DLSS" : effective == UpscaleMode::Fsr3 ? "FSR 3" : "none");
+    }
+    return effective;
+}
+
+bool temporal_wanted() {
+    const UpscaleMode m = scene_upscale_mode();
+    return m == UpscaleMode::Fsr3 || m == UpscaleMode::Dlss || m == UpscaleMode::Dlaa;
+}
 
 namespace {
 double radical_inverse(uint32_t i, uint32_t base) {
@@ -361,26 +466,41 @@ double radical_inverse(uint32_t i, uint32_t base) {
 }
 }  // namespace
 
-// The game's own jitter does not reach the G-buffer camera (see temporal.h), so the runtime jitters it: Halton(2, 3), 8 phases, +-0.5 px.
+// The game's own jitter does not reach the G-buffer camera (see temporal.h), so the runtime jitters it: Halton(2, 3), +-0.5 px.
 bool temporal_jitter_block(uint32_t* words, size_t n_words, uint32_t width, uint32_t height, uint64_t frame) {
     static const int mode = static_cast<int>(config_get_int("upscale", "jitter", 1));   // 0 never, 1 when the projection has no jitter of its own
-    if (mode == 0 || !words || n_words < 68 || width < 16 || height < 16) return false;
+    if (mode == 0 || !words || n_words < 44 || width < 16 || height < 16) return false;
     Camera c;
-    if (!parse_camera(words, n_words, c)) return false;
+    bool is_xcx = false;
+    if (!parse_camera(words, n_words, c, &is_xcx)) return false;
     if (std::fabs(c.jit[0]) * width > 0.01 || std::fabs(c.jit[1]) * height > 0.01) return false;   // already jittered (by the game)
-    const uint32_t idx = static_cast<uint32_t>(frame % 8) + 1;
+    const uint32_t phases = is_xcx ? 16u : 8u;
+    const uint32_t idx = static_cast<uint32_t>(frame % phases) + 1;
     const double jx = (2.0 * radical_inverse(idx, 2) - 1.0) / width, jy = (2.0 * radical_inverse(idx, 3) - 1.0) / height;
-    float f[16];
-    std::memcpy(f, words, sizeof f);
-    for (int col = 0; col < 4; ++col) {   // column-major: ndc.x += jx, ndc.y += jy (clip x += jx * w)
-        f[col * 4 + 0] = static_cast<float>(f[col * 4 + 0] + jx * f[col * 4 + 3]);
-        f[col * 4 + 1] = static_cast<float>(f[col * 4 + 1] + jy * f[col * 4 + 3]);
+    if (is_xcx) {
+        // XBX row-major: projection at floats 12..27, view-projection at floats 28..43.
+        float f[44];
+        std::memcpy(f, words, sizeof f);
+        for (int col = 0; col < 4; ++col) {
+            f[12 + col] = static_cast<float>(f[12 + col] + jx * f[24 + col]);
+            f[16 + col] = static_cast<float>(f[16 + col] + jy * f[24 + col]);
+            f[28 + col] = static_cast<float>(f[28 + col] + jx * f[40 + col]);
+            f[32 + col] = static_cast<float>(f[32 + col] + jy * f[40 + col]);
+        }
+        std::memcpy(words, f, sizeof f);
+    } else {
+        float f[16];
+        std::memcpy(f, words, sizeof f);
+        for (int col = 0; col < 4; ++col) {   // column-major: ndc.x += jx, ndc.y += jy (clip x += jx * w)
+            f[col * 4 + 0] = static_cast<float>(f[col * 4 + 0] + jx * f[col * 4 + 3]);
+            f[col * 4 + 1] = static_cast<float>(f[col * 4 + 1] + jy * f[col * 4 + 3]);
+        }
+        std::memcpy(words, f, sizeof f);
     }
-    std::memcpy(words, f, sizeof f);
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true))
-        NXLOG_I(kTag, "jitter injected into the scene camera (Halton 2/3, 8 phases, %ux%u): first %+.4f %+.4f px", width, height, jx * width * 0.5,
-                -jy * height * 0.5);
+        NXLOG_I(kTag, "jitter injected into the scene camera (%s, Halton 2/3, %u phases, %ux%u): first %+.4f %+.4f px",
+                is_xcx ? "XBX row-major" : "column-major", phases, width, height, jx * width * 0.5, -jy * height * 0.5);
     return true;
 }
 
@@ -391,16 +511,24 @@ void temporal_note_gbuffer(const uint32_t* words, size_t n_words) {
     if (s.have_cam.load(std::memory_order_relaxed)) return;
     ++s.gbuffer_blocks;
     Camera c;
-    if (!words || !parse_camera(words, n_words, c)) {
+    bool is_xcx = false;
+    if (!words || !parse_camera(words, n_words, c, &is_xcx)) {
         ++s.rejected_blocks;
+        if (!s.logged_reject) {
+            s.logged_reject = true;
+            NXLOG_W(kTag, "G-buffer camera block rejected (%llu block(s) seen): %zu words, game %s; no valid view/projection layout",
+                    static_cast<unsigned long long>(s.gbuffer_blocks), n_words, game::info().id);
+        }
         return;
     }
     s.cam = c;
     s.have_cam.store(true, std::memory_order_release);
     if (!s.logged_cam) {
         s.logged_cam = true;
-        NXLOG_I(kTag, "camera from the G-buffer uniform block (vertex slot 0: view-projection floats 0..15, view 52..67): projection x %.4f y %.4f, "
-                      "z %.6g w-term %.4f, jitter %+.6f %+.6f NDC, camera at %.1f %.1f %.1f",
+        NXLOG_I(kTag, "camera from the G-buffer uniform block (%s): projection x %.4f y %.4f, z %.6g w-term %.4f, jitter %+.6f %+.6f NDC, "
+                      "camera at %.1f %.1f %.1f",
+                is_xcx ? "XBX row-major, view floats 0..11, projection 12..27, view-projection 28..43"
+                       : "column-major, view-projection floats 0..15, view 52..67",
                 c.proj_u.at(0, 0), c.proj_u.at(1, 1), c.p22, c.p23, c.jit[0], c.jit[1], c.pos[0], c.pos[1], c.pos[2]);
     }
 }
@@ -409,11 +537,11 @@ bool temporal_camera_ready() {
     return st().have_cam.load(std::memory_order_acquire);
 }
 
-VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView color, VkImageView depth, VkImageLayout depth_layout, VkExtent2D render,
-                              VkExtent2D out, bool depth_neg_one, bool is_hdr) {
+VkImageView temporal_evaluate_as(UpscaleMode mode, void* gfx_device, VkCommandBuffer cb, VkImageView color, VkImageView depth,
+                                 VkImageLayout depth_layout, VkExtent2D render, VkExtent2D out, bool depth_neg_one, bool is_hdr) {
+    if (mode != UpscaleMode::Fsr3 && mode != UpscaleMode::Dlss && mode != UpscaleMode::Dlaa) return VK_NULL_HANDLE;
     State& s = st();
     std::lock_guard<std::mutex> lk(s.mu);
-    const UpscaleMode mode = upscale_mode();
     if (!s.have_cam.load(std::memory_order_relaxed)) {
         if (++s.no_cam_frames == 120 && !s.logged_nocam) {
             s.logged_nocam = true;
@@ -434,7 +562,13 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
         return VK_NULL_HANDLE;
     }
     TemporalBackend* be = mode == UpscaleMode::Fsr3 ? temporal_ffx(gfx_device) : temporal_dlss(gfx_device, mode == UpscaleMode::Dlaa);
-    if (!be) return VK_NULL_HANDLE;
+    if (!be) {
+        if (!s.logged_backend_fail) {
+            s.logged_backend_fail = true;
+            NXLOG_W(kTag, "temporal backend %s could not be created: evaluation skipped", mode_name(mode));
+        }
+        return VK_NULL_HANDLE;
+    }
     State::TargetSet* ts = nullptr;
     if (!targets_for(s, render, out, &ts) || !ts) return VK_NULL_HANDLE;
 
@@ -474,6 +608,29 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
     if (s.have_prev) {
         const double dot = cur.fwd[0] * s.prev.fwd[0] + cur.fwd[1] * s.prev.fwd[1] + cur.fwd[2] * s.prev.fwd[2];
         if (dot < 0.9) reset = true;
+    }
+    // Changed-state diagnostics: one line per temporal geometry change, not per frame. A changing projection scale is an FOV change,
+    // which jitter must never cause; it can also identify a title-side DRS camera change while the temporal input size stays fixed.
+    static uint32_t last_rw = 0, last_rh = 0, last_ow = 0, last_oh = 0;
+    static double last_fov = 0.0, last_proj_x = 0.0, last_proj_y = 0.0;
+    static int told = 0;
+    const double fov_now = 2.0 * std::atan(1.0 / std::fabs(cur.proj_u.at(1, 1))) * 57.29577951308232;
+    if ((render.width != last_rw || render.height != last_rh || out.width != last_ow || out.height != last_oh) && told++ < 64) {
+        NXLOG_I(kTag, "transition render %ux%u -> %ux%u, out %ux%u, fov %.2f deg, proj %.4f/%.4f, jitter %+.3f %+.3f px, reset %d",
+                last_rw, last_rh, render.width, render.height, out.width, out.height, fov_now, cur.proj_u.at(0, 0), cur.proj_u.at(1, 1), jpx, jpy,
+                reset ? 1 : 0);
+        last_rw = render.width;
+        last_rh = render.height;
+        last_ow = out.width;
+        last_oh = out.height;
+    }
+    if ((std::fabs(fov_now - last_fov) > 0.05 || std::fabs(cur.proj_u.at(0, 0) - last_proj_x) > 1e-3 ||
+         std::fabs(cur.proj_u.at(1, 1) - last_proj_y) > 1e-3) && told++ < 64) {
+        NXLOG_I(kTag, "camera projection changed: fov %.2f deg (was %.2f), proj %.4f/%.4f (was %.4f/%.4f), render %ux%u",
+                fov_now, last_fov, cur.proj_u.at(0, 0), cur.proj_u.at(1, 1), last_proj_x, last_proj_y, render.width, render.height);
+        last_fov = fov_now;
+        last_proj_x = cur.proj_u.at(0, 0);
+        last_proj_y = cur.proj_u.at(1, 1);
     }
     const Camera& prev = reset ? cur : s.prev;
     M4 inv_cur_j, inv_cur_u, inv_prev_u, inv_proj;
@@ -575,7 +732,14 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
         NXLOG_I(kTag, "%s: render %ux%u -> %ux%u, depth %s, near %.3f far %.1f, vertical fov %.1f deg, motion vectors from depth + camera (camera motion only)",
                 be->name(), render.width, render.height, out.width, out.height, inverted ? "reversed" : "forward", static_cast<double>(f.near_z),
                 static_cast<double>(f.far_z), static_cast<double>(f.fov_y) * 57.29578);
-    if (!be->evaluate(cb, f)) return VK_NULL_HANDLE;
+    if (!be->evaluate(cb, f)) {
+        if (!s.logged_backend_fail) {
+            s.logged_backend_fail = true;
+            NXLOG_W(kTag, "temporal backend %s evaluation failed (%ux%u -> %ux%u): the game's picture is left as it was", mode_name(mode),
+                    render.width, render.height, out.width, out.height);
+        }
+        return VK_NULL_HANDLE;
+    }
     barrier(cb, ts->output.img.image, VK_IMAGE_LAYOUT_GENERAL, any, VK_ACCESS_2_MEMORY_WRITE_BIT,
             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
 
@@ -595,6 +759,11 @@ VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView 
     s.last_output_image = ts->output.img.image;
     (void)mode_name;
     return ts->output.img.view;
+}
+
+VkImageView temporal_evaluate(void* gfx_device, VkCommandBuffer cb, VkImageView color, VkImageView depth, VkImageLayout depth_layout, VkExtent2D render,
+                              VkExtent2D out, bool depth_neg_one, bool is_hdr) {
+    return temporal_evaluate_as(scene_upscale_mode(), gfx_device, cb, color, depth, depth_layout, render, out, depth_neg_one, is_hdr);
 }
 
 VkImage temporal_last_output_image() {

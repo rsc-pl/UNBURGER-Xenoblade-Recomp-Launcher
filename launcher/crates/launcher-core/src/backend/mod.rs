@@ -15,6 +15,7 @@ pub mod proton;
 pub mod selection;
 pub mod xb1_native;
 pub mod xb3_native;
+pub mod xcx_native;
 
 use std::collections::BTreeMap;
 use std::fmt;

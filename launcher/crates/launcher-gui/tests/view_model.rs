@@ -407,6 +407,9 @@ fn all_pages_expose_actions_and_mutations_are_disabled_with_reasons() {
             "settings.save",
             "settings.save",
             "settings.save",
+            "character.save",
+            "character.reset_all",
+            "character.refresh",
             "voice.refresh",
             "voice.import_file",
             "mods.refresh",
@@ -610,6 +613,19 @@ fn appearance_theme_and_motion_choices_are_view_state_only() {
     assert_eq!(app.prefs.theme, ThemeChoice::Light);
     assert!(!app.is_dark());
     assert!(!root.exists(), "appearance changes must not create files");
+
+    // A composition root built for XBX resolves the XBX skin without changing any preference.
+    let mut xcx_services = GuiServices::headless(root.clone());
+    xcx_services.selected_game = GameKind::Xcx;
+    let xcx_app = App::new(xcx_services);
+    assert_eq!(xcx_app.game_theme(), GameTheme::Xcx);
+    assert_eq!(xcx_app.tokens().game.id, "xcx");
+    assert_ne!(xcx_app.tokens().palette.accent, xb2_accent);
+    assert_eq!(xcx_app.prefs.game_theme, GameThemeChoice::Auto);
+    assert!(
+        !root.exists(),
+        "resolving a game skin must not create files"
+    );
 }
 
 #[test]

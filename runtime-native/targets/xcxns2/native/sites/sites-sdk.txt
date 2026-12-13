@@ -1,0 +1,15 @@
+# Xenoblade X (Switch 2 Edition) sdk: the two boot-loader sites.
+#
+# Both sites are required by the retail launch path and are declared by the reference port for
+# this title. The native boot installs the handlers; these lines are what make the lifted callouts
+# reach them.
+#
+#   0x150244  ThreadManagerImplByHorizon constructor: reads the adopted main thread handle from
+#             the boot parameter block reached through sdk+0xddfbd0.
+#   0x14e040  VammManager::AllocateAddressRegion: the host runs InitializeIfEnabled at
+#             sdk+0x14de3c before the first allocation.
+#
+# Every line is an address the lifter turns into a hook; no game bytes are here. ASCII only.
+
+entryhook 7500150244
+entryhook 750014e040

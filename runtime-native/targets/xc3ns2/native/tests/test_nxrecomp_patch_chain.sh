@@ -3,8 +3,8 @@
 # Hermetic test for the maintained nxrecomp lifter corrections
 # (runtime-native/targets/xc3ns2/native/patch_nxrecomp.py).
 #
-# It copies the pinned v0.3.6 payload into a /tmp fixture and drives the real scripts against the
-# copy:
+# It copies the pinned v0.3.6 nxrecomp package bundled with the v0.4.0 engine payload into a /tmp
+# fixture and drives the real scripts against the copy:
 #
 #   * --check on the untouched payload replays every patch and must reproduce its pinned output;
 #   * --apply writes the exact chain results (per-file sha256);

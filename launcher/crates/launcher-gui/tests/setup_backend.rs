@@ -304,6 +304,7 @@ fn a_windows_link_is_not_reused_for_native_and_a_stale_native_manifest_does_not_
         None,
         None,
         None,
+        None,
     );
     assert!(
         windows.contains("link"),
@@ -315,6 +316,7 @@ fn a_windows_link_is_not_reused_for_native_and_a_stale_native_manifest_does_not_
         false,
         BuildTarget::LinuxGnu,
         launcher_core::game::GameKind::Xc2,
+        None,
         None,
         None,
         None,
@@ -332,6 +334,7 @@ fn a_windows_link_is_not_reused_for_native_and_a_stale_native_manifest_does_not_
         false,
         BuildTarget::LinuxGnu,
         launcher_core::game::GameKind::Xc2,
+        None,
         None,
         None,
         None,

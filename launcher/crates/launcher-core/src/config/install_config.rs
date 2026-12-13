@@ -48,6 +48,8 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const GAME_XB2: &str = "xb2";
 pub const GAME_XB3: &str = "xb3";
 pub const GAME_XB1DE: &str = "xb1de";
+/// Xenoblade X Definitive Edition.
+pub const GAME_XBXDE: &str = "xbxde";
 /// Backward-compatible alias for the Xenoblade 2 record id. New records use [`GAME_XB2`].
 pub const GAME_XC2: &str = GAME_XB2;
 
@@ -1040,6 +1042,80 @@ mod tests {
         assert_eq!(choice.source, ExecutionModeSource::Default);
         let notice = choice.notice.expect("the invalid value is reported");
         assert!(notice.contains("not recognised"), "{notice}");
+    }
+
+    #[test]
+    fn adding_xcx_keeps_every_other_game_binding_and_source_independent() {
+        let root =
+            std::env::temp_dir().join(format!("xc2-config-xcx-isolation-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let xb2 = root.join("xb2");
+        let xbx = root.join("xbxde");
+        let mut config = LauncherConfig::default();
+        config.select_for_game(&xb2, GAME_XB2, "XB2", 1);
+        config.remember_nup_source(GAME_XB2, &root.join("xc2.nup"));
+        config.set_sched_policy(GAME_XB2, crate::sched::SchedPolicy::CacheRich);
+        config.select_for_game(&xbx, GAME_XBXDE, "XBX", 2);
+        config.remember_nup_source(GAME_XBXDE, &root.join("xcx.nup"));
+        config.set_sched_policy(GAME_XBXDE, crate::sched::SchedPolicy::Standard);
+
+        assert_eq!(config.root_for(GAME_XB2), Some(xb2.as_path()));
+        assert_eq!(config.root_for(GAME_XBXDE), Some(xbx.as_path()));
+        assert_eq!(
+            config.nup_source_for(GAME_XB2),
+            Some(root.join("xc2.nup").as_path())
+        );
+        assert_eq!(
+            config.nup_source_for(GAME_XBXDE),
+            Some(root.join("xcx.nup").as_path())
+        );
+        assert_eq!(
+            config.sched_policy_for(GAME_XB2),
+            crate::sched::SchedPolicy::CacheRich
+        );
+        assert_eq!(
+            config.sched_policy_for(GAME_XBXDE),
+            crate::sched::SchedPolicy::Standard
+        );
+
+        // Removing XBX leaves XB2's record, archive source and scheduling entry untouched.
+        config.forget_game(GAME_XBXDE);
+        assert_eq!(config.root_for(GAME_XB2), Some(xb2.as_path()));
+        assert_eq!(
+            config.nup_source_for(GAME_XB2),
+            Some(root.join("xc2.nup").as_path())
+        );
+        assert_eq!(
+            config.sched_policy_for(GAME_XB2),
+            crate::sched::SchedPolicy::CacheRich
+        );
+        assert!(config.root_for(GAME_XBXDE).is_none());
+        assert!(config.nup_source_for(GAME_XBXDE).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_xcx_folder_is_identified_by_its_build_id_or_marker() {
+        let root =
+            std::env::temp_dir().join(format!("xc2-config-xcx-identify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let install = root.join("xcx");
+        fs::create_dir_all(install.join("exefs")).unwrap();
+        let mut header = [0u8; 0x60];
+        header[..4].copy_from_slice(b"NSO0");
+        let build = "cecd404955035a51747c746cfa652e10d3ebbbb2";
+        for index in 0..20 {
+            header[0x40 + index] =
+                u8::from_str_radix(&build[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        fs::write(install.join("exefs").join("main"), header).unwrap();
+        let identity = identify_install_game(&install);
+        assert_eq!(identity.game, Some(GameKind::Xcx));
+
+        fs::write(install.join(crate::setup::dump::GAME_MARKER_FILE), "xbxde").unwrap();
+        assert_eq!(identify_install_game(&install).game, Some(GameKind::Xcx));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

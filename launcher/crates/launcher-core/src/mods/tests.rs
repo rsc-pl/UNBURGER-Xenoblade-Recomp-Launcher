@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
 
+use crate::game::GameKind;
+
 use super::cheat::CheatKind;
 use super::inspect::{compute_snapshot, ModHealth, ModKind, ModsPaths, SAFE_MODE_MODS};
 use super::manager::{ModsManager, MoveDirection};
@@ -61,6 +63,64 @@ fn ips_bytes() -> Vec<u8> {
     ips.extend_from_slice(&[0xaa, 0xbb]); // payload
     ips.extend_from_slice(b"EOF");
     ips
+}
+
+/// One valid table for the magic-first container parser.
+fn magic_first_table() -> Vec<u8> {
+    let column_offset = 0x30;
+    let string_offset = column_offset + 3;
+    let string_length = 16;
+    let mut table = vec![0u8; string_offset + string_length];
+    table[..4].copy_from_slice(b"BDAT");
+    table[4..8].copy_from_slice(&0x3004u32.to_le_bytes());
+    table[8..12].copy_from_slice(&1u32.to_le_bytes());
+    table[24..28].copy_from_slice(&(column_offset as u32).to_le_bytes());
+    table[28..32].copy_from_slice(&(column_offset as u32).to_le_bytes());
+    table[32..36].copy_from_slice(&(column_offset as u32).to_le_bytes());
+    table[36..40].copy_from_slice(&1u32.to_le_bytes());
+    table[40..44].copy_from_slice(&(string_offset as u32).to_le_bytes());
+    table[44..48].copy_from_slice(&(string_length as u32).to_le_bytes());
+    table[column_offset] = 1;
+    table[string_offset + 1..string_offset + 5].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    table
+}
+
+/// A valid XBX/XB3 container with the table count at 0x08 and the offsets at 0x10.
+fn magic_first_bdat(tables: u32) -> Vec<u8> {
+    let table = magic_first_table();
+    let header = 16 + tables as usize * 4;
+    let mut out = vec![0u8; header];
+    for index in 0..tables as usize {
+        let offset = out.len() as u32;
+        out[16 + index * 4..20 + index * 4].copy_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&table);
+    }
+    out[..4].copy_from_slice(b"BDAT");
+    out[4..8].copy_from_slice(&0x0100_1004u32.to_le_bytes());
+    out[8..12].copy_from_slice(&tables.to_le_bytes());
+    let len = out.len() as u32;
+    out[12..16].copy_from_slice(&len.to_le_bytes());
+    out
+}
+
+/// A valid XB2/XB1 container with the table count at 0x00 and the offsets at 0x08.
+fn count_first_bdat(tables: u32) -> Vec<u8> {
+    let table = {
+        let mut table = vec![0u8; 0x30];
+        table[..4].copy_from_slice(b"BDAT");
+        table
+    };
+    let header = 8 + tables as usize * 4;
+    let mut out = vec![0u8; header];
+    for index in 0..tables as usize {
+        let offset = out.len() as u32;
+        out[8 + index * 4..12 + index * 4].copy_from_slice(&offset.to_le_bytes());
+        out.extend_from_slice(&table);
+    }
+    out[..4].copy_from_slice(&tables.to_le_bytes());
+    let len = out.len() as u32;
+    out[4..8].copy_from_slice(&len.to_le_bytes());
+    out
 }
 
 fn add_romfs_mod(root: &Path, name: &str, relative: &str) -> PathBuf {
@@ -568,14 +628,108 @@ fn arh_ard_and_dlc_layeredfs_are_detected() {
 fn ns1_common_bdat_is_incompatible() {
     let root = temp_root("bdat");
     let folder = root.join("mods/Ns1");
-    let mut bdat = vec![0u8; 16];
-    bdat[..4].copy_from_slice(&844u32.to_le_bytes());
-    write(&folder.join("romfs/data/common.bdat"), bdat);
-    let snapshot = ModsManager::for_root(&root).snapshot();
+    write(
+        &folder.join("romfs/data/common.bdat"),
+        count_first_bdat(844),
+    );
+    let snapshot = ModsManager::for_root_for(&root, GameKind::Xc2).snapshot();
     let item = snapshot.find("Ns1").unwrap();
-    assert!(item.bdat_error.is_some(), "{:?}", item.bdat_error);
+    let error = item.bdat_error.as_deref().unwrap_or_default();
+    assert!(error.contains("844"), "{error}");
+    assert!(error.contains("926"), "{error}");
+    assert!(error.contains("XB2 3.0.1"), "{error}");
     assert_eq!(item.health, ModHealth::Red);
     assert_eq!(item.health_reason, "incompatible");
+}
+
+#[test]
+fn xcx_switch2_data_containers_are_accepted_by_their_own_count() {
+    let root = temp_root("xcx-bdat");
+    let folder = root.join("mods/Translation");
+    write(&folder.join("romfs/ub/common.bdat"), magic_first_bdat(704));
+    write(
+        &folder.join("romfs/ub/common_ms.bdat"),
+        magic_first_bdat(154),
+    );
+    write(
+        &folder.join("exefs/CECD404955035A51747C746CFA652E10D3EBBBB2.ips"),
+        ips_bytes(),
+    );
+    let snapshot = ModsManager::for_root_for(&root, GameKind::Xcx).snapshot();
+    let item = snapshot.find("Translation").unwrap();
+    assert_eq!(item.edition, crate::mods::compat::ModEdition::Switch2);
+    assert_eq!(item.bdat_error, None);
+    assert_ne!(item.health, ModHealth::Red);
+}
+
+#[test]
+fn a_switch1_xcx_tree_is_incompatible_because_the_count_cannot_tell_them_apart() {
+    let root = temp_root("xcx-sw1");
+    let folder = root.join("mods/Switch1");
+    write(
+        &folder.join("romfs/mod/bdat/common.bdat"),
+        magic_first_bdat(704),
+    );
+    write(&folder.join("exefs/subsdk9"), b"code");
+    write(&folder.join("exefs/main.npdm"), b"npdm");
+    let snapshot = ModsManager::for_root_for(&root, GameKind::Xcx).snapshot();
+    let item = snapshot.find("Switch1").unwrap();
+    assert_eq!(item.edition, crate::mods::compat::ModEdition::Switch1);
+    let error = item.bdat_error.as_deref().unwrap_or_default();
+    assert!(error.contains("Switch 1"), "{error}");
+    assert!(error.contains("XBX 2.0.0"), "{error}");
+    assert_eq!(item.health, ModHealth::Red);
+}
+
+#[test]
+fn an_xcx_emulator_layout_uses_the_xcx_application_id() {
+    let root = temp_root("xcx-emulator");
+    write_nso(&root.join("exefs/main"), FULL_MAIN_BUILD_ID);
+    let folder = root.join("mods/Managed");
+    write(
+        &folder.join("atmosphere/contents/0400453019AA8001/romfs/ub/a_ms.bdat"),
+        b"payload",
+    );
+    write(
+        &folder
+            .join("atmosphere/contents/0400453019AA8001/exefs")
+            .join(format!("{MAIN_BUILD_ID_40}.ips")),
+        ips_bytes(),
+    );
+    let snapshot = ModsManager::for_root_for(&root, GameKind::Xcx).snapshot();
+    let item = snapshot.find("Managed").unwrap();
+    assert!(!item.dlc_layeredfs);
+    assert!(item.kinds.contains(&ModKind::RomFs));
+    assert!(item.kinds.contains(&ModKind::CodePatch));
+    assert_eq!(item.caps.code_patches, 1);
+    assert_eq!(item.caps.unmatched_patches, 0);
+}
+
+#[test]
+fn a_base_application_tree_is_not_reported_as_dlc() {
+    let root = temp_root("base-app");
+    let folder = root.join("mods/Base");
+    write(
+        &folder.join("atmosphere/contents/0100E95004038000/romfs/a.bin"),
+        b"a",
+    );
+    let snapshot = ModsManager::for_root_for(&root, GameKind::Xc2).snapshot();
+    assert!(!snapshot.find("Base").unwrap().dlc_layeredfs);
+}
+
+#[test]
+fn a_generic_romfs_only_xcx_mod_needs_no_ips() {
+    let root = temp_root("xcx-generic");
+    let folder = root.join("mods/Model");
+    write(&folder.join("romfs/menu/model.bin"), b"model");
+    let manager = ModsManager::for_root_for(&root, GameKind::Xcx);
+    manager.set_enabled("Model", true).unwrap();
+    let item = manager.snapshot();
+    let item = item.find("Model").unwrap();
+    assert_eq!(item.bdat_error, None);
+    assert_eq!(item.health, ModHealth::Green);
+    assert_eq!(item.health_reason, "active");
+    assert!(item.caps.code_patches == 0);
 }
 
 #[test]
@@ -586,11 +740,23 @@ fn game_version_mismatch_is_yellow_not_fatal() {
         r#"{"name":"Old","game":"2.1.0"}"#,
     );
     write(&root.join("mods/Old/romfs/a.bin"), b"a");
-    let snapshot = ModsManager::for_root(&root).snapshot();
+    let snapshot = ModsManager::for_root_for(&root, GameKind::Xc2).snapshot();
     let item = snapshot.find("Old").unwrap();
     assert!(item.version_mismatch);
     assert_eq!(item.health, ModHealth::Yellow);
     assert_eq!(item.health_reason, "version_mismatch");
+}
+
+#[test]
+fn an_xcx_mod_declaring_the_xcx_version_is_not_a_mismatch() {
+    let root = temp_root("xcx-version");
+    write(
+        &root.join("mods/Xcx/mod.json"),
+        r#"{"name":"Xcx","game":"2.0.0"}"#,
+    );
+    write(&root.join("mods/Xcx/romfs/ub/a_ms.bdat"), b"payload");
+    let snapshot = ModsManager::for_root_for(&root, GameKind::Xcx).snapshot();
+    assert!(!snapshot.find("Xcx").unwrap().version_mismatch);
 }
 
 #[test]
@@ -797,8 +963,8 @@ fn both_backends_read_the_same_shared_m3_state_after_a_verified_link() {
     promote_patch_state(&root);
 
     let [proton_layout, native_layout] = layouts(&root);
-    let proton = ModsManager::from_layout(&proton_layout).snapshot();
-    let native = ModsManager::from_layout(&native_layout).snapshot();
+    let proton = ModsManager::from_layout(&proton_layout, GameKind::Xc2).snapshot();
+    let native = ModsManager::from_layout(&native_layout, GameKind::Xc2).snapshot();
     for snapshot in [&proton, &native] {
         assert!(
             !snapshot.needs_rebuild,
@@ -836,7 +1002,7 @@ fn a_stale_platform_local_m3_applied_never_overrides_the_shared_state() {
         .unwrap(),
     );
     let [_, native_layout] = layouts(&root);
-    let native = ModsManager::from_layout(&native_layout).snapshot();
+    let native = ModsManager::from_layout(&native_layout, GameKind::Xc2).snapshot();
     assert!(
         !native.needs_rebuild,
         "a platform-local m3_applied.json must not block the native backend: {:?}",
@@ -853,12 +1019,12 @@ fn changing_an_ips_marks_both_backends_pending_again() {
     promote_patch_state(&root);
     let [proton_layout, native_layout] = layouts(&root);
     assert!(
-        !ModsManager::from_layout(&proton_layout)
+        !ModsManager::from_layout(&proton_layout, GameKind::Xc2)
             .snapshot()
             .needs_rebuild
     );
     assert!(
-        !ModsManager::from_layout(&native_layout)
+        !ModsManager::from_layout(&native_layout, GameKind::Xc2)
             .snapshot()
             .needs_rebuild
     );
@@ -870,7 +1036,7 @@ fn changing_an_ips_marks_both_backends_pending_again() {
         ips_bytes_with([0x01, 0x02]),
     );
     for layout in [&proton_layout, &native_layout] {
-        let snapshot = ModsManager::from_layout(layout).snapshot();
+        let snapshot = ModsManager::from_layout(layout, GameKind::Xc2).snapshot();
         assert!(
             snapshot.needs_rebuild,
             "a changed IPS is a shared code-patch change: {:?}",
@@ -892,7 +1058,7 @@ fn a_translation_only_mod_never_marks_a_code_module_pending() {
 
     let [proton_layout, native_layout] = layouts(&root);
     for layout in [&proton_layout, &native_layout] {
-        let snapshot = ModsManager::from_layout(layout).snapshot();
+        let snapshot = ModsManager::from_layout(layout, GameKind::Xc2).snapshot();
         assert!(
             !snapshot.needs_rebuild,
             "a RomFS/bdat-only translation is not a code patch: {:?}",

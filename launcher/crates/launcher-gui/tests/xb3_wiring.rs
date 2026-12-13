@@ -246,7 +246,7 @@ fn xb3_translation_view_reports_the_wired_provider_and_its_selection() {
         "no voice pack is written into an XB3 root"
     );
     let summary = app.setup_summary_lines().join("\n");
-    assert!(summary.contains("Voice subtitles: off"), "{summary}");
+    assert!(!summary.contains("Voice subtitles"), "{summary}");
     assert!(
         summary.contains("XB2 voice pack is never installed"),
         "{summary}"
@@ -420,7 +420,7 @@ fn xb3_summary_is_its_own_plan_and_never_the_xb2_one() {
         lines.contains("IPS-patched before the native link"),
         "{lines}"
     );
-    assert!(lines.contains("Voice subtitles: off"), "{lines}");
+    assert!(!lines.contains("Voice subtitles"), "{lines}");
     assert!(
         lines.contains("XB2 voice pack is never installed"),
         "{lines}"
@@ -494,7 +494,7 @@ fn completed_xb3_setup_seeds_the_applied_state_and_enables_play() {
     // The patcher's own state: `desired` is exactly what `exefs_patch.py` would record.
     let layout = launcher_core::storage::StorageLayout::native_package_for(GameKind::Xc3, &root);
     let plan = launcher_core::mods::inspect::rebuild_plan(
-        &launcher_core::mods::inspect::ModsPaths::from_layout(&layout),
+        &launcher_core::mods::inspect::ModsPaths::from_layout(&layout, GameKind::Xc3),
     );
     assert!(plan.needs_rebuild(), "{plan:?}");
     let modules = plan

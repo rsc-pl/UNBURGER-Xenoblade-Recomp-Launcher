@@ -81,7 +81,7 @@ struct TexGpu {
     std::map<VkFormat, bool> sampled_formats;
     VkFormat last_sampled_fmt = VK_FORMAT_MAX_ENUM;     // sampled_formats' last answer (render thread, [nvn] lean_draws)
     bool last_sampled_ok = false;                       // ... and what it said, so a repeated format costs no map lookup
-    std::array<uint32_t, 12> last_key = {};             // view_for's last answer (render thread): most lookups repeat it (rt agent)
+    std::array<uint32_t, 12> last_key = {};             // view_for's last answer (render thread): most lookups repeat it
     VkImageView last_view = VK_NULL_HANDLE;
     gpu::ViewRequest last_req = {};                     // tex_sampled_view's last request (render thread MRU fast path)
     VkImageView last_req_view = VK_NULL_HANDLE;
@@ -2721,7 +2721,7 @@ SamplerInfo tuned_sampler(const SamplerInfo& in) {
 }
 
 // sampler_for's last few answers, for the game's sampler and the tuning tuned_sampler applies (render thread, as the map): a draw's
-// samplers repeat from draw to draw (rt agent). Emptied with the map (tex_shutdown).
+// samplers repeat from draw to draw. Emptied with the map (tex_shutdown).
 struct SamplerLast { SamplerInfo in; int aniso = 0; float bias = 0.0f; float up_bias = 0.0f; VkSampler out = VK_NULL_HANDLE; };
 static SamplerLast g_sampler_last[4];
 static unsigned g_sampler_last_next = 0;

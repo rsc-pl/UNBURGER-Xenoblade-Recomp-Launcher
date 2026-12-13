@@ -369,6 +369,34 @@ struct GameChoice {
     unsigned option_count = 0;
 };
 
+// One row of a title's character appearance section. The title owns the row and its name pointer; both stay valid until the next
+// rows() call. `name` is the game's own text (UTF-8) and must be shown byte for byte. The Avatar row has no data name and sets
+// `avatar`; its label is interface text drawn by the page.
+struct GameCharacterRow {
+    int pc_id = 0;                 // 0 = the player's Avatar, 1..22 = party ids
+    const char* name = nullptr;    // the game's effective display name, or nullptr for the Avatar
+    bool avatar = false;
+    bool eligible = false;         // the effective data marks the character eligible
+    bool runtime_confirmed = false; // the runtime can identify this model and apply a change at its next appearance apply
+    int bust = 100;                // 70..140 percent, 100 = the original appearance
+};
+
+// A title's character appearance surface for the F1 Gameplay tab. The table is null for a title without the feature. `set`
+// writes the same [xcx] nxrt.ini key the launcher page writes; it does not write a game file, a save or the character record.
+// The page calls rows() once per visible frame; the implementation may resolve names again when the effective mod or language
+// state changes. `note_zh` / `note_en` describe when a change takes effect and whether this build can apply it; `error` holds the
+// last write or data error, or an empty string.
+struct GameCharacterCustomization {
+    bool (*available)();
+    unsigned (*rows)(GameCharacterRow* out, unsigned capacity);
+    bool (*set)(int pc_id, int value);
+    bool (*reset)(int pc_id);
+    bool (*reset_all)();
+    const char* (*note_zh)();
+    const char* (*note_en)();
+    const char* (*error)();
+};
+
 struct GameDefaults {
     const char* settings_text = "";                  // the factory settings file
     int defaults_rev = 0;                            // the [meta] defaults_rev this build writes; bump it together with a new addition
@@ -381,6 +409,7 @@ struct GameDefaults {
     unsigned toggle_count = 0;
     const GameChoice* choices = nullptr;             // rows shown under their parent toggle while it is on
     unsigned choice_count = 0;
+    const GameCharacterCustomization* character_customization = nullptr;  // character appearance rows, or null
 };
 const GameDefaults* game_defaults();                 // the registered game's, or nullptr
 

@@ -758,6 +758,16 @@ pub fn page_actions(tab: Tab) -> Vec<Action> {
     page_actions_with(tab, &PlayAvailability::unavailable(LAUNCH_REASON))
 }
 
+/// Drop actions that describe a capability the selected title does not implement. The action list
+/// stays pure data; the shell applies the title's capability before it renders the groups. Voice
+/// subtitles exist only for the title whose runtime draws the overlay, so its folder action is not
+/// offered for the other titles.
+pub fn filter_supported_actions(actions: &mut Vec<Action>, game: GameKind) {
+    if !game.supports_voice_subtitles() {
+        actions.retain(|action| action.id != "play.open_voice_dir");
+    }
+}
+
 /// Page actions with the live Play availability substituted in. Every other page is unchanged.
 pub fn page_actions_with(tab: Tab, play: &PlayAvailability) -> Vec<Action> {
     match tab {
@@ -1105,6 +1115,11 @@ fn page_actions_static(tab: Tab) -> Vec<Action> {
         Tab::Audio => vec![Action::enabled("settings.save", "Save changed settings")],
         Tab::Controls => vec![Action::enabled("settings.save", "Save changed settings")],
         Tab::InGameFeatures => vec![Action::enabled("settings.save", "Save changed settings")],
+        Tab::CharacterCustomization => vec![
+            Action::enabled("character.save", "Save character settings"),
+            Action::enabled("character.reset_all", "Reset all characters to original"),
+            Action::enabled("character.refresh", "Refresh character data"),
+        ],
         Tab::VoiceSubtitles => vec![
             Action::enabled("voice.refresh", "Refresh voice packs"),
             Action::enabled("voice.import_file", "Import ZIP/JSON pack"),
@@ -1363,6 +1378,9 @@ fn tab_unconfigured_hint(tab: Tab) -> &'static str {
         Tab::InGameFeatures => {
             "In-game switches are read from an installation; choose a folder first."
         }
+        Tab::CharacterCustomization => {
+            "Character data is read from an installation; choose a folder first."
+        }
         Tab::VoiceSubtitles => {
             "Voice subtitle packs are managed inside an installation; choose a folder first."
         }
@@ -1441,7 +1459,8 @@ pub struct GameLibraryEntry {
     /// remembered root that is still being checked is neither "ready" nor "needs attention"; the
     /// shell says "checking…" instead of blocking the draw on a filesystem probe.
     pub checked: bool,
-    /// Extraction is available for both titles; the runtime half is not.
+    /// Extraction is available for every title; `runtime_available` mirrors the profile's runtime
+    /// flag.
     pub setup_available: bool,
     pub runtime_available: bool,
     pub support_note: &'static str,
@@ -1616,6 +1635,21 @@ pub fn unburger_game_view(game: GameKind) -> UnburgerGameView {
             note: "The v0.5.0 Switch 2 archive is installed by the XB3 provider: 4,200 RomFS bdat files plus sortkey.bin and an IPS32 for D93B70BC…, applied before lift. Selection, local-archive picking and installation are wired; the source tree is never modified."
                 .into(),
         },
+        GameKind::Xcx => UnburgerGameView {
+            game,
+            repo_url: "https://github.com/rsc-pl/Xenoblade-X-DE-Unburger",
+            release: "V0.5.0",
+            asset: "Xenoblade-X-DE-Unburger-SW2-0-5-0.zip",
+            sha256: Some("0f7cca0660d66f6f60f810af8163a7fa84ba49df1278fc99462ca842bf7ce739"),
+            main_build_id: game.profile().main_build_id(),
+            required_game_version: "2.0.0",
+            required_language: "Japanese",
+            bdat_files: Some(1802),
+            support_files: &[],
+            install_wired: true,
+            note: "The audited V0.5.0 Switch 2 archive is installed by the XBX provider: 1,802 RomFS bdat files plus an IPS for CECD4049…, applied before lift. Setup selects the newest compatible release; the provider stages the text override and the IPS only, and the source tree is never modified."
+                .into(),
+        },
     }
 }
 
@@ -1650,6 +1684,7 @@ impl SetupDispatch {
                     GameKind::Xc2 => "x86_64-pc-windows-gnu (Windows Zig -> xc2_boot.exe)",
                     GameKind::Xc3 => "x86_64-pc-windows-gnu (Windows Zig -> xc3_boot.exe)",
                     GameKind::Xc1 => "no Windows target (XB1 DE runs only as a native ELF)",
+                    GameKind::Xcx => "no Windows target (XBX DE runs only as a native ELF)",
                 },
                 program: layout.platform.executable.clone(),
                 manifest: layout.platform.manifest.clone(),
@@ -1662,6 +1697,7 @@ impl SetupDispatch {
                     GameKind::Xc2 => "x86_64-unknown-linux-gnu (native ELF -> xc2_boot)",
                     GameKind::Xc3 => "x86_64-unknown-linux-gnu (native ELF -> xc3_boot)",
                     GameKind::Xc1 => "x86_64-unknown-linux-gnu (native ELF -> xc1_boot)",
+                    GameKind::Xcx => "x86_64-unknown-linux-gnu (native ELF -> xcx_boot)",
                 },
                 program: layout.platform.executable.clone(),
                 manifest: layout.platform.manifest.clone(),
@@ -1850,6 +1886,11 @@ impl SetupEvidence {
                     && launcher_core::setup::xb1::xb1_lift_current(&shared.root)
             }
             (GameKind::Xc1, BuildTarget::WindowsGnu) => false,
+            (GameKind::Xcx, BuildTarget::LinuxGnu) => {
+                launcher_core::setup::xcx::xcx_patched_exefs_complete(&shared.root)
+                    && launcher_core::setup::xcx::xcx_lift_current(&shared.root)
+            }
+            (GameKind::Xcx, BuildTarget::WindowsGnu) => false,
         };
         let shaders = match layout.platform.target {
             BuildTarget::LinuxGnu => {
@@ -1874,6 +1915,7 @@ impl SetupEvidence {
             link: match game {
                 GameKind::Xc3 => launcher_core::setup::xb3::xb3_native_ready(&shared.root),
                 GameKind::Xc1 => launcher_core::setup::xb1::xb1_native_ready(&shared.root),
+                GameKind::Xcx => launcher_core::setup::xcx::xcx_native_ready(&shared.root),
                 GameKind::Xc2 => match layout.platform.target {
                     // A native `link` is evidence only while the manifest's recorded artifact is
                     // the executable on disk.
@@ -1896,6 +1938,10 @@ impl SetupEvidence {
                     GameKind::Xc1 => {
                         launcher_core::setup::xb1::xb1_native_ready(&shared.root)
                             && launcher_core::setup::xb1::xb1_lift_current(&shared.root)
+                    }
+                    GameKind::Xcx => {
+                        launcher_core::setup::xcx::xcx_native_ready(&shared.root)
+                            && launcher_core::setup::xcx::xcx_lift_current(&shared.root)
                     }
                 },
         }
@@ -2134,6 +2180,7 @@ pub fn existing_install_view(
             GameKind::Xc3 => launcher_core::setup::xb3::xb3_native_ready(install_root),
             GameKind::Xc2 => launcher_core::setup::native_build::native_ready(install_root),
             GameKind::Xc1 => launcher_core::setup::xb1::xb1_native_ready(install_root),
+            GameKind::Xcx => launcher_core::setup::xcx::xcx_native_ready(install_root),
         },
         BuildTarget::WindowsGnu => existing.importable_without_rebuild,
     };
@@ -2153,6 +2200,7 @@ pub fn existing_install_view(
             GameKind::Xc3 => launcher_core::setup::xb3::xb3_lift_complete(install_root),
             GameKind::Xc2 => launcher_core::setup::cache::lift_is_reusable(install_root),
             GameKind::Xc1 => launcher_core::setup::xb1::xb1_patched_exefs_complete(install_root),
+            GameKind::Xcx => launcher_core::setup::xcx::xcx_patched_exefs_complete(install_root),
         } {
             "link"
         } else {
@@ -2182,6 +2230,7 @@ pub fn existing_install_view(
         translation,
         build_target,
         game,
+        None,
         None,
         None,
         None,
@@ -2263,6 +2312,20 @@ impl TranslationSelection {
         }
     }
 
+    /// The XBX provider's choice enum. Kept separate from every other title so a selection is
+    /// never handed to a provider that does not own the archive format.
+    pub fn to_xcx_choice(&self) -> launcher_unburger::XcxTranslationChoice {
+        use launcher_unburger::XcxTranslationChoice;
+        match self {
+            TranslationSelection::Original => XcxTranslationChoice::Original,
+            TranslationSelection::LatestCompatible => XcxTranslationChoice::LatestCompatible,
+            TranslationSelection::Release(tag) => XcxTranslationChoice::Release(tag.clone()),
+            TranslationSelection::LocalArchive(path) => {
+                XcxTranslationChoice::LocalArchive(path.clone())
+            }
+        }
+    }
+
     pub fn uses_translation(&self) -> bool {
         !matches!(self, TranslationSelection::Original)
     }
@@ -2298,16 +2361,20 @@ pub struct TranslationView {
     pub local_archive: Option<PathBuf>,
     pub unavailable: Option<String>,
     /// XB3's provider is real but has no `TranslationUiModel`; its installed state is carried
-    /// here so the same page renders XB2 and XB3 states independently.
+    /// here so the same page renders the per-title states independently.
     pub xb3_installed: Option<Xb3InstalledView>,
     /// The installed XB1 provider state, kept separate from XB3 so one title's manifest can never
     /// be shown on another title's page.
     pub xb1_installed: Option<Xb1InstalledView>,
+    /// The installed XBX provider state, kept separate from every other title.
+    pub xcx_installed: Option<XcxInstalledView>,
     /// True only when the XB3 provider is available in this session. Together with
     /// `model.is_some()` it is what makes a translation selection real.
     pub xb3_wired: bool,
     /// True only when the XB1 provider is available in this session.
     pub xb1_wired: bool,
+    /// True only when the XBX provider is available in this session.
+    pub xcx_wired: bool,
     /// Installed UNBURGER version read from the install manifest independently of the provider.
     /// A release-index or provider failure must not turn an installed translation into "missing".
     pub installed_on_disk: Option<String>,
@@ -2334,6 +2401,10 @@ pub struct Xb1InstalledView {
     pub required_language: String,
 }
 
+/// The installed UNBURGER state for XBX, read from its own manifest. The shape matches XB1 DE
+/// because both providers stage the same Switch 2 RomFS override plus IPS.
+pub type XcxInstalledView = Xb1InstalledView;
+
 impl TranslationView {
     /// XB3 provider view. The selection defaults to the recorded release (v0.5.0) when the profile
     /// names one; `Original` stays selectable and reversible.
@@ -2353,8 +2424,10 @@ impl TranslationView {
             unavailable,
             xb3_installed: installed,
             xb1_installed: None,
+            xcx_installed: None,
             xb3_wired: wired,
             xb1_wired: false,
+            xcx_wired: false,
             installed_on_disk: None,
             update: UnburgerUpdateView::idle(),
         }
@@ -2362,7 +2435,7 @@ impl TranslationView {
 
     /// XB1 provider view. The provider is discovered from its own manifest; a selection of
     /// `LatestCompatible` means the next Setup run resolves the official release. Setup stages the
-    /// validated RomFS override and IPS before the native lift, like the other two titles.
+    /// validated RomFS override and IPS before the native lift, like the other providers.
     pub fn for_xb1(installed: Option<Xb1InstalledView>, wired: bool) -> Self {
         let unavailable = (!wired).then(|| {
             "The XB1 DE UNBURGER provider is not initialised in this session; selection is shown but installation is unavailable."
@@ -2379,8 +2452,38 @@ impl TranslationView {
             unavailable,
             xb3_installed: None,
             xb1_installed: installed,
+            xcx_installed: None,
             xb3_wired: false,
             xb1_wired: wired,
+            xcx_wired: false,
+            installed_on_disk: None,
+            update: UnburgerUpdateView::idle(),
+        }
+    }
+
+    /// XBX provider view. The selection defaults to the latest compatible release; `Original`
+    /// stays selectable and reversible. The Japanese text slot is the provider's language
+    /// requirement; the audio choice is not part of the mod.
+    pub fn for_xcx(installed: Option<XcxInstalledView>, wired: bool) -> Self {
+        let unavailable = (!wired).then(|| {
+            "The XBX UNBURGER provider is not initialised in this session; selection is shown but installation is unavailable."
+                .to_string()
+        });
+        Self {
+            model: None,
+            selection: if wired {
+                TranslationSelection::LatestCompatible
+            } else {
+                TranslationSelection::Original
+            },
+            local_archive: None,
+            unavailable,
+            xb3_installed: None,
+            xb1_installed: None,
+            xcx_installed: installed,
+            xb3_wired: false,
+            xb1_wired: false,
+            xcx_wired: wired,
             installed_on_disk: None,
             update: UnburgerUpdateView::idle(),
         }
@@ -2395,8 +2498,10 @@ impl TranslationView {
             unavailable: None,
             xb3_installed: None,
             xb1_installed: None,
+            xcx_installed: None,
             xb3_wired: false,
             xb1_wired: false,
+            xcx_wired: false,
             installed_on_disk: None,
             update: UnburgerUpdateView::idle(),
         }
@@ -2410,8 +2515,10 @@ impl TranslationView {
             unavailable: Some(reason.into()),
             xb3_installed: None,
             xb1_installed: None,
+            xcx_installed: None,
             xb3_wired: false,
             xb1_wired: false,
+            xcx_wired: false,
             installed_on_disk: None,
             update: UnburgerUpdateView::idle(),
         }
@@ -2439,6 +2546,11 @@ impl TranslationView {
                     .as_ref()
                     .map(|installed| installed.version.as_str())
             })
+            .or_else(|| {
+                self.xcx_installed
+                    .as_ref()
+                    .map(|installed| installed.version.as_str())
+            })
             .or(self.installed_on_disk.as_deref())
     }
 
@@ -2451,6 +2563,8 @@ impl TranslationView {
                 || self.xb3_installed.is_some()
                 || self.xb1_wired
                 || self.xb1_installed.is_some()
+                || self.xcx_wired
+                || self.xcx_installed.is_some()
                 || self.installed_on_disk.is_some())
     }
 
@@ -2471,6 +2585,9 @@ impl TranslationView {
             return installed.enabled;
         }
         if let Some(installed) = &self.xb1_installed {
+            return installed.enabled;
+        }
+        if let Some(installed) = &self.xcx_installed {
             return installed.enabled;
         }
         // The selection asks for the translation but the manifest could not be read. Keep the
@@ -2730,6 +2847,26 @@ impl SettingsPage {
 /// One editable definition plus its current draft, for the view layer.
 pub fn setting_def(id: &str) -> Option<&'static setting_model::SettingDef> {
     setting_model::find(id)
+}
+
+/// The settings rows shown on the In-Game Features page for one title. Voice-subtitle rows are
+/// listed only for a title whose runtime implements the overlay; every other title keeps the
+/// shared language and navigation rows without an unavailable voice section.
+pub fn in_game_feature_setting_ids(game: GameKind) -> Vec<&'static str> {
+    let mut ids = vec![
+        "settings.game_lang",
+        "settings.nav_overlay",
+        "settings.nav_picker",
+        "settings.nav_color",
+    ];
+    if game.supports_voice_subtitles() {
+        ids.extend([
+            "settings.voice_subtitles",
+            "settings.voice_density",
+            "settings.voice_lang",
+        ]);
+    }
+    ids
 }
 
 /// Settings search matches id, name, ini key and description (tooltip), case-insensitively.
@@ -3378,15 +3515,9 @@ pub struct ModsPage {
 }
 
 impl ModsPage {
-    /// Read-only scan. No file is created when the install root does not exist.
-    pub fn load(install_root: &Path) -> Self {
-        let layout = StorageLayout::proton_package(install_root, install_root.join("prefix"));
-        Self::from_layout(&layout)
-    }
-
-    /// Read-only scan using the same shared layout the rest of the shell uses.
-    pub fn from_layout(layout: &StorageLayout) -> Self {
-        let manager = ModsManager::from_layout(layout);
+    /// Read-only scan using the same shared layout and selected title as the rest of the shell.
+    pub fn from_layout(layout: &StorageLayout, game: GameKind) -> Self {
+        let manager = ModsManager::from_layout(layout, game);
         Self {
             snapshot: manager.snapshot(),
             log: None,

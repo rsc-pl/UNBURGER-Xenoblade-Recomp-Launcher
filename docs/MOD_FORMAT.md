@@ -14,7 +14,7 @@ locally.
 | Application ID | `0100E95004038000` (shared base Title ID with NS1; not sufficient to identify NS1) |
 | `main` build ID (16 hex) | `8BEF68ED1EEBC24B` |
 | `main` build ID (40 hex) | `8BEF68ED1EEBC24BF7278040E63B83F6E417E2E2` |
-| `common.bdat` tables | **926** (NS2 3.0.1); NS1 2.0.2/2.1.0 has **844** and is rejected |
+| `common.bdat` tables | XB2 NS2 3.0.1: **926**; NS1 2.0.2/2.1.0: **844** and is rejected. XBX compares with its installed data; XB3 and XB1 are validated structurally. |
 
 ---
 
@@ -124,7 +124,7 @@ already names the same folder.
 |---|---|
 | Green `Active` | confirmed in the latest `nxrt.log` / `play-*.log` with no warnings; shows replaced/override counts |
 | Yellow `Active with warnings` / `Not verified yet` / `Rebuild needed` | unmatched paths, lower-priority conflicts, not yet run, or waiting for Setup |
-| Red `Inactive` | empty folder, incompatible `common.bdat`, or unmatched build ID with no 3.0.1 content |
+| Red `Inactive` | empty folder, an invalid data container, a Switch 1 tree on a Switch 2 title, or a table count that differs from the title's installed data |
 | Gray `Disabled` | unchecked by the player |
 
 Category badges summarise touched areas: `Data / BDAT`, `UI / Menu`, `Models / Textures`,
@@ -143,8 +143,8 @@ Category badges summarise touched areas: `Data / BDAT`, `UI / Menu`, `Models / T
 ## 8. Runtime neutrality
 
 The mod tree is runtime-neutral: it is read by the game build, not by Proton. `launcher-core`
-keeps `mods/` in the shared layout (`crates/launcher-core/src/mods.rs`) and only classifies an
-ExeFS patch as `ModApplyCost::Rebuild`. Both execution backends reuse the same folder and format.
+keeps `mods/` in the shared layout (`crates/launcher-core/src/mods.rs`) and reports an ExeFS patch
+as a rebuild that Setup performs. Both execution backends reuse the same folder and format.
 
 ---
 
@@ -221,8 +221,18 @@ compiled into the executable.
 - Loose BDAT/archive overrides live under `romfs/`, including `romfs/bf2.ard/` directories and
   `.arh`/`.ard` files. They are detected as `ARH/ARD` records and layered over the matching
   `bf2.ard` entry; the archive is never repacked on disk.
-- `common.bdat` is opened read-only. NS2 3.0.1 must have **926** tables; a plain or `xbc1`-wrapped
-  file with **844** tables (NS1) is rejected as incompatible.
+- `common.bdat` and `common_ms.bdat` are opened read-only. The container layout is detected from
+  the header: XB3 and XBX store `BDAT`, a version, the table count and the declared size; XB2 and
+  XB1 store the table count, the declared size and the offset array first. The declared size,
+  offset array, table bounds and table magics are checked before any count is compared.
+- A data file is compared with the selected title's own copy when the launcher can read it. XBX
+  reads `bdat/common.bdat` and the active language's `common_ms.bdat` through `sts.arh`/`sts.ard`.
+  XB2 keeps its pinned 926-table 3.0.1 contract because the launcher has no `bf2.arh` reader. A
+  different count is rejected with the title and version named; a title without a reader is not
+  judged by another title's count.
+- A Switch 1 XBX tree (`romfs/mod/bdat`, `exefs/subsdk9` and `main.npdm`, no IPS) is rejected on
+  the Switch 2 edition. The table count is identical (704) in both editions, so the structure
+  decides. An ExeFS IPS is not required for a RomFS-only mod.
 - DLC LayeredFS is a second title tree, not base-game data:
   `aoc/<DLC-title-id>/romfs/...` (or `atmosphere/contents/<DLC-title-id>/romfs/...`). It is shown
   as `DLC LayeredFS` and is not merged with the base-game RomFS path namespace.

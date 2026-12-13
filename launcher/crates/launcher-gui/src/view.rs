@@ -7,8 +7,8 @@
 use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    button, checkbox, column, container, pick_list, progress_bar, radio, row, scrollable, space,
-    stack, text, text_input, Column, Row,
+    button, checkbox, column, container, pick_list, progress_bar, radio, row, scrollable, slider,
+    space, stack, text, text_input, Column, Row,
 };
 use iced::{Alignment, Border, Color, Element, Fill, Length, Padding, Theme};
 use launcher_core::backend::BackendId;
@@ -20,11 +20,15 @@ use launcher_core::voice::{VoiceDensity, VoicePackInfo, OFFICIAL_VOICE_URL};
 use launcher_unburger::{CompatibilityView, ReleaseChoiceView};
 
 use crate::app::App;
+use crate::character_customization::{
+    CharacterCustomizationPage, CharacterRow, AVATAR_DEFERRED_NOTE,
+};
 use crate::message::Message;
 use crate::model::{
-    about_facts, action_groups, format_size, page_actions_with_downloads, play_card_order,
-    setting_def, setting_matches_query, Action, ActionGroup, LogLevelChoice, PlayCard, StepState,
-    TranslationSelection, UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME, UNBURGER_VOICE_STEM,
+    about_facts, action_groups, filter_supported_actions, format_size, page_actions_with_downloads,
+    play_card_order, setting_def, setting_matches_query, Action, ActionGroup, LogLevelChoice,
+    PlayCard, StepState, TranslationSelection, UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME,
+    UNBURGER_VOICE_STEM,
 };
 use crate::nav::Tab;
 use crate::theme::{self, GameThemeChoice, MotionChoice, StatusTone, ThemeChoice};
@@ -217,7 +221,7 @@ fn compact(app: &App, size: iced::Size) -> Element<'_, Message> {
             )
             .style(theme::pick_list_style(app.tokens()))
             .width(Length::Fixed(scale * 90.0)),
-            pick_list(Tab::ALL.to_vec(), Some(app.tab), Message::TabSelected)
+            pick_list(app.visible_tabs(), Some(app.tab), Message::TabSelected)
                 .style(theme::pick_list_style(app.tokens()))
                 .width(Length::Fixed(scale * 190.0)),
             pick_list(
@@ -259,7 +263,7 @@ fn compact(app: &App, size: iced::Size) -> Element<'_, Message> {
 fn sidebar(app: &App) -> Element<'_, Message> {
     let scale = app.prefs.scale;
     let mut nav = Column::new().spacing(scale * 3.0).width(Fill);
-    for tab in Tab::ALL {
+    for tab in app.visible_tabs() {
         nav = nav.push(nav_button(app, tab));
     }
 
@@ -479,21 +483,17 @@ fn page(app: &App, size: iced::Size) -> Element<'_, Message> {
             ],
         ),
         Tab::Controls => controls_page(app),
-        Tab::InGameFeatures => settings_page(
-            app,
-            "In-Game Features",
-            "Edits nxrt.ini runtime switches. The game language maps to [system] language.",
-            &[
-                "settings.game_lang",
-                "settings.nav_overlay",
-                "settings.nav_picker",
-                "settings.nav_color",
-                "settings.voice_subtitles",
-                "settings.voice_density",
-                "settings.voice_lang",
-            ],
-        ),
+        Tab::InGameFeatures => {
+            let ids = crate::model::in_game_feature_setting_ids(app.selected_game);
+            settings_page(
+                app,
+                "In-Game Features",
+                "Edits nxrt.ini runtime switches. The game language maps to [system] language.",
+                &ids,
+            )
+        }
         Tab::VoiceSubtitles => voice_page(app),
+        Tab::CharacterCustomization => character_customization_page(app),
         Tab::Mods => mods_page(app),
         Tab::Compatibility => compatibility_page(app),
         Tab::Updates => updates_page(app),
@@ -575,15 +575,17 @@ fn status_banner<'a>(
 
 fn actions_card<'a>(app: &'a App, available_width: f32) -> Element<'a, Message> {
     let tokens = app.tokens();
-    let mut actions = Vec::new();
-    for mut action in page_actions_with_downloads(
+    let mut available = page_actions_with_downloads(
         app.tab,
         &app.play_availability(),
         &app.setup_availability(),
         &app.import_availability(),
         &app.proton_download_availability(),
         &app.unburger_download_availability(),
-    ) {
+    );
+    filter_supported_actions(&mut available, app.selected_game);
+    let mut actions = Vec::new();
+    for mut action in available {
         if action.id == "updates.restart" {
             // The static action list cannot know whether a session owns the install; substitute
             // the live, cached decision here instead of touching the filesystem in the view.
@@ -957,7 +959,9 @@ fn overview_page(app: &App) -> Element<'_, Message> {
     }
     facts = facts.push(fact_row(app, "DLC", &overview.dlc));
     facts = facts.push(fact_row(app, "Translation", &overview.translation));
-    facts = facts.push(fact_row(app, "Voice subtitles", &overview.voice));
+    if app.voice_subtitles_supported() {
+        facts = facts.push(fact_row(app, "Voice subtitles", &overview.voice));
+    }
     facts = facts.push(fact_row(app, "Updates", &overview.updates));
     facts = facts.push(fact_row(
         app,
@@ -2099,6 +2103,121 @@ fn xc1_translation_card(app: &App, number: usize) -> Element<'_, Message> {
     )
 }
 
+fn xcx_translation_card(app: &App, number: usize) -> Element<'_, Message> {
+    let scale = app.prefs.scale;
+    let facts = crate::model::unburger_game_view(crate::model::GameKind::Xcx);
+    let mut col = Column::new().spacing(scale * 6.0).width(Fill);
+    col = col.push(
+        text("The official Xenoblade X DE UNBURGER archive stages a RomFS override and an IPS for the Switch 2 main module. Setup installs the selected archive under mods/UNBURGER, applies its IPS to the staging ExeFS, then lifts and links the native xcx_boot. The archive changes text only.")
+            .size(scale * 12.0)
+            .color(muted(app)),
+    );
+    col = col.push(code_line(app, "repository", facts.repo_url));
+    col = col.push(code_line(app, "release", facts.release));
+    col = col.push(code_line(app, "asset", facts.asset));
+    col = col.push(code_line(app, "main Build ID", facts.main_build_id));
+    col = col.push(code_line(
+        app,
+        "required game version",
+        facts.required_game_version,
+    ));
+    col = col.push(code_line(app, "required language", facts.required_language));
+    if let Some(bdat) = facts.bdat_files {
+        col = col.push(code_line(app, "romfs bdat files", &bdat.to_string()));
+    }
+    col = col.push(mode_button(
+        app,
+        "Original: no files, no IPS, no language change".into(),
+        matches!(&app.translation.selection, TranslationSelection::Original),
+        Some(Message::TranslationSelected(TranslationSelection::Original)),
+    ));
+    col = col.push(mode_button(
+        app,
+        format!(
+            "{}: latest compatible release",
+            crate::model::UNBURGER_MOD_NAME
+        ),
+        matches!(
+            &app.translation.selection,
+            TranslationSelection::LatestCompatible
+        ),
+        Some(Message::TranslationSelected(
+            TranslationSelection::LatestCompatible,
+        )),
+    ));
+    if let Some(tag) = facts.recorded_release_tag() {
+        col = col.push(mode_button(
+            app,
+            format!("Recorded XBX release {tag}"),
+            matches!(
+                &app.translation.selection,
+                TranslationSelection::Release(selected) if selected == tag
+            ),
+            Some(Message::TranslationSelected(TranslationSelection::Release(
+                tag.to_string(),
+            ))),
+        ));
+    }
+    col = col.push(
+        row![
+            text(
+                app.translation
+                    .local_archive
+                    .as_ref()
+                    .map(|path| format!("selected archive: {}", path.display()))
+                    .unwrap_or_else(|| "no local XBX archive selected".into())
+            )
+            .size(scale * 11.5)
+            .color(muted(app))
+            .width(Fill),
+            button(text("Choose XBX archive…").size(scale * 12.0))
+                .padding(Padding::from([scale * 5.0, scale * 9.0]))
+                .on_press(Message::PickLocalArchive),
+        ]
+        .spacing(scale * 6.0)
+        .align_y(Alignment::Center),
+    );
+    if let Some(installed) = &app.translation.xcx_installed {
+        col = col.push(
+            text(format!(
+                "Installed: {} ({}) · enabled: {} · language: {}",
+                installed.version,
+                installed.release_tag,
+                installed.enabled,
+                installed.required_language
+            ))
+            .size(scale * 12.0)
+            .color(app.theme().palette().success),
+        );
+    }
+    col = col.push(code_line(
+        app,
+        "current game language",
+        app.request.language.as_deref().unwrap_or("auto"),
+    ));
+    if let Some(reason) = &app.translation.unavailable {
+        col = col.push(warning_text(app, reason));
+    }
+    col = col.push(
+        text(format!(
+            "Selected: {}. Setup validates the archive against the installed main Build ID, stages the RomFS override and IPS, applies the patch before the native lift, and selects the Japanese slot.",
+            app.translation.selection.label()
+        ))
+        .size(scale * 11.0)
+        .color(muted(app)),
+    );
+    col = col.push(
+        text("A Switch 1 archive (romfs/bdat, no IPS) is rejected and is never converted. The vanilla exefs/ and romfs/ are only read.")
+            .size(scale * 11.0)
+            .color(muted(app)),
+    );
+    card(
+        app,
+        &format!("{number}. UNBURGER Re-translation Mod (XBX DE)"),
+        col.into(),
+    )
+}
+
 fn setup_proton_card(app: &App, number: usize) -> Element<'_, Message> {
     let scale = app.prefs.scale;
     let active = app.proton.active.as_deref().unwrap_or("none installed yet");
@@ -2572,6 +2691,9 @@ fn translation_card(app: &App, number: usize) -> Element<'_, Message> {
     if app.selected_game == crate::model::GameKind::Xc1 {
         return xc1_translation_card(app, number);
     }
+    if app.selected_game == crate::model::GameKind::Xcx {
+        return xcx_translation_card(app, number);
+    }
     let scale = app.prefs.scale;
     let mut col = Column::new().spacing(scale * 8.0).width(Fill);
 
@@ -2982,7 +3104,7 @@ fn appearance_card(app: &App) -> Element<'_, Message> {
         ]
         .spacing(scale * 8.0)
         .align_y(Alignment::Center),
-        text("Auto follows the game selected in the library. XB2 and XB3 have separate surfaces and accents; the choice is view state and is not written to launcher.json.")
+        text("Auto follows the game selected in the library. XB2, XB3 and XBX have separate surfaces and accents; the choice is view state and is not written to launcher.json.")
             .size(scale * 10.8)
             .color(tokens.palette.text_muted),
         row![
@@ -3510,6 +3632,124 @@ fn controls_page(app: &App) -> Element<'_, Message> {
 // ---------------------------------------------------------------------------------------------
 // Voice / Mods / Compatibility / Updates / Diagnostics / About
 // ---------------------------------------------------------------------------------------------
+
+fn character_customization_page(app: &App) -> Element<'_, Message> {
+    let scale = app.prefs.scale;
+    let page = &app.character_customization;
+    let mut col = Column::new().spacing(scale * 12.0).width(Fill);
+    col = col.push(card(app, "Characters", character_rows(app, page)));
+    col = col.push(card(
+        app,
+        "Avatar",
+        text(AVATAR_DEFERRED_NOTE)
+            .size(scale * 11.5)
+            .color(muted(app))
+            .into(),
+    ));
+    let mut description = "Each value is a percentage of the character's original game-defined appearance. 100% re-asserts the original DEF_PcList proportions for party characters, even if the save carries a different value; the Avatar uses its creation values.".to_string();
+    if let Some(source) = &page.source {
+        description.push_str(&format!(" Names come from the effective {source}."));
+    }
+    description.push_str(
+        " A party change applies live once the runtime has seen the model; an Avatar applies at its next appearance update. A model the runtime cannot identify keeps its original appearance.",
+    );
+    col = col.push(text(description).size(scale * 12.0).color(muted(app)));
+    col = col.push(character_actions(app));
+    col.into()
+}
+
+fn character_actions(app: &App) -> Element<'_, Message> {
+    let scale = app.prefs.scale;
+    row![
+        button(text("Save character settings").size(scale * 12.0))
+            .on_press(Message::PerformAction("character.save"))
+            .style(theme::primary_button(app.tokens())),
+        button(text("Reset all to original").size(scale * 12.0))
+            .on_press(Message::PerformAction("character.reset_all"))
+            .style(theme::secondary_button(app.tokens())),
+        button(text("Refresh character data").size(scale * 12.0))
+            .on_press(Message::PerformAction("character.refresh"))
+            .style(theme::secondary_button(app.tokens())),
+    ]
+    .spacing(scale * 8.0)
+    .into()
+}
+
+fn character_rows<'a>(app: &'a App, page: &'a CharacterCustomizationPage) -> Element<'a, Message> {
+    let scale = app.prefs.scale;
+    let mut body = Column::new().spacing(scale * 8.0).width(Fill);
+    if let Some(error) = &page.error {
+        body = body.push(error_text(app, error));
+    }
+    if let Some(notice) = &page.notice {
+        body = body.push(text(notice).size(scale * 11.5).color(muted(app)));
+    }
+    if !page.loaded {
+        body = body.push(
+            text("The character list is read when this page opens.")
+                .size(scale * 12.0)
+                .color(muted(app)),
+        );
+    } else if page.rows.is_empty() && page.error.is_none() {
+        body = body.push(
+            text("The effective data has no eligible character with a name.")
+                .size(scale * 12.0)
+                .color(muted(app)),
+        );
+    }
+    for character in &page.rows {
+        body = body.push(character_row(app, character));
+    }
+    body.into()
+}
+
+fn character_row<'a>(app: &'a App, character: &'a CharacterRow) -> Element<'a, Message> {
+    let scale = app.prefs.scale;
+    let pc_id = character.pc_id.get();
+    let original = character.is_original();
+    let mut control = Row::new()
+        .spacing(scale * 8.0)
+        .align_y(Alignment::Center)
+        .width(Fill);
+    control = control.push(
+        text(&character.name)
+            .size(scale * 12.0)
+            .width(Length::Fixed(scale * 190.0)),
+    );
+    control = control.push(
+        slider(
+            CharacterCustomizationPage::RANGE,
+            character.percent(),
+            move |value| Message::CharacterBustChanged(pc_id, value),
+        )
+        .step(1u8)
+        .default(CharacterCustomizationPage::ORIGINAL)
+        .style(theme::slider_style(app.tokens()))
+        .width(Fill),
+    );
+    control = control.push(
+        text(format!("{}%", character.percent()))
+            .size(scale * 12.0)
+            .width(Length::Fixed(scale * 52.0))
+            .align_x(Alignment::End),
+    );
+    control = control.push(
+        text(if original { "Original" } else { "Custom" })
+            .size(scale * 11.0)
+            .color(if original {
+                muted(app)
+            } else {
+                app.tokens().palette.accent
+            })
+            .width(Length::Fixed(scale * 58.0)),
+    );
+    control = control.push(
+        button(text("Reset").size(scale * 11.5))
+            .on_press_maybe((!original).then_some(Message::CharacterRowReset(pc_id)))
+            .style(theme::secondary_button(app.tokens())),
+    );
+    control.into()
+}
 
 fn voice_page(app: &App) -> Element<'_, Message> {
     let scale = app.prefs.scale;
@@ -4092,7 +4332,7 @@ fn mod_row<'a>(app: &'a App, item: &'a ModItem) -> Element<'a, Message> {
         );
     }
     if let Some(error) = &item.bdat_error {
-        row = row.push(error_text(app, &format!("common.bdat rejected: {error}")));
+        row = row.push(error_text(app, &format!("Data rejected: {error}")));
     }
     if let Some(error) = &item.meta_error {
         row = row.push(error_text(app, error));
@@ -4814,6 +5054,9 @@ fn diagnostics_page(app: &App) -> Element<'_, Message> {
     content = content.push(card(app, "Game session", play_session_card(app)));
 
     for section in &app.diagnostics.report.sections {
+        if !app.diagnostic_section_visible(section.id) {
+            continue;
+        }
         let mut body = Column::new().spacing(scale * 2.0);
         for line in &section.lines {
             body = body.push(

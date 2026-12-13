@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The fourteen top-level pages. Navigation is pure data so it can be tested without a window.
+//! The fifteen top-level pages. Navigation is pure data so it can be tested without a window.
 
 use std::fmt;
 
@@ -13,6 +13,7 @@ pub enum Tab {
     Audio,
     Controls,
     InGameFeatures,
+    CharacterCustomization,
     VoiceSubtitles,
     Mods,
     Compatibility,
@@ -24,7 +25,7 @@ pub enum Tab {
 
 impl Tab {
     /// Stable page order. It is also the keyboard-shortcut order.
-    pub const ALL: [Tab; 14] = [
+    pub const ALL: [Tab; 15] = [
         Tab::Overview,
         Tab::Play,
         Tab::Setup,
@@ -32,6 +33,7 @@ impl Tab {
         Tab::Audio,
         Tab::Controls,
         Tab::InGameFeatures,
+        Tab::CharacterCustomization,
         Tab::VoiceSubtitles,
         Tab::Mods,
         Tab::Compatibility,
@@ -50,6 +52,7 @@ impl Tab {
             Tab::Audio => "audio",
             Tab::Controls => "controls",
             Tab::InGameFeatures => "in-game-features",
+            Tab::CharacterCustomization => "character-customization",
             Tab::VoiceSubtitles => "voice-subtitles",
             Tab::Mods => "mods",
             Tab::Compatibility => "compatibility",
@@ -69,6 +72,7 @@ impl Tab {
             Tab::Audio => "Audio",
             Tab::Controls => "Controls",
             Tab::InGameFeatures => "In-Game Features",
+            Tab::CharacterCustomization => "Character Customization",
             Tab::VoiceSubtitles => "Voice Subtitles",
             Tab::Mods => "Mods",
             Tab::Compatibility => "Compatibility",
@@ -89,6 +93,7 @@ impl Tab {
             Tab::Audio => "Game audio options.",
             Tab::Controls => "Controller and keyboard settings.",
             Tab::InGameFeatures => "In-game runtime switches.",
+            Tab::CharacterCustomization => "Per-character bust scaling for Xenoblade X.",
             Tab::VoiceSubtitles => "Voice subtitle packs.",
             Tab::Mods => "Translation mod and mod folders.",
             Tab::Compatibility => "Backend, target and build information.",
@@ -109,6 +114,7 @@ impl Tab {
             Tab::Audio => "Ctrl+4",
             Tab::Controls => "Ctrl+5",
             Tab::InGameFeatures => "Ctrl+6",
+            Tab::CharacterCustomization => "Ctrl+.",
             Tab::VoiceSubtitles => "Ctrl+7",
             Tab::Mods => "Ctrl+8",
             Tab::Compatibility => "Ctrl+9",
@@ -127,7 +133,7 @@ impl Tab {
     }
 
     /// The upstream five-section shell this page belongs to. Upstream has one window with
-    /// Play / Setup / Mods / Settings / About; the native launcher keeps fourteen focused pages
+    /// Play / Setup / Mods / Settings / About; the native launcher keeps fifteen focused pages
     /// grouped under those same five sections, so every upstream nav destination is reachable.
     pub const fn upstream_section(self) -> &'static str {
         match self {
@@ -138,6 +144,7 @@ impl Tab {
             | Tab::Audio
             | Tab::Controls
             | Tab::InGameFeatures
+            | Tab::CharacterCustomization
             | Tab::VoiceSubtitles => "Settings",
             Tab::Mods | Tab::Compatibility | Tab::Updates | Tab::Diagnostics => "Mods",
             Tab::About => "About",
@@ -164,6 +171,7 @@ impl Tab {
             "4" => Some(Tab::Audio),
             "5" => Some(Tab::Controls),
             "6" => Some(Tab::InGameFeatures),
+            "." => Some(Tab::CharacterCustomization),
             "7" => Some(Tab::VoiceSubtitles),
             "8" => Some(Tab::Mods),
             "9" => Some(Tab::Compatibility),
@@ -188,7 +196,7 @@ mod tests {
 
     #[test]
     fn all_tabs_are_unique_and_in_shortcut_order() {
-        assert_eq!(Tab::ALL.len(), 14);
+        assert_eq!(Tab::ALL.len(), 15);
         for (index, tab) in Tab::ALL.iter().enumerate() {
             assert_eq!(tab.index(), index);
             assert_eq!(

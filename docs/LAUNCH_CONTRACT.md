@@ -8,10 +8,10 @@ headless shader steps, so the preview cannot diverge from the real launch.
 
 | Item | Package install |
 |---|---|
-| Run directory | install root (native XB3 and XB1) or `<install>/work/native` (native XB2) |
-| Executable | `<install>/xc2_boot`, `<install>/xc3_boot` or `<install>/xc1_boot` (native) |
+| Run directory | install root (native XB1, XB3 and XBX) or `<install>/work/native` (native XB2) |
+| Executable | `<install>/xc2_boot`, `<install>/xc3_boot`, `<install>/xc1_boot` or `<install>/xcx_boot` (native) |
 | ExeFS | `<install>/build/exefs-patched` when it holds both `m3_state.json` and `main`, else `<install>/exefs` |
-| RomFS | `<install>/romfs` (native XB2), the resolved player RomFS (native XB3) |
+| RomFS | `<install>/romfs` (native XB2), the resolved player RomFS (native XB1, XB3 and XBX) |
 | Shared data | `exefs/`, `romfs/`, `mods/`, `save/`, `voice_subtitles/`, `nxrt.ini`, `launch.env` |
 | Manifest | `<install>/build/native/install-manifest.json` with a non-empty `link` |
 
@@ -160,6 +160,24 @@ and part of the party as back faces. The title facts carry the game's own 60 Hz 
 backend adds no separate `NXRT_NVN_PRESENT_INTERVAL_HZ` override, so `launch.env` and explicit
 overrides remain the only source above the title default. Readiness requires the `xc1_boot` ELF,
 the native manifest `link` and current lift records for the staged ExeFS.
+
+## Native Linux backend, Xenoblade X Definitive Edition
+
+```text
+program = <install>/xcx_boot
+args    = --exefs <install>/build/exefs-patched --link host --gfx window|headless --log <log>
+cwd     = <install>
+```
+
+The XBX boot takes an absolute `--exefs build/exefs-patched` and runs from the install root. Its
+ExeFS is the four-module set (`main`, `sdk`, `subsdk0`, `rtld`); the readiness check refuses a
+mixed or incomplete set before a plan is returned. RomFS comes from the player's own
+`romfs_source()` (`<install>/romfs`, or the extracted `nup_dump/romfs`), and `NXRT_AOC_DIR` is set
+when `dump/dlc`, `nup_dump/dlc` or `game/dlc-301` exists. The plan pins the Japanese text slot
+(`NXRT_SYSTEM_LANGUAGE=Japanese`) that the UNBURGER release requires. It sets no front-face or
+present-rate variable: those are the title's own runtime defaults, not values transplanted from
+another title. Readiness requires the `xcx_boot` ELF, the native manifest `link` and current lift
+records for the staged ExeFS.
 
 ## Paths the game resolves itself
 

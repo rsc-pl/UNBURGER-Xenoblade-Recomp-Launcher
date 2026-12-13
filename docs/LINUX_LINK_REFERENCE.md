@@ -1,6 +1,6 @@
 # Native lift, compile and link
 
-This page describes how a player's lifted C++ becomes a native Linux executable. It covers both
+This page describes how a player's lifted C++ becomes a native Linux executable. It covers the four
 title adapters and the shared runtime they link against. Setup owns the process; the scripts are
 the executable contract.
 
@@ -11,25 +11,27 @@ the executable contract.
 | ExeFS modules | `<install>/build/exefs-patched` (IPS applied) or the vanilla dump |
 | Lifted C++ | `<install>/build/lift/<module>/module_<module>.cpp` |
 | Shared runtime archives | the managed runtime build directory (`NXRT_GFX_BUILD`, default `$XDG_CACHE_HOME/xenoblade-launcher/runtime-build`) |
-| Upstream boot sources | `runtime-native/vendor/xc2/src` (XC2), the pinned payload tree (XB3) or `runtime-native/vendor/xc3` (XB1) |
+| Upstream boot sources | `runtime-native/vendor/xc2/src` (XB2), the pinned payload tree (XB3) or `runtime-native/vendor/xc3` (XB1 and XBX) |
 | Managed Python | `<install>/work/python-venv/bin/python` |
 
 | Output | Meaning |
 |---|---|
-| `<install>/xc2_boot` / `<install>/xc3_boot` / `<install>/xc1_boot` | monolithic ELF |
+| `<install>/xc2_boot` / `<install>/xc3_boot` / `<install>/xc1_boot` / `<install>/xcx_boot` | monolithic ELF |
 | `<install>/build/native/install-manifest.json` | link identity and ABI record |
 | `<install>/build/native/lift/` | per-module static archives |
 | `<install>/work/native/` | objects, depfiles, logs and the XC2 shim links |
 
 The lift output is target-independent: it is C++ against the recompiler ABI. Only the object code
-is rebuilt for ELF. The native build never re-lifts, never rewrites `build/lift`,
-`build/exefs-patched`, `mods/`, `save/`, `nxrt.ini`, the shader cache or the Windows
-`xc2_boot.exe` / `xc2_rt.dll`.
+is rebuilt for ELF. The Xenoblade 2 build script compiles the lifted C++ and never lifts. The
+Xenoblade 1 Definitive Edition, Xenoblade 3 and Xenoblade X Definitive Edition scripts lift a
+module inside the same script when its output is missing or its inputs changed, then compile and
+link it. No script rewrites `build/exefs-patched`, `mods/`, `save/`, `nxrt.ini`, the shader cache,
+`build/lift/` for a module it reused, or the Windows `xc2_boot.exe` / `xc2_rt.dll`.
 
 ## Modules and bases
 
-The seven ExeFS modules are lifted and linked independently. Bases are fixed by the title config,
-not discovered at run time.
+Xenoblade 2, Xenoblade 3 and Xenoblade 1 Definitive Edition lift the seven ExeFS modules
+independently. Bases are fixed by the title config, not discovered at run time.
 
 | Module | Base | Loader position | Module index |
 |---|---:|---:|---:|
@@ -42,26 +44,34 @@ not discovered at run time.
 | `sdk` | `0x7500000000` | 6 | 1 |
 
 Loader position and module index are different: the index is the position in the game config's
-module list (`main`, `sdk`, `subsdk0`, `rtld`, `subsdk1`, `subsdk2`, `subsdk3`), which is what
-`NX_IMPORT_ID` encodes. Do not derive one from the other. Only `main`'s base is the console
-loader's; the other bases reuse the shared layout until a boot trace confirms them. Lifting is
-base-relative, so a wrong base affects linking and run-time mapping, not the lifted text itself.
+module list (`main`, `sdk`, `subsdk0`, `rtld` for Xenoblade X; the seven-module order above for the
+other titles), which is what `NX_IMPORT_ID` encodes. Do not derive one from the other. Only
+`main`'s base is the console loader's; the other bases reuse the shared layout until a boot trace
+confirms them. Lifting is base-relative, so a wrong base affects linking and run-time mapping, not
+the lifted text itself.
+
+Xenoblade X Definitive Edition ships four modules: `main`, `sdk`, `subsdk0` and `rtld`, with the
+same bases and the same loader positions 1, 3, 2 and 0. Its module indices are `main` 0, `sdk` 1,
+`subsdk0` 2 and `rtld` 3. There is no `subsdk1`..`subsdk3` in that ExeFS, and its ingest refuses a
+set that mixes it with the Switch 1 modules.
 
 ## Build script interface
 
-Both adapters are invoked by Setup as `bash <script>` with the install root in an environment
+Every adapter is invoked by Setup as `bash <script>` with the install root in an environment
 variable:
 
 ```bash
 XC2_INSTALL=<install> runtime-native/targets/xc2ns2/native/build_native_boot.sh
 XC3_INSTALL=<install> runtime-native/targets/xc3ns2/native/build_native_boot.sh
+XC1_INSTALL=<install> runtime-native/targets/xc1de/native/build_native_boot.sh
+XCX_INSTALL=<install> runtime-native/targets/xcxns2/native/build_native_boot.sh
 ```
 
 The XC2 script also accepts `--check-runtime-inputs`, a read-only freshness verdict for the shared
 runtime archives. Exit codes are `0` fresh/success, `1` stale and `2` missing archive or usage
 error. The XC3 script exposes the equivalent checks through its lift-state logic.
 
-Both scripts take the shared compile flags from one definition. The generated-code flags are
+All four scripts take the shared compile flags from one definition. The generated-code flags are
 `-std=c++20 -O1 -w -fno-exceptions -fno-rtti -fno-stack-protector -fno-strict-aliasing
 -ffp-contract=off -fno-math-errno -mcx16`; the executable link adds `-fno-pie -no-pie
 -rdynamic -pthread` so the host image can sit low and leave `0x71_0000_0000` free for guest maps.
@@ -100,10 +110,28 @@ match the patch byte for byte is a hard error; there is no fuzz and no line offs
 The XC3 link runs from the install root and takes an absolute `--exefs build/exefs-patched`
 because the XB3 build does not create the literal `exefs\<module>` shims.
 
+### Xenoblade 1 Definitive Edition
+
+The XB1 adapter also lifts inside its build script: `lift_native.py` reads the staged
+`build/exefs-patched`, stages the XB1 site lists and `games/xc1de/config.py` beside the payload,
+and re-lifts a module only when the lifter or its inputs changed. The boot is
+`runtime-native/targets/xc1de/native/xc1_boot.cpp`, compiled with the shared flags and the
+XB2-sdk audio and Opus shims from `vendor/xc3`. The launcher writes the native manifest
+(`setup::xb1`) after recomputing the lift from the staged ExeFS and the site lists.
+
+### Xenoblade X Definitive Edition
+
+The XBX adapter applies one maintained discovery correction to the installed `nxrecomp` package
+before lifting (`patch_nxrecomp.py`, pinned source, patch and result hashes), stages its own site
+lists and game config beside the payload, and `lift_native.py` lifts the four modules. The boot is
+`runtime-native/targets/xcxns2/native/xcx_boot.cpp`, linked into one monolithic `xcx_boot` from the
+lifted archives, the shared runtime and the `vendor/xc3` audio and Opus shims. The launcher writes
+the native manifest (`setup::xcx`) after verifying the per-module lift record.
+
 ## Runtime archives and freshness
 
 The shared runtime is built by CMake from `runtime-native/CMakeLists.txt`. Setup links one managed
-tree shared by both title adapters: `NXRT_GFX_BUILD` when set, otherwise
+tree shared by every title adapter: `NXRT_GFX_BUILD` when set, otherwise
 `$XDG_CACHE_HOME/xenoblade-launcher/runtime-build` (or `$HOME/.cache/...`). The boot script prepares
 that tree before compiling anything: it configures the CMake project with the pinned dependencies
 when the tree is absent or does not match the project, builds the production archives, and verifies
@@ -121,11 +149,13 @@ lock serialises the check/link/manifest section across installs.
 
 ## Manifest and evidence
 
-`write_native_manifest.py` recomputes lift fingerprints from the patched ExeFS and refuses to write
-unless they equal the Windows manifest's `lift` entry. It then writes
+`write_native_manifest.py` (XB2 and XB3) recomputes lift fingerprints from the patched ExeFS and
+refuses to write unless they equal the Windows manifest's `lift` entry. It then writes
 `build/native/install-manifest.json` with a string `link`, the native ABI signature
-(`NXRECOMP_ABI_VERSION` plus the `nxrecomp` headers), the stub hash and the ELF identity. It never
-reads a PE export table and never fabricates a `runtime_dlls` key. The native manifest is separate
+(`NXRECOMP_ABI_VERSION` plus the `nxrecomp` headers), the stub hash and the ELF identity. The XB1
+and XBX manifests are written by the launcher from the same evidence: the per-module lift record
+the lift driver wrote, the ABI, the stub and closure identities, and the ELF identity. No writer
+reads a PE export table or fabricates a `runtime_dlls` key. The native manifest is separate
 from the Windows `build/install-manifest.json`: a Windows link never satisfies the native capability
 check, and a native link never overwrites the Windows evidence.
 

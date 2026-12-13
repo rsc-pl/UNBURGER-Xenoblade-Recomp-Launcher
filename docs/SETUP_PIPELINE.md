@@ -74,7 +74,7 @@ Utility entry points without a full setup:
 | `ingest` | reads the player's dump: `.nup` extraction or junctions to ExeFS/RomFS; links DLC | `exefs/`, `romfs/`, `game/dlc-301` (shared) |
 | `translation` (optional) | installs the selected UNBURGER translation and stages IPS | `mods/UNBURGER`, `build/exefs-patched` (platform) |
 | `lift` | lifts each NSO/ELF module to C++ with `nxrecomp` | `build/lift/`, `build/obj-zig/`, `build/exefs-patched/` (platform) |
-| `link` | native link: compiles the lifted code and shared runtime and links one ELF | `xc2_boot`/`xc3_boot`/`xc1_boot`, `build/native/` (platform) |
+| `link` | native link: compiles the lifted code and shared runtime and links one ELF | `xc2_boot`/`xc3_boot`/`xc1_boot`/`xcx_boot`, `build/native/` (platform) |
 | `shaders` | static census, translation, prefill and pipeline precompile | `shader_cache/spirv`, `build/shader-cache/`, `build/prefilled` (platform) |
 | `done` | writes `launch.env` and `nxrt.ini`, creates the RomFS mount, writes setup state | shared config and junctions |
 
@@ -91,6 +91,15 @@ the build script. `link` runs `build_native_boot.sh`, which lifts the staged Exe
 links `xc1_boot`, then the launcher writes `build/native/install-manifest.json`. `shaders` runs a
 bounded headless pass to discover and translate the blocks the game asks for and writes
 `build/prefilled`. `done` writes `nxrt.ini` and verifies the native manifest.
+
+Xenoblade X Definitive Edition runs the same names with a four-module contract.
+`ingest` validates `main`, `sdk`, `subsdk0` and `rtld`, requires `romfs/sts.ard`, and links the
+extracted `nup_dump` at the install root. `translation` stages the IPS under `mods/`. `lift` applies
+it (or copies the vanilla modules) into `build/exefs-patched`. `link` runs
+`build_native_boot.sh`, which lifts the staged ExeFS, compiles it and links `xcx_boot`, then the
+launcher writes `build/native/install-manifest.json`. `shaders` follows the archive path and
+prepares the pipeline; `done` writes `nxrt.ini` and verifies the native manifest. The title's own
+runtime defaults decide front-face orientation and presentation cadence.
 
 The work is incremental: `build/native/install-manifest.json` records input hashes for lift,
 shader and prefill work, and stale module directories are removed only when their own inputs
@@ -112,12 +121,15 @@ because it has no bundled `python.exe`.
 - State: `<install>/setup/status.json` in the upstream shape (`state`, `step`, `steps[]`, `note`,
   `progress`), plus launcher state under `install-manifest.json` → `launcher_setup.steps`.
 - A status claim is trusted only after the step's artifact is re-checked. `resume_completed_steps`
-  requires: all seven lifted module sources and a non-empty manifest `lift`; the ELF plus a
-  non-empty manifest `link`; a populated `shader_cache/spirv`; `nxrt.ini` and `launch.env` for
-  `done`. A child exit 0 or a status row is not proof. The native XB1 target has no `launch.env`:
+  requires: all seven lifted module sources (XBX's four) and a non-empty manifest `lift`; the ELF
+  plus a non-empty manifest `link`; a populated `shader_cache/spirv`; `nxrt.ini` and `launch.env`
+  for `done`. A child exit 0 or a status row is not proof. The native XB1 target has no
+  `launch.env`:
   its `lift` evidence is the staged `build/exefs-patched`, its `link` evidence is
   `build/native/install-manifest.json`, and its `done` evidence is `nxrt.ini` plus that manifest.
-  The native XB3 target uses `build/lift-state.json` instead of the upstream lift manifest.
+  The native XB3 target uses `build/lift-state.json` instead of the upstream lift manifest. The
+  native XBX target uses the staged `build/exefs-patched` for `lift`, the native manifest for
+  `link`, and `nxrt.ini` plus that manifest for `done`.
 - `Complete` is gated by `missing_mandatory_artifact`: every mandatory step must have left its
   artifact. The GUI also refuses "Setup completed" while the post-Setup readiness probe still
   fails, and names the failing check.
@@ -261,16 +273,16 @@ NVN1 and NVN2 walks separate. The per-model and per-map carriers (`.wismt`, `.wi
 the retail image, so the default XB1 pass reads the global packs only. Setting
 `XC2_XB1_FULL_SHADER_CENSUS=1` inventories every named carrier as well.
 
-Order inside the step: the archive walk when the title has one (XB2 and XB3), then the census
-(reused when every source's size/mtime and `CENSUS_VERSION` match), then translate the census
-blocks the cache misses through the same harness, then move rejected blocks to `unresolved.tsv`,
-then prefill. The manifest describes
+Order inside the step: the archive walk when the title has one (XB2, XB3 and XBX), then the census
+for the titles that have one (XB3 and XB1; reused when every source's size/mtime and
+`CENSUS_VERSION` match), then translate the census blocks the cache misses through the same
+harness, then move rejected blocks to `unresolved.tsv`, then prefill. The manifest describes
 verified coverage only: every row has a `.spv`. `census.json` records every source identity and the
 verified/unresolved counts, so adding, removing or replacing a source invalidates the stamp.
 Identity stays `sha1(code)[..16]`, so a block carried by several sources is staged and translated
 once; a later source with the same code but a different control record keeps the first translation
 and is listed in `collisions.tsv`. `shaders_pending` treats a missing or stale census, or any
-census block without a `.spv`, as pending work for both titles.
+census block without a `.spv`, as pending work for XB3 and XB1.
 
 A block the harness rejects stays runtime on-demand work; bumping `CENSUS_VERSION` retries it.
 `done` creates `<install>/game/romfs-301`, which the runtime names through `NXRT_FS_ROMFS`.
@@ -297,7 +309,7 @@ archive half stays reusable.
 ### Native archive translation
 
 `setup/archive_shaders.rs` owns the backend-independent shader pipeline and takes the archive path
-explicitly, so `bf2.ard` and `bf3.ard` use the same commands:
+explicitly, so `bf2.ard`, `bf3.ard` and `sts.ard` use the same commands:
 
 1. **Harness.** `toolchain::ensure_harness` reuses an installed harness only when its manifest
    verifies, otherwise installs the bundled current-source bundle. The bundle's `manifest.json` is
@@ -327,19 +339,23 @@ explicitly, so `bf2.ard` and `bf3.ard` use the same commands:
    a record as `missing` and skips that draw; the draw path translates an unknown shader on demand.
    The removal alone does not prove the draw works until the translation is installed again.
    `audit_translations` runs after the archive and discovery translations, always before the
-   pipeline precompile. Both steps are Xenoblade 3 only; Xenoblade 2 keeps its existing path.
+   pipeline precompile. Both steps are Xenoblade 3 only; Xenoblade 2, Xenoblade 1 Definitive
+   Edition and Xenoblade X Definitive Edition keep their own paths.
 5. **Discovery.** The native ELF runs headless from its Play working directory with the dump-missing
-   inbox and `NXRT_AUDIO_SINK=paced`, bounded to 120 s and settled 6 s after the last new block or
-   `ds_debug:` line. `run_bounded` kills only that child's process group. A capped pass that named
-   no block is normal when the cache already has the runtime-generated blocks; it passes only when
-   the log has no crash, no `E`/`F` line and a timestamp past 5 s.
+   inbox and `NXRT_AUDIO_SINK=paced`, bounded to 120 s and settled 6 s after the last new block,
+   `ds_debug:` line or `pipeline_keys.bin` growth. Xenoblade X runs its first pass for at least
+   45 s, so the loading and title screens record their draw states for the pipeline precompile
+   before Play. `run_bounded` kills only that child's process group. A capped pass that named no
+   block is normal when the cache already has the runtime-generated blocks; it passes only when the
+   log has no crash, no `E`/`F` line and a timestamp past 5 s.
 6. **Translate and retype.** `build_cache.py --blocks <missing>` installs the runtime-generated
    `.spv` rows, then `patch_ds_samplers.py` retypes the stencil-plane samplers. The block run is
    read from its `--json` stream: an all-`unsupported` rejection set is a harness gap that is
    logged and tolerated, while `exception`/`invalid`/`timeout`, a missing `done` or a non-zero run
    without one fails the step.
-7. **Pipeline.** The title executable (`xc2_boot` or `xc3_boot`) runs `--prepare-shaders` and
-   precompiles the pipeline cache, including the key file's recorded program/raster-state pairs. A
+7. **Pipeline.** The title boot executable (`xc2_boot`, `xc3_boot`, `xc1_boot` or `xcx_boot`) runs
+   `--prepare-shaders` and precompiles the pipeline cache, including the key file's recorded
+   program/raster-state pairs. A
    failure is non-fatal: a crashed attempt is re-audited and retried once with a forced rebuild,
    then the launcher records `prepare.failure.json` and continues. A timeout is recorded without a
    retry. See "Pending prewarm" under "Pipeline-key prepare coverage".
@@ -498,7 +514,7 @@ UNBURGER metadata). Selecting a profile replaces the whole context: install root
 manifests, config, mods, saves, logs, shader cache and remembered backend. A root recorded for one
 game is refused for another profile.
 
-All three titles have a native Setup path:
+All four titles have a native Setup path:
 
 - XC2 uses `BaseDir` NUP layout, `xc2_boot`, the shared runtime with `NXRT_FS_ROMFS` at
   `game/romfs-301`, and the native ELF target in `runtime-native/targets/xc2ns2/`.
@@ -507,9 +523,14 @@ All three titles have a native Setup path:
   through `runtime-native/targets/xc3ns2/native/build_native_boot.sh`.
 - XB1 uses `Switch2ProgramZero`, `xc1_boot` and the program index 0 RomFS. Its build script is
   `runtime-native/targets/xc1de/native/build_native_boot.sh`.
+- XBX uses `Switch2Program` with a four-module ExeFS selected from the Switch 2 program title,
+  `xcx_boot` and `romfs/sts.ard`. Its build script is
+  `runtime-native/targets/xcxns2/native/build_native_boot.sh`; the ingest step validates every
+  module Build ID, the coherent Switch 2 executable set and `sts.ard`, and finalisation verifies
+  the native link.
 
-The `.nup` flow identifies the package from its title table and base `main` NSO0 Build ID before
-extraction. A package that belongs to the other game prompts to switch profile and extracts into
+The `.nup` flow identifies the package from its title table and the Switch 2 program's `main` NSO0
+Build ID before extraction. A package that belongs to the other game prompts to switch profile and extracts into
 that game's own root only after the switch.
 
 ## Setup page contract

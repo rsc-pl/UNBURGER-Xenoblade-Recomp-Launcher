@@ -36,7 +36,7 @@ bool arm(Region* r, uint64_t first, uint64_t count);
 // Owner: true when every page of the run is armed and nobody wrote it since.
 bool all_valid(const Region* r, uint64_t first, uint64_t count);
 bool page_valid(const Region* r, uint64_t page);
-// Owner: some page of [first, first + count) is valid (pages past the region are not); word by word (rt agent).
+// Owner: some page of [first, first + count) is valid (pages past the region are not); word by word.
 bool any_valid(const Region* r, uint64_t first, uint64_t count);
 bool page_banned(const Region* r, uint64_t page);
 // Owner: the owner changed the pages itself (the GPU wrote them): no longer valid, still armed (the next arm() re-validates them).

@@ -201,7 +201,7 @@ bool out_add(uint64_t addr, VkDeviceSize size, VkBuffer mbuf, VkDeviceSize moff,
 bool out_exact(uint64_t addr, VkDeviceSize size, VkBuffer* buf, VkDeviceSize* off);
 // Some page of [addr, +size) holds a result that is newer in the copy than in the pool.
 bool out_overlaps(uint64_t addr, uint64_t size);
-// Moves whenever the held results change: out_overlaps' answer for a range is the same while it stays (rt agent).
+// Moves whenever the held results change, so a cached answer about a range stays valid while the generation does.
 uint64_t out_gen();
 // No result held now in [addr, +size) was added since out_gen() was `gen`, given none was there then (false when the log of additions does
 // not reach back to `gen`). Render thread.
@@ -406,5 +406,7 @@ void trace_dump_targets();
 // ---- present -----------------------------------------------------------------------------------------------------------
 void present_on_render_thread(Window* w, int index, bool again = false);   // again: present_again (not counted as a game present)
 void present_again();
+// The game's window texture size, used by [nvn] pipe_skip to recognise the main target of a frame.
+void note_display_size(int w, int h);
 
 }  // namespace nxrt::nvn::be::gpu

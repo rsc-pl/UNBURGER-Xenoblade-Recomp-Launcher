@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Update discovery and content-driven maintenance planning for both titles.
+//! Update discovery and content-driven maintenance planning for the supported titles.
 //!
 //! The provider compares the installed payload with a selected package by content: extracted
 //! RomFS files, the effective IPS patch set and the optional voice-subtitle JSON. A package
@@ -48,6 +48,8 @@ pub enum UpdateTitle {
     /// Xenoblade 1 Definitive Edition. The shared planner reads its facts so an installed record
     /// is compared by content like the other titles.
     Xc1,
+    /// Xenoblade X Definitive Edition.
+    Xcx,
 }
 
 impl UpdateTitle {
@@ -56,6 +58,7 @@ impl UpdateTitle {
             UpdateTitle::Xc2 => crate::profile::classify_asset(name).is_switch2_translation(),
             UpdateTitle::Xc3 => crate::xb3::is_switch2_translation(name),
             UpdateTitle::Xc1 => crate::xb1::is_switch2_translation(name),
+            UpdateTitle::Xcx => crate::xcx::is_switch2_translation(name),
         }
     }
 }

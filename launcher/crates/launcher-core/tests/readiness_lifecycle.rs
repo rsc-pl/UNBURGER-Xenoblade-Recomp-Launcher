@@ -271,3 +271,8 @@ fn xb2_setup_play_discovery_exit_readiness_refresh_play_again() {
 fn xb3_setup_play_discovery_exit_readiness_refresh_play_again() {
     lifecycle(GameKind::Xc3);
 }
+
+#[test]
+fn xcx_setup_play_discovery_exit_readiness_refresh_play_again() {
+    lifecycle(GameKind::Xcx);
+}

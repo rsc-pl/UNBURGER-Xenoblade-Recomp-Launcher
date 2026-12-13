@@ -35,9 +35,9 @@ against synthetic fixtures or controlled processes is described that way.
 
 ## Native runtime and rendering
 
-- The native Linux target is implemented for Xenoblade 2, Xenoblade 3 and Xenoblade 1 Definitive
-  Edition. All three share the runtime; a windowed retail run is the remaining visual check for
-  each title.
+- The native Linux target is implemented for Xenoblade 2, Xenoblade 3, Xenoblade 1 Definitive
+  Edition and Xenoblade X Definitive Edition. All four share the runtime; a windowed
+  retail run is the remaining visual check for each title.
 - Xenoblade 1 Definitive Edition has no `.ard` shader archive. Setup inventories the `.wishp`
   shader packs (and an `NDSR` `.pck` when present), translates the blocks the cache misses, and
   runs the bounded headless discovery for blocks that exist only at runtime. The per-model and
@@ -50,11 +50,24 @@ against synthetic fixtures or controlled processes is described that way.
   bundled in the AppImage, so a package install can link without a source checkout (see below).
 - Shader coverage depends on the selected title's shader cache. Runtime-generated blocks are
   translated on demand; the static census does not contain every block a retail run can produce.
-- `[nvn] front_face_mode` has a runtime default of `1`. Every title launch plan and the shader
-  prefill explicitly export `NXRT_NVN_FRONT_FACE_MODE=2` (no flip). Do not confuse the two values.
+- A draw whose pipeline is still compiling is skipped while frames flow, but only when its
+  render targets are redrawn within two frames or are the window texture. A target drawn once and
+  then sampled (a menu background, a bake, a look-up table) builds its missing shader parts at the
+  draw instead, so its first use is complete at the cost of one longer frame.
+- `[nvn] front_face_mode` has a runtime default of `1`. The Xenoblade 1, Xenoblade 2 and Xenoblade 3
+  launch plans and the shader prefill export `NXRT_NVN_FRONT_FACE_MODE=2` (no flip), and the
+  Xenoblade X adapter sets the same value as a title default without an environment
+  override. Do not confuse the runtime default with the title values.
 - Xenoblade 3 caps its fixed internal scene at 1920x1080. Higher render-quality presets may
   therefore share the same internal resolution, even at a higher output resolution. The cap
   preserves the title's reconstruction pipeline.
+- Xenoblade X uses a guest 3D scene of up to 1920x1080 and may lower it through its own
+  dynamic resolution. The NVN back end scales the scene the title builds, so the effective host
+  render extent can exceed 1920x1080. When DLSS or FSR 3 is
+  selected and the runtime recognises the title's 1080p-to-output compute pass, the temporal
+  upscaler replaces that pass; otherwise the title's own spatial upscale remains. The
+  `Lock render resolution` setting is the Xenoblade 2 dynamic-resolution lock and does not apply to
+  Xenoblade X; its effective scene size is reported in the log.
 - Rendering behaviour can differ by GPU and driver; no universal rendering claim is made.
 - Native on-demand shader translation is verified for the native ELF path. Under Proton the game is
   a Windows PE and the installed harness is a Linux ELF, so the Proton plan disables on-demand
@@ -98,9 +111,12 @@ against synthetic fixtures or controlled processes is described that way.
 - UNBURGER installation, update, rollback and removal are implemented. Installing or updating is
   refused while a game is running. Downloads can be cancelled between stages; cancellation may
   wait for the current download to finish because the HTTP client has no per-byte callback.
+- Xenoblade X runs with the Japanese text slot: the UNBURGER provider requires it, and its launch
+  plan sets `NXRT_SYSTEM_LANGUAGE=Japanese` for every run. Choosing Original game omits the mod but
+  does not switch the text language, and this title has no separate text-language selector.
 - The in-game effect of the UNBURGER translation requires a retail run. Archive structure, IPS
   compatibility, Build ID matching and transactional installation are covered for Xenoblade 2,
-  Xenoblade 3 and Xenoblade 1 Definitive Edition.
+  Xenoblade 3, Xenoblade 1 Definitive Edition and Xenoblade X Definitive Edition.
 
 ## Diagnostics, configuration and packaging
 
@@ -115,8 +131,10 @@ against synthetic fixtures or controlled processes is described that way.
 - Locale packs are data-only with English fallback. Not every hard-coded string is translated yet.
 - Only Linux x86_64 is targeted. There is no Windows, macOS, ARM or Steam Deck-specific build.
 - The AppImage bundles the launcher, a desktop entry, an icon, the shader harness with its
-  generated manifest and the `runtime-native` source closure that Setup needs. Build trees and
-  caches stay under the XDG directories, so a mounted or extracted image can run Setup and Play.
+  generated manifest and the `runtime-native` source closure that Setup needs. The root `LICENSE`,
+  `THIRD_PARTY_NOTICES.md`, the shader-harness licence texts and the runtime notices are included.
+  Build trees and caches stay under the XDG directories, so a mounted or extracted image can run
+  Setup and Play.
 - A host-toolchain build imports the GLIBC symbols of its build host. The official AppImage is
   built against the configured `XC2_RELEASE_GLIBC` ceiling; a distribution below that ceiling, or a
   different libc, needs a matching build. Broad portability is unverified.

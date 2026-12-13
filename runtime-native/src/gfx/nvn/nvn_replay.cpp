@@ -33,6 +33,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/game.h"
 #include "nxrt/gauge.h"
 #include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
@@ -54,6 +55,8 @@
 #include "extras/pbr_lighting.h"
 #include "extras/temporal.h"
 #include "nvn_pipeline.h"
+#include "nvn_pipe_skip.h"
+#include "nvn_temporal_output.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_shaders.h"
 #include "nvn_texprep.h"
@@ -169,6 +172,7 @@ bool g_mirror_stale = false;    // a GPU write made pages of a pool copy stale w
 
 uint32_t g_pass_draws = 0;      // draws recorded in the open pass (GPU pass profiler)
 uint64_t g_pass_verts = 0;      // vertices (indices for indexed draws) times instances of those draws
+uint64_t g_pass_serial = 0;     // increments when a pass opens; [nvn] pipe_skip stamps its targets once per pass
 Frame* F = nullptr;
 inline void flush_write_mem_barrier() {
     if (g_pending_write_mem && F) {
@@ -180,8 +184,8 @@ inline void flush_write_mem_barrier() {
 void flush_pending_reports();
 void flush_pending_reports_if_overlaps(uint64_t addr, uint64_t size);
 void flush_pending_reports_for_query(VkQueryPool qp, uint32_t slot);
-// This submission's descriptor sets by content key: open addressing, emptied by moving the generation (an unordered_map's node per set
-// and its lookups were ~1.7 % of the render thread; rt agent). Grows when half full.
+// This submission's descriptor sets by content key: open addressing, emptied by moving the generation (a node per set would cost
+// a map lookup per bind). Grows when half full.
 struct SetCache {
     struct Slot { uint64_t key = 0, gen = 0; VkDescriptorSet ds = VK_NULL_HANDLE; };
     std::vector<Slot> slots = std::vector<Slot>(8192);
@@ -564,7 +568,7 @@ bool skip_fs_draw(const std::string& hash) {
     static const std::string file = nxrt::config_get_str("nvn", "skip_fs_file", "");
     if (file.empty()) return false;
     static std::chrono::steady_clock::time_point last{};
-    // Round 45 (audit): this runs for every draw; the file only needs a look twice a second, so the clock is read on the frame's
+    // This runs for every draw; the file only needs a look twice a second, so the clock is read on the frame's
     // first draw instead of on every one (g_draw_idx is the draw counter, ++g_draw_idx runs just before this call).
     const bool poll = g_draw_idx <= 1 || last.time_since_epoch().count() == 0;
     const auto now = poll ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -613,7 +617,7 @@ int hot_int(const char* name, int def) {
             if (!k.empty() && !v.empty()) vals[k] = std::atoi(v.c_str());
         }
     }
-    // Round 45 (audit): this runs twice for every draw, and the map lookup built a std::string temporary and hashed it each time.
+    // This runs twice for every draw, and the map lookup would build a std::string temporary and hash it each time.
     // Callers pass string literals, so the name's address identifies the caller: remember the answer per literal until the next re-read.
     struct Slot { const char* name = nullptr; int value = 0; uint64_t epoch = 0; };
     static Slot slots[8];
@@ -843,7 +847,7 @@ void rs_report() {
     // What the prep zone is made of: the attachment/stencil decisions, prepare_textures, and the upscale hookup.
     NXLOG_I("nvn.rstats", "prep split: attach %.2f, textures %.2f, upscale %.2f us/draw (prep zone %.2f)",
             dus(kRsPrepAttach), dus(kRsPrepTex), dus(kRsPrepUpscale), dus(kRsPrep));
-    // [nvn] replay_stats (round 45): what the pipe zone is made of - the key build, the pipeline lookup and the bind.
+    // [nvn] replay_stats: what the pipe zone is made of - the key build, the pipeline lookup and the bind.
     NXLOG_I("nvn.rstats", "pipe split: key %.2f lookup %.2f bind %.2f us/draw (pipe zone %.2f; %.0f keys/frame)",
             dus(kRsKey), dus(kRsLookup), dus(kRsBind), dus(kRsPipe), s.keys * pf);
     // [nvn] fb_memo: how often the feedback scan was answered from the memo, and whether the self-check ever disagreed.
@@ -1462,6 +1466,7 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
     }
     vkCmdBeginRendering(F->cb, &ri);
     P.open = true;
+    ++g_pass_serial;                // [nvn] pipe_skip: the targets of the pass are stamped at its first draw
     P.targets_clean = true;
     P.int_outputs = want_int_out;
     counters().passes.fetch_add(1, std::memory_order_relaxed);
@@ -1767,8 +1772,8 @@ struct TpoolSnap {
             version = nv;
         }
     };
-    // Cache up to 4 active TexturePools: XC3 alternates between several pools every frame, and one slot re-copied all 16k+
-    // Ref<Texture> entries on every switch (~4.8 % of render-thread CPU; each switch also made a full shared_lock).
+    // Cache up to 4 active TexturePools: XC3 alternates between several pools every frame, so copying all 16k+
+    // Ref<Texture> entries on every switch is avoided.
     static constexpr int kSlots = 4;
     Slot slots[kSlots];
     int cur = 0;
@@ -2128,17 +2133,15 @@ std::unordered_map<Texture*, FbClone> g_fb_clone;          // attachment -> its 
 std::unordered_map<Texture*, Texture*> g_fb_use;           // attachment -> the copy the current draw samples
 std::unordered_set<Texture*> g_fb_valid;                   // attachments whose FbClone snapshot is reusable across consecutive barrier-free feedback draws
 bool g_fb_seen = false;                                    // the last check found a feedback binding: check every draw until it goes away
-// [nvn] fb_memo (round 45): the scan below is the replay's largest remaining cost (~2.2 us/draw, 31% of setup) because the engine
-// rebinds the program between draws, which sets kDesc and therefore runs the scan again for the same layout and the same bindings.
-// xc2-recomp 0.1.13 does the same scan once per (shader, texture bindings, pass) in runtime/vk_exec_draw.c feedback_scan (1310).
-// g_bind_gen is the "the bindings this layout samples have not changed since" counter; the memo caches the NEGATIVE answer only:
-// a draw that does need a copy still runs the full path (the copy is per draw).
+// [nvn] fb_memo: the scan below runs again for the same layout and bindings whenever the engine rebinds the program between draws,
+// which sets kDesc. xc2-recomp 0.1.13 does the same scan once per (shader, texture bindings, pass) in
+// runtime/vk_exec_draw.c feedback_scan. g_bind_gen is the "the bindings this layout samples have not changed since" counter; the
+// memo caches the NEGATIVE answer only: a draw that does need a copy still runs the full path (the copy is per draw).
 //   [nvn] fb_memo: 0 = off, 1 = on, 2 = check (recompute on a hit, report a mismatch; xc2-recomp calls this XC2_TEX_MEMO=2)
 uint64_t g_bind_gen = 1;
 int fb_memo_mode() {
-    // Default 1 since 2026-11-21: the scan costs 7.4 us per draw in the DLC's rainforest (11 ms a frame at 1543 draws) and
-    // the memo cuts it to 4.2; mode 1 recomputes the first 20,000 hits and then one in 256, so a wrong answer shows up in
-    // the log instead of silently binding the wrong copy.
+    // Default 1: the scan is a large part of setup when the engine rebinds the program between draws. Mode 1 recomputes the first
+    // 20,000 hits and then one in 256, so a wrong answer shows up in the log instead of silently binding the wrong copy.
     static const int mode = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "fb_memo", 1), 0, 2));
     return mode;
 }
@@ -2818,8 +2821,8 @@ BufRef held_or_pool(uint64_t addr, uint64_t size, int why, bool flush) {
 }
 
 // out_draw_bindings' memo, one slot per binding it checks: the range last found clear of held results, and out_gen() then. The same
-// range at the same generation is clear again (out_overlaps depends on nothing else). The checks were ~7 % of the render thread: ~180
-// slots a draw, most of them bound to the same range as at the draw before. [nvn] out_memo (default on).
+// range at the same generation is clear again (out_overlaps depends on nothing else). A draw checks about 180 slots, most bound to the
+// same range as at the draw before. [nvn] out_memo (default on).
 bool out_memo_on() {
     static const bool on = nxrt::config_get_bool("nvn", "out_memo", true);
     return on;
@@ -3208,8 +3211,7 @@ bool tsr_jitter(uint32_t* words, size_t n_words) {
     return extras::temporal_jitter_block(words, n_words, e.width, e.height, g_tsr_frame);
 }
 
-// build_set's vectors keep their capacity from call to call (allocated and freed for every set of every draw, they were ~10 % of the render
-// thread in Dagsion); a call made while another one builds takes the next scratch.
+// build_set's vectors keep their capacity from call to call; a call made while another one builds takes the next scratch.
 struct SetScratch {
     std::vector<VkWriteDescriptorSet> writes;
     std::vector<VkDescriptorBufferInfo> binfo;
@@ -4813,6 +4815,131 @@ void earlyz_stencil_state(bool prepass) {
     }
 }
 
+// ---- [nvn] pipe_skip: which draws may be skipped while their pipeline parts compile ------------------------------
+// A draw whose shader parts are not compiled yet is skipped while frames flow (nvn_gpl.cpp, gpl_async), so the render thread
+// does not wait for the compile. That is safe only when the draw's targets are drawn again next frame: the frame shows one
+// missing element once. A target drawn once and then sampled, such as a bake, a look-up table or a render to texture made
+// when a menu opens, would keep the hole for the rest of the session. Every attachment remembers the last two presents it
+// was drawn in. A draw may be skipped only when all attached targets of its pass were drawn within the last two presented frames, or are
+// the window texture: a plain 2D image (one layer, level 0) with the window's shape and at least a quarter of its width
+// and height, which the game presents every frame. Shadow maps, cube maps, arrays, look-up tables and other small targets
+// need the history. Otherwise the render thread builds what is missing at the draw, as while the game loads.
+//   recent (default): every attachment of the pass is a main target or was drawn in one of the last two frames.
+//   any: at least one was.
+//   all: every draw may be skipped while its pipeline compiles. never: no draw is skipped by this policy.
+PipeSkip pipe_skip_mode() {
+    static const PipeSkip mode = [] {
+        const std::string value = nxrt::config_get_str("nvn", "pipe_skip", "recent");
+        const PipeSkip parsed = pipe_skip_mode_from_string(value);
+        static const char* const what[] = {"only draws into targets drawn in the last two frames", "draws into passes with a target drawn in the last two frames",
+                                          "every draw", "no draw (the render thread builds every missing pipeline)"};
+        NXLOG_I(kTag, "pipe_skip: draws skipped while their pipeline compiles: %s", what[static_cast<int>(parsed)]);
+        return parsed;
+    }();
+    return mode;
+}
+
+std::unordered_map<uint64_t, PipeSkipStamp> g_target_stamps;
+uint64_t g_stamped_serial = ~0ull;                 // the pass whose targets were stamped last
+uint32_t g_display_w = 0, g_display_h = 0;         // the game's window texture size (render thread)
+
+uint64_t target_stamp_key(const Target& t) {
+    return static_cast<uint64_t>(t.tex->id) << 32 | static_cast<uint64_t>(t.level & 0xff) << 24 | static_cast<uint64_t>(t.layer & 0xfff) << 12 |
+           static_cast<uint64_t>(t.layers & 0xfff);
+}
+uint64_t stamp_frame() { return counters().presents.load(std::memory_order_relaxed) + 1; }
+PipeSkipTarget pipe_skip_target(const Target& t) {
+    PipeSkipTarget out;
+    if (!t.tex) return out;
+    out.id = t.tex->id;
+    out.level = t.level;
+    out.layer = t.layer;
+    out.layers = t.layers;
+    out.texture_layers = t.tex->layers;
+    out.width = t.tex->b.width;
+    out.height = t.tex->b.height;
+    out.present = t.tex->is_display;
+    out.target_2d = t.tex->b.target == NVN_TEXTURE_TARGET_2D;
+    return out;
+}
+
+// A draw of the open pass went in: its targets were drawn this frame. Once per pass.
+void stamp_pass_targets() {
+    if (g_stamped_serial == g_pass_serial) return;
+    g_stamped_serial = g_pass_serial;
+    const uint64_t now = stamp_frame();
+    if (g_target_stamps.size() > 16384) {   // texture ids are not reused: forget targets not drawn for a while, which count as one-shot anyway
+        for (auto it = g_target_stamps.begin(); it != g_target_stamps.end();) {
+            if (now - it->second.last > 600) {
+                it = g_target_stamps.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    auto stamp = [&](const Target& t) {
+        if (!t.tex) return;
+        PipeSkipStamp& entry = g_target_stamps[target_stamp_key(t)];
+        if (entry.last != now) {
+            entry.prev = entry.last;
+            entry.last = now;
+        }
+    };
+    for (uint32_t i = 0; i < P.ncolor && i < 8; ++i) stamp(P.color[i]);
+    stamp(P.depth);
+}
+
+// graphics_pipeline's defer policy for the draw being recorded: may it be skipped until its pipeline is ready?
+bool draw_may_defer() {
+    const PipeSkip mode = pipe_skip_mode();
+    if (mode == PipeSkip::All) return true;
+    if (mode == PipeSkip::Never) return false;
+    const uint64_t now = stamp_frame();
+    PipeSkipTarget targets[9];
+    PipeSkipStamp stamps[9] = {};
+    size_t count = 0;
+    auto add = [&](const Target& t) {
+        if (count >= 9) return;
+        targets[count] = pipe_skip_target(t);
+        if (t.tex) {
+            const auto it = g_target_stamps.find(target_stamp_key(t));
+            if (it != g_target_stamps.end()) stamps[count] = it->second;
+        }
+        ++count;
+    };
+    for (uint32_t i = 0; i < P.ncolor && i < 8; ++i) add(P.color[i]);
+    add(P.depth);
+    const bool may = pipe_skip_may_defer(mode, g_display_w, g_display_h, now, targets, stamps, count);
+    if (!may) {   // the first one-shot passes, named, so the rule's effect is visible in the log
+        static int logged = 0;
+        if (logged < 60) {
+            ++logged;
+            std::string text;
+            auto describe = [&](const char* what, const Target& t) {
+                if (!t.tex) return;
+                char buffer[96];
+                const auto it = g_target_stamps.find(target_stamp_key(t));
+                char stamps_text[96];
+                std::snprintf(stamps_text, sizeof stamps_text, " last drawn %llu/%llu;",
+                              static_cast<unsigned long long>(it != g_target_stamps.end() ? it->second.last : 0),
+                              static_cast<unsigned long long>(it != g_target_stamps.end() ? it->second.prev : 0));
+                text += " ";
+                text += what;
+                text += " ";
+                text += tex_desc(t.tex, buffer, sizeof buffer);
+                text += " level " + std::to_string(t.level) + " layer " + std::to_string(t.layer) + "+" + std::to_string(t.layers);
+                text += stamps_text;
+            };
+            for (uint32_t i = 0; i < P.ncolor && i < 8; ++i) describe("rt", P.color[i]);
+            describe("ds", P.depth);
+            NXLOG_I(kTag, "pipe_skip: frame %llu: one-shot pass, built at the draw instead of skipped: vs %s fs %s,%s",
+                    static_cast<unsigned long long>(now), S.stage[kVertex] ? S.stage[kVertex]->hash.c_str() : "-",
+                    S.stage[kFragment] ? S.stage[kFragment]->hash.c_str() : "-", text.empty() ? " no targets" : text.c_str());
+        }
+    }
+    return may;
+}
+
 // begin_draw's tail: decide, and get the pre-pass pipeline (the draw's own key with every colour write masked off).
 void earlyz_plan(const ProgLayout& pl) {
     g_earlyz_pending = false;
@@ -5230,8 +5357,9 @@ void temporal_for_draw(const ProgLayout& pl, Texture* pbr_tex = nullptr, VkImage
         return;
     }
     const DescriptorBinding& b = best->shader->refl.bindings[best->index];
-    const VkExtent3D ce = tex_image_extent(best_r.tex, 0), de = tex_image_extent(depth, 0), te = tex_image_extent(target, 0);
-    const VkExtent2D render{std::min(ce.width, de.width), std::min(ce.height, de.height)};
+    const VkExtent3D ce = tex_image_extent(best_r.tex, 0), te = tex_image_extent(target, 0);
+    // The colour picture is the active region; the input pass resamples a depth target at another size (the title's DRS G-buffer) to it.
+    const VkExtent2D render{ce.width, ce.height};
     end_pass();                                                           // compute work cannot run inside a render pass
     VkImageView src = VK_NULL_HANDLE;
     if (pbr_tex == best_r.tex && pbr_view && pbr_img) {
@@ -5350,10 +5478,16 @@ void scene_upscale_for_draw(const ProgLayout& pl) {
 
     if (!is_generic_tm) return;
 
-    if (extras::temporal_wanted()) {
+    // XBX finishes its picture in a dedicated 1080p->4K compute pass (try_temporal_upscaled_output_compute). Consuming the frame
+    // camera at the tone map would leave that pass without the camera it needs, so the tone-map interception stays off for it.
+    const bool is_xcx = std::strcmp(nxrt::game::info().id, "xcxns2") == 0;
+    if (!is_xcx && extras::temporal_wanted()) {
         temporal_for_draw(pl, pbr_tex, pbr_view, pbr_img);
         return;
     }
+    // XBX's scene is finished by the dedicated compute pass; the spatial mode at this point is the post-present window sharpener,
+    // not a scene upscaler, so it must not enlarge the scene before that pass.
+    if (is_xcx && extras::temporal_wanted()) return;
     if (!extras::scene_upscale_wanted()) return;
     Texture* target = S.color_tex[0].get();
     if (!tex_gpu(target)) return;
@@ -5827,7 +5961,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ++g_rs.keys;
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
-        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl); }
+        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, draw_may_defer); }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -5843,6 +5977,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         }
     }
     if (!g_pipe) return false;
+    stamp_pass_targets();       // [nvn] pipe_skip: the pass's targets were drawn this frame
     // a draw inside a stream-out section that has no stream-out variant and nothing to render to has no effect
     if (g_xfb_active && !g_pipe_xfb && !P.ncolor && !S.depth_tex) return false;
     if (g_trace) {
@@ -7248,6 +7383,155 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     return true;
 }
 
+// XBX finishes its 1920x1080 post-tonemap scene in a spatial compute pass (hash 97f8cdb9ffb73869, cp_t_cb0_18 -> cp_i_cb0_1C_) that
+// writes the 3840x2160 output buffer before the 4K HUD. When a temporal upscaler is selected, the same pass becomes the temporal
+// evaluation: the scene, the G-buffer depth and the frame camera feed the backend, and its result is blitted into the game's output.
+// Without this the game's own spatial upscale runs even with DLSS selected, so the picture keeps 1080p's edge aliasing at 4K.
+bool try_temporal_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& pl, uint64_t indirect) {
+    // XBX-only: the hash and binding shape below identify this title's final compute pass. Another
+    // title's compute dispatch keeps its own reconstruction path, even when a temporal upscaler is
+    // selected for it.
+    if (!temporal_output_compute_enabled_for_current_game()) return false;
+    const extras::UpscaleMode mode = extras::scene_upscale_mode();
+    if (mode != extras::UpscaleMode::Fsr3 && mode != extras::UpscaleMode::Dlss && mode != extras::UpscaleMode::Dlaa) return false;
+    Texture* src = nullptr;
+    Texture* dst = nullptr;
+    const BindingDesc* src_bd = nullptr;
+    TexResolved src_res{};
+    const DescriptorBinding* src_b = nullptr;
+    const DescriptorBinding* dst_b = nullptr;
+    int sampler_count = 0, storage_count = 0;
+    for (const BindingDesc& d : pl.bindings) {
+        if (d.type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+            ++sampler_count;
+            src_bd = &d;
+            src_b = &d.shader->refl.bindings[d.index];
+            src_res = resolve_texture(d);
+            src = src_res.tex;
+        } else if (d.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+            ++storage_count;
+            dst_b = &d.shader->refl.bindings[d.index];
+            dst = resolve_image(d).tex;
+        }
+    }
+    // Bounded diagnostics: one line per distinct candidate shader, and one per distinct rejection reason. The XBX upscale is a family
+    // of compute permutations with the same two binding names, so the hash alone cannot identify the variant a GPU selected.
+    const bool candidate = sampler_count == 1 && storage_count == 1 && src && dst && src_b && dst_b &&
+                           ((src_b->name == "cp_t_cb0_18" && dst_b->name == "cp_i_cb0_1C_") ||
+                            (dst->is_display && src->b.width < dst->b.width));
+    if (candidate && first_time_key("xcx-upscale-candidate-" + cs.hash)) {
+        NXLOG_I(kTag, "xcx scene upscale candidate: cs %s indirect %llu, sampler %d storage %d, src t%u %dx%d -> dst t%u %dx%d display %d, names %s/%s",
+                cs.hash.c_str(), static_cast<unsigned long long>(indirect), sampler_count, storage_count, src->id, src->b.width, src->b.height,
+                dst->id, dst->b.width, dst->b.height, dst->is_display ? 1 : 0, src_b->name.c_str(), dst_b->name.c_str());
+    }
+    auto reject = [&](const char* why) {
+        if (candidate && first_time_key(std::string("xcx-upscale-reject-") + why + "-" + cs.hash))
+            NXLOG_W(kTag, "xcx scene upscale candidate %s rejected (%s)", cs.hash.c_str(), why);
+        return false;
+    };
+    if (indirect) return reject("indirect dispatch");
+    if (sampler_count != 1 || storage_count != 1 || !src || !dst || !src_bd || !tex_gpu(src)) return reject("bindings");
+    const bool known_hash = (cs.hash == "97f8cdb9ffb73869");
+    const bool known_names = (src_b && dst_b && src_b->name == "cp_t_cb0_18" && dst_b->name == "cp_i_cb0_1C_");
+    if (!known_hash && !known_names) return reject("not the scene-upscale binding shape");
+    if (src->b.width < 1280 || src->b.height < 720 || dst->b.width < src->b.width || dst->b.height < src->b.height)
+        return reject("dimensions");
+
+    ++g_tsr_frame;
+    tsr_cache_clear();
+
+    Texture* depth = g_tsr_depth.get();
+    if (!extras::temporal_camera_ready()) return reject("no temporal camera");
+    if (!depth || !tex_gpu(depth)) return reject("no G-buffer depth");
+
+    const VkExtent3D se = tex_image_extent(src, 0), de = tex_image_extent(depth, 0), te = tex_image_extent(dst, 0);
+    uint32_t render_w = 0, render_h = 0;
+    if (!extras::temporal_render_extent(se.width, se.height, de.width, de.height, &render_w, &render_h))
+        return reject("empty temporal colour/depth");
+    const bool depth_resampled = se.width != de.width || se.height != de.height;
+    // Changed-state diagnostic: one line per input/output geometry change, not per frame.
+    static uint32_t last_src_w = 0, last_src_h = 0, last_depth_w = 0, last_depth_h = 0, last_dst_w = 0, last_dst_h = 0;
+    static int told = 0;
+    if ((se.width != last_src_w || se.height != last_src_h || de.width != last_depth_w || de.height != last_depth_h || te.width != last_dst_w ||
+         te.height != last_dst_h) && told++ < 64) {
+        NXLOG_I(kTag, "xcx temporal input: src t%u %ux%u (guest %dx%d) + depth t%u %ux%u (guest %dx%d, %s) -> dst t%u %ux%u display %d, render %ux%u out %ux%u",
+                src->id, se.width, se.height, src->b.width, src->b.height, depth->id, de.width, de.height, depth->b.width, depth->b.height,
+                depth_resampled ? "resampled to the colour region" : "same region", dst->id, te.width, te.height, dst->is_display ? 1 : 0,
+                render_w, render_h, te.width, te.height);
+        last_src_w = se.width;
+        last_src_h = se.height;
+        last_depth_w = de.width;
+        last_depth_h = de.height;
+        last_dst_w = te.width;
+        last_dst_h = te.height;
+    }
+    const VkExtent2D render{render_w, render_h};
+    const VkExtent2D out{te.width, te.height};
+
+    out_texture_read(src);
+    end_pass(true);
+    tex_ensure_current(src, *F);
+    tex_transition(src, *F, tex_sampled_layout(src));
+    tex_transition(depth, *F, tex_sampled_layout(depth));
+    if (!tex_gpu_attachment(dst)) return false;
+    VkImageView src_view = tex_sampled_view(src, make_request(*src_b, src_res));
+    ViewRequest dr;
+    dr.depth_aspect = true;
+    VkImageView depth_view = tex_sampled_view(depth, dr);
+    if (!src_view || !depth_view) return false;
+
+    // The pass reads a tone-mapped LDR picture, so the backend must not estimate exposure from it.
+    VkImageView out_view = extras::temporal_evaluate_as(mode, &device(), F->cb, src_view, depth_view, tex_sampled_layout(depth), render, out,
+                                                       S.depth_mode == NVN_DEPTH_MODE_NEAR_IS_MINUS_W, /*is_hdr=*/false);
+    g_dirty = kAllDirty;
+    VkImage out_img = extras::temporal_last_output_image();
+    if (!out_view || !out_img) return false;
+
+    auto img_barrier = [&](VkImage img, VkImageLayout old_l, VkImageLayout new_l, VkPipelineStageFlags2 ss, VkAccessFlags2 sa,
+                           VkPipelineStageFlags2 ds, VkAccessFlags2 da) {
+        VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b.srcStageMask = ss;
+        b.srcAccessMask = sa;
+        b.dstStageMask = ds;
+        b.dstAccessMask = da;
+        b.oldLayout = old_l;
+        b.newLayout = new_l;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(F->cb, &di);
+    };
+    img_barrier(out_img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    tex_transition(dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    tex_mark_gpu_written(dst);
+
+    VkImageBlit blit{};
+    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    blit.dstSubresource = {tex_aspect(dst), 0, 0, 1};
+    blit.srcOffsets[1] = {static_cast<int32_t>(out.width), static_cast<int32_t>(out.height), 1};
+    blit.dstOffsets[1] = {static_cast<int32_t>(te.width), static_cast<int32_t>(te.height), 1};
+    vkCmdBlitImage(F->cb, out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tex_image(dst), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                   VK_FILTER_NEAREST);
+
+    img_barrier(out_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    memory_barrier(F->cb);
+    if (gpass_on()) gstamp("cs->temporal");
+    invalidate_bound_state();
+    g_dirty = kAllDirty;
+    g_vb_dirty_mask = 0xFFFF;
+    if (first_time_key("cs-upscale-temporal-" + cs.hash)) {
+        NXLOG_I(kTag, "cs %s: replaced by %s (%ux%u t%u + depth t%u -> %ux%u t%u)", cs.hash.c_str(),
+                mode == extras::UpscaleMode::Fsr3 ? "FSR 3" : mode == extras::UpscaleMode::Dlaa ? "DLAA" : "DLSS", render.width, render.height,
+                src->id, depth->id, out.width, out.height, dst->id);
+    }
+    return true;
+}
+
 void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     const ShaderInfo* cs = S.stage[kCompute];
     TRACE("dispatch %u %u %u indirect %llx cs %s%s%s", x, y, z, static_cast<unsigned long long>(indirect), cs ? cs->hash.c_str() : "-",
@@ -7258,6 +7542,7 @@ void do_dispatch(uint32_t x, uint32_t y, uint32_t z, uint64_t indirect) {
     if (!pl) return;
     MemoScope memo(*pl);
     if (try_bypass_upscaled_output_compute(*cs, *pl, indirect)) return;
+    if (try_temporal_upscaled_output_compute(*cs, *pl, indirect)) return;
     prepare_textures(*pl);
     end_pass();
     tsr_cache_clear();
@@ -9134,6 +9419,14 @@ void run_list(const CmdList& list, int depth) {
 }
 
 }  // namespace
+
+// The game's window texture size, for [nvn] pipe_skip's main targets. Called by the present, so the first frames before a
+// present have no size and build their pipelines at the draw.
+void note_display_size(int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    g_display_w = static_cast<uint32_t>(w);
+    g_display_h = static_cast<uint32_t>(h);
+}
 
 // [display] unpaced_loading (default on): the limiter stops waiting while the game loads, since its loading code advances once per
 // presented frame. Loading = presented frames with fewer than 16 draws (boot's black screen draws 3: exposure, bloom, tone map; the

@@ -651,6 +651,9 @@ pub fn resume_completed_steps(
     current_xb1_identity: Option<
         &crate::setup::native_build::LinkIdentityState<crate::setup::xb1::Xb1LinkIdentity>,
     >,
+    current_xcx_identity: Option<
+        &crate::setup::native_build::LinkIdentityState<crate::setup::xcx::XcxLinkIdentity>,
+    >,
 ) -> BTreeSet<&'static str> {
     let mut claimed: BTreeSet<String> = BTreeSet::new();
     if let Ok(bytes) = fs::read(setup_status_path(&request.install_root)) {
@@ -731,6 +734,7 @@ pub fn resume_completed_steps(
                 current_xb3_identity,
                 current_xb2_identity,
                 current_xb1_identity,
+                current_xcx_identity,
             )
         {
             completed.insert(spec.id);
@@ -743,6 +747,7 @@ pub fn resume_completed_steps(
 /// again immediately before skipping a step, because an earlier step in the same run may have
 /// invalidated its artifact: a relink rewrites the executable, so the shader preparation the old
 /// executable wrote is no longer current even though the shader cache itself is reusable.
+#[allow(clippy::too_many_arguments)]
 fn completed_step_reusable(
     request: &SetupRequest,
     id: &'static str,
@@ -757,6 +762,9 @@ fn completed_step_reusable(
     current_xb1_identity: Option<
         &crate::setup::native_build::LinkIdentityState<crate::setup::xb1::Xb1LinkIdentity>,
     >,
+    current_xcx_identity: Option<
+        &crate::setup::native_build::LinkIdentityState<crate::setup::xcx::XcxLinkIdentity>,
+    >,
 ) -> bool {
     step_artifact_complete(
         &request.install_root,
@@ -767,6 +775,7 @@ fn completed_step_reusable(
         current_xb3_identity,
         current_xb2_identity,
         current_xb1_identity,
+        current_xcx_identity,
     )
     // A complete cache is not the whole shader step when Play has since dumped blocks the
     // cache cannot translate: those must be drained by a shaders run, never skipped.
@@ -785,6 +794,34 @@ fn ngx_link_ready() -> bool {
     )
 }
 
+/// The provider payload that XB1 and XBX stage before lift: a loose bdat RomFS override and at
+/// least one ExeFS IPS under `mods/UNBURGER`. The lift step consumes it; `m3_state.json` is written
+/// later by the shared ExeFS patcher.
+fn staged_translation_payload_complete(install_root: &Path) -> bool {
+    let payload = install_root.join("mods").join("UNBURGER");
+    let bdat = fs::read_dir(payload.join("romfs").join("ub"))
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bdat"))
+            })
+        })
+        .unwrap_or(false);
+    let ips = fs::read_dir(payload.join("exefs"))
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("ips"))
+            })
+        })
+        .unwrap_or(false);
+    bdat && ips
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_artifact_complete(
     install_root: &Path,
@@ -801,6 +838,9 @@ fn step_artifact_complete(
     current_xb1_identity: Option<
         &crate::setup::native_build::LinkIdentityState<crate::setup::xb1::Xb1LinkIdentity>,
     >,
+    current_xcx_identity: Option<
+        &crate::setup::native_build::LinkIdentityState<crate::setup::xcx::XcxLinkIdentity>,
+    >,
 ) -> bool {
     match id {
         "doctor" => true,
@@ -814,11 +854,18 @@ fn step_artifact_complete(
             .join("runtime-gfx")
             .is_dir(),
         "ingest" => ingest_complete(install_root, game),
-        "translation" => install_root
-            .join("build")
-            .join("exefs-patched")
-            .join("m3_state.json")
-            .is_file(),
+        "translation" => match game {
+            // XB1 and XBX stage the provider payload first; the lift step applies the IPS and
+            // writes the patch state. Their translation evidence is the staged payload.
+            crate::game::GameKind::Xc1 | crate::game::GameKind::Xcx => {
+                staged_translation_payload_complete(install_root)
+            }
+            _ => install_root
+                .join("build")
+                .join("exefs-patched")
+                .join("m3_state.json")
+                .is_file(),
+        },
         // XB3 keeps its reuse evidence in the launcher-owned `build/lift-state.json` (the Switch 2
         // import never writes a Windows manifest), and its native artifacts are `xc3_boot` +
         // `build/native/install-manifest.json`. The XB2 target keeps the shared rules unchanged.
@@ -846,6 +893,14 @@ fn step_artifact_complete(
             crate::game::GameKind::Xc1 => match build_target {
                 crate::runtime::BuildTarget::LinuxGnu => {
                     crate::setup::xb1::xb1_patched_exefs_complete(install_root)
+                }
+                crate::runtime::BuildTarget::WindowsGnu => false,
+            },
+            // XBX also lifts inside its native build script; the same staging-ExeFS evidence is
+            // the lift row artifact.
+            crate::game::GameKind::Xcx => match build_target {
+                crate::runtime::BuildTarget::LinuxGnu => {
+                    crate::setup::xcx::xcx_patched_exefs_complete(install_root)
                 }
                 crate::runtime::BuildTarget::WindowsGnu => false,
             },
@@ -904,6 +959,23 @@ fn step_artifact_complete(
                         install_root,
                         &crate::setup::native_build::LinkIdentityState::Unavailable(
                             "the caller did not recompute the XB1 link identity".into(),
+                        ),
+                    ),
+                }
+            }
+            (crate::runtime::BuildTarget::LinuxGnu, crate::game::GameKind::Xcx) => {
+                // The XBX executable is reusable only while the lift still matches the patched
+                // ExeFS the build script consumed and the boot/adapter closure still hashes to
+                // the recorded value.
+                match current_xcx_identity {
+                    Some(state) => {
+                        ngx_link_ready()
+                            && crate::setup::xcx::xcx_native_link_reusable_with(install_root, state)
+                    }
+                    None => crate::setup::xcx::xcx_native_link_reusable_with(
+                        install_root,
+                        &crate::setup::native_build::LinkIdentityState::Unavailable(
+                            "the caller did not recompute the XBX link identity".into(),
                         ),
                     ),
                 }
@@ -969,6 +1041,26 @@ fn step_artifact_complete(
                         ),
                     }
             }
+            // XBX has the same shape as XB1: the planner owns the boot environment, so `done` is
+            // `nxrt.ini` plus a ready `xcx_boot` and native manifest.
+            crate::game::GameKind::Xcx => {
+                install_root.join("nxrt.ini").is_file()
+                    && match current_xcx_identity {
+                        Some(state) => {
+                            ngx_link_ready()
+                                && crate::setup::xcx::xcx_native_link_reusable_with(
+                                    install_root,
+                                    state,
+                                )
+                        }
+                        None => crate::setup::xcx::xcx_native_link_reusable_with(
+                            install_root,
+                            &crate::setup::native_build::LinkIdentityState::Unavailable(
+                                "the caller did not recompute the XBX link identity".into(),
+                            ),
+                        ),
+                    }
+            }
         },
         _ => false,
     }
@@ -995,6 +1087,7 @@ fn missing_mandatory_artifact(
             xb3_current_identity(options).as_ref(),
             xb2_current_identity(options).as_ref(),
             xb1_current_identity(options).as_ref(),
+            xcx_current_identity(options).as_ref(),
         ) {
             continue;
         }
@@ -1059,6 +1152,8 @@ pub(crate) fn ingest_complete(install_root: &Path, game: crate::game::GameKind) 
         // XB1 carries the game RomFS on program index 0, which the import extracts to `romfs/`.
         // There is no `bf1.ard` fact, so the module set plus a non-empty RomFS root is the gate.
         crate::game::GameKind::Xc1 => crate::setup::xb1::xb1_ingest_complete(install_root),
+        // XBX proves the RomFS with `sts.ard`; the import links the dump at the install root.
+        crate::game::GameKind::Xcx => crate::setup::xcx::xcx_ingest_complete(install_root),
     }
 }
 
@@ -1413,6 +1508,11 @@ impl SetupOrchestrator<'_> {
         } else {
             None
         };
+        let current_xcx_identity = if options.resume {
+            xcx_current_identity(options)
+        } else {
+            None
+        };
         let completed = if options.resume {
             resume_completed_steps(
                 request,
@@ -1423,6 +1523,7 @@ impl SetupOrchestrator<'_> {
                 current_xb3_identity.as_ref(),
                 current_xb2_identity.as_ref(),
                 current_xb1_identity.as_ref(),
+                current_xcx_identity.as_ref(),
             )
         } else {
             BTreeSet::new()
@@ -1475,6 +1576,7 @@ impl SetupOrchestrator<'_> {
                     current_xb3_identity.as_ref(),
                     current_xb2_identity.as_ref(),
                     current_xb1_identity.as_ref(),
+                    current_xcx_identity.as_ref(),
                 ) {
                     steps[index].state = StepRunState::Skipped;
                     steps[index].detail = "already complete; reused without running".into();
@@ -1608,6 +1710,14 @@ impl SetupOrchestrator<'_> {
                 // is valid evidence for Xenoblade 1 Definitive Edition. `link` and `shaders` fall
                 // through to the shared native steps, which take the XB1 branch themselves.
                 self.run_native_xb1_step(id, &effective, cancel, &mut log, &mut tracker)
+            } else if options.game == crate::game::GameKind::Xcx
+                && matches!(id, "ingest" | "lift" | "done")
+            {
+                // XBX has its own ingest check, ExeFS staging and finalisation: the pinned XC2
+                // engine knows `bf2.ard`, the XC2 lifter and a Windows `launch.env`, none of which
+                // is valid evidence for Xenoblade X. `link` and `shaders` fall
+                // through to the shared native steps, which take the XBX branch themselves.
+                self.run_native_xcx_step(id, &effective, cancel, &mut log, &mut tracker)
             } else if id == "link" {
                 self.run_link(&effective, options, cancel, &mut log, &mut tracker)
             } else if id == "shaders"
@@ -2214,10 +2324,14 @@ impl SetupOrchestrator<'_> {
             log_path: setup_log_path(&request.install_root),
         })?;
         if options.resume && hook.is_prepared(request) {
-            if options.game == crate::game::GameKind::Xc1 {
+            if matches!(
+                options.game,
+                crate::game::GameKind::Xc1 | crate::game::GameKind::Xcx
+            ) {
                 let _ = writeln!(
                     log,
-                    "translation: the XB1 DE RomFS override and IPS are already staged; prepare_before_lift not repeated"
+                    "translation: the {} RomFS override and IPS are already staged; prepare_before_lift not repeated",
+                    options.game.label()
                 );
                 return Ok("already staged (mods/UNBURGER is complete)".into());
             }
@@ -2243,43 +2357,30 @@ impl SetupOrchestrator<'_> {
                 detail,
                 log_path: setup_log_path(&request.install_root),
             })?;
-        // XB1's provider stages the IPS under `mods/`; the lift step applies it to
+        // XB1 and XBX providers stage the IPS under `mods/`; the lift step applies it to
         // `build/exefs-patched`. The provider payload is the evidence that the translation step
-        // did real work.
-        if options.game == crate::game::GameKind::Xc1 {
+        // did real work; `m3_state.json` does not exist until that lift staging step runs.
+        if matches!(
+            options.game,
+            crate::game::GameKind::Xc1 | crate::game::GameKind::Xcx
+        ) {
             let payload = request.install_root.join("mods").join("UNBURGER");
-            let bdat = fs::read_dir(payload.join("romfs").join("ub"))
-                .map(|entries| {
-                    entries.flatten().any(|entry| {
-                        entry
-                            .path()
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("bdat"))
-                    })
-                })
-                .unwrap_or(false);
-            let ips = fs::read_dir(payload.join("exefs"))
-                .map(|entries| {
-                    entries.flatten().any(|entry| {
-                        entry
-                            .path()
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("ips"))
-                    })
-                })
-                .unwrap_or(false);
-            if !bdat || !ips {
+            if !staged_translation_payload_complete(&request.install_root) {
                 return Err(SetupError {
                     step: "translation",
                     reason: SetupFailure::ProcessFailed,
                     detail: format!(
-                        "the XB1 DE provider returned success but {} has no bdat RomFS override and IPS",
+                        "the {} provider returned success but {} has no bdat RomFS override and IPS",
+                        options.game.label(),
                         payload.display()
                     ),
                     log_path: setup_log_path(&request.install_root),
                 });
             }
-            return Ok("staged the XB1 DE RomFS override and IPS in mods/UNBURGER".into());
+            return Ok(format!(
+                "staged the {} RomFS override and IPS in mods/UNBURGER",
+                options.game.label()
+            ));
         }
         let patched = request
             .install_root
@@ -2467,6 +2568,7 @@ impl SetupOrchestrator<'_> {
         let game = options.game;
         let xb3 = game == crate::game::GameKind::Xc3;
         let xb1 = game == crate::game::GameKind::Xc1;
+        let xcx = game == crate::game::GameKind::Xcx;
         // The resolved script is re-read from the capability below; only the probe matters here.
         let (_script, capability) = if xb3 {
             let explicit = options
@@ -2487,6 +2589,18 @@ impl SetupOrchestrator<'_> {
                 .or_else(|| std::env::var_os("XC1_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
             let script = crate::setup::xb1::resolve_xb1_build_script(explicit.as_deref(), None);
             let capability = crate::setup::xb1::probe_xb1_native_build(
+                self.native.host_is_linux,
+                &request.install_root,
+                script.as_deref(),
+            );
+            (script, capability)
+        } else if xcx {
+            let explicit = options
+                .native_build_script
+                .clone()
+                .or_else(|| std::env::var_os("XCX_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
+            let script = crate::setup::xcx::resolve_xcx_build_script(explicit.as_deref(), None);
+            let capability = crate::setup::xcx::probe_xcx_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
                 script.as_deref(),
@@ -2525,7 +2639,11 @@ impl SetupOrchestrator<'_> {
         // manifest writer would otherwise reject the brand-new executable after the build already
         // ran. XB3 lifts inside its own link script, so a missing/stale lift is not a reason to
         // refuse the step there.
-        if !xb3 && !xb1 && !crate::setup::native_build::native_lift_current(&request.install_root) {
+        if !xb3
+            && !xb1
+            && !xcx
+            && !crate::setup::native_build::native_lift_current(&request.install_root)
+        {
             let stale =
                 crate::setup::native_build::native_lift_stale_modules(&request.install_root);
             let detail = if stale.is_empty() {
@@ -2556,6 +2674,8 @@ impl SetupOrchestrator<'_> {
             crate::setup::xb3::xb3_native_build_command(&script, &request.install_root)
         } else if xb1 {
             crate::setup::xb1::xb1_native_build_command(&script, &request.install_root)
+        } else if xcx {
+            crate::setup::xcx::xcx_native_build_command(&script, &request.install_root)
         } else {
             crate::setup::native_build::native_build_command(&script, &request.install_root)
         };
@@ -2574,6 +2694,8 @@ impl SetupOrchestrator<'_> {
             crate::setup::xb3::XB3_EXECUTABLE
         } else if xb1 {
             crate::setup::xb1::XB1_EXECUTABLE
+        } else if xcx {
+            crate::setup::xcx::XCX_EXECUTABLE
         } else {
             crate::setup::native_build::NATIVE_EXECUTABLE
         };
@@ -2592,6 +2714,8 @@ impl SetupOrchestrator<'_> {
             xb3_build_roots(&script, options)
         } else if xb1 {
             xb1_build_roots(&script, options)
+        } else if xcx {
+            xcx_build_roots(&script, options)
         } else {
             native_build_roots(&script, options)
         }
@@ -2604,6 +2728,12 @@ impl SetupOrchestrator<'_> {
             )
         } else if xb1 {
             crate::setup::xb1::write_xb1_native_manifest(
+                &request.install_root,
+                &runtime_native,
+                &upstream,
+            )
+        } else if xcx {
+            crate::setup::xcx::write_xcx_native_manifest(
                 &request.install_root,
                 &runtime_native,
                 &upstream,
@@ -4029,12 +4159,23 @@ impl SetupOrchestrator<'_> {
             // `--exefs exefs` boot opens. The XB3 boot takes the absolute `build/exefs-patched`
             // directory instead, so it needs no link repair; creating them would be harmless but
             // the command must not depend on them.
-            if options.game != crate::game::GameKind::Xc3 {
+            if !matches!(
+                options.game,
+                crate::game::GameKind::Xc3 | crate::game::GameKind::Xcx
+            ) {
                 crate::backend::native_linux::ensure_native_exefs_links(&exefs, &work)
                     .map_err(|detail| fail(SetupFailure::Io, detail))?;
             }
             let prefill = if options.game == crate::game::GameKind::Xc3 {
                 crate::setup::archive_shaders::xb3_native_run_command(
+                    &request.install_root,
+                    &exe,
+                    &prefill_log,
+                    true,
+                    false,
+                )
+            } else if options.game == crate::game::GameKind::Xcx {
+                crate::setup::xcx::xcx_native_run_command(
                     &request.install_root,
                     &exe,
                     &prefill_log,
@@ -4058,6 +4199,29 @@ impl SetupOrchestrator<'_> {
             let mut seen = 0usize;
             let mut log_position = 0u64;
             let mut last_activity = started;
+            // XBX appends a pipeline key for every draw state it reaches. Keep the bounded pass
+            // alive while that file grows: the offline preparation uses those keys to precompile
+            // before Play, so an early settle would leave the menu and loading states to the first
+            // session. The pass still stops at 120 s and after 6 s without new work.
+            let key_file = (options.game == crate::game::GameKind::Xcx).then(|| {
+                crate::setup::prepare_signature::prepare_paths(options.game, &request.install_root)
+                    .0
+            });
+            let mut key_bytes = key_file
+                .as_ref()
+                .and_then(|path| fs::metadata(path).ok())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            let mut keys_grew = false;
+            // XBX reaches its loading and title screens after the boot draw. The reference run
+            // requested 3,248 shaders in 90 s without input, while a 12 s pass requested 2,106.
+            // Keep the first pass alive long enough to record the states behind those screens; the
+            // 120 s bound and the 6 s quiet rule still end it earlier or later.
+            let minimum = if options.game == crate::game::GameKind::Xcx {
+                Duration::from_secs(45)
+            } else {
+                Duration::from_secs(12)
+            };
             let mut settle = || {
                 let blocks =
                     crate::setup::archive_shaders::count_missing_blocks(&shader_layout.missing);
@@ -4071,8 +4235,18 @@ impl SetupOrchestrator<'_> {
                     ds_lines += ds;
                     last_activity = Instant::now();
                 }
-                (seen > 0 || ds_lines > 0)
-                    && started.elapsed() >= Duration::from_secs(12)
+                if let Some(path) = key_file.as_ref() {
+                    let bytes = fs::metadata(path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(key_bytes);
+                    if bytes != key_bytes {
+                        key_bytes = bytes;
+                        keys_grew = true;
+                        last_activity = Instant::now();
+                    }
+                }
+                (seen > 0 || ds_lines > 0 || keys_grew)
+                    && started.elapsed() >= minimum
                     && last_activity.elapsed() >= Duration::from_secs(6)
             };
             let run = self.runner.run_bounded(
@@ -4101,6 +4275,19 @@ impl SetupOrchestrator<'_> {
                     ))
                 }
             };
+            if let Some(path) = key_file.as_ref() {
+                let _ = writeln!(
+                    log,
+                    "prefill: pipeline key file {} ({} bytes{})",
+                    path.display(),
+                    key_bytes,
+                    if keys_grew {
+                        ", grew during the pass"
+                    } else {
+                        ""
+                    }
+                );
+            }
             let block_files =
                 crate::setup::archive_shaders::count_missing_blocks(&shader_layout.missing);
             blocks = crate::setup::archive_shaders::compact_missing(&shader_layout.missing)
@@ -4454,6 +4641,13 @@ impl SetupOrchestrator<'_> {
                         &prepare_log,
                         forced,
                     )
+                } else if options.game == crate::game::GameKind::Xcx {
+                    crate::setup::xcx::xcx_prepare_command(
+                        &request.install_root,
+                        &exe,
+                        &prepare_log,
+                        forced,
+                    )
                 } else {
                     crate::setup::archive_shaders::native_prepare_command(
                         &request.install_root,
@@ -4770,6 +4964,180 @@ impl SetupOrchestrator<'_> {
         Err(fail(
             SetupFailure::ProcessFailed,
             format!("XB1 DE has no step implementation for `{id}`"),
+        ))
+    }
+
+    /// XBX's ingest, staging and finalisation. It proves the profile's four ExeFS modules,
+    /// `main` Build ID and `sts.ard`, exposes them at the install root, stages the ExeFS the
+    /// native build script reads, and verifies the native link one last time.
+    fn run_native_xcx_step(
+        &self,
+        id: &'static str,
+        request: &SetupRequest,
+        cancel: &CancelToken,
+        log: &mut dyn Write,
+        tracker: &mut ProgressTracker,
+    ) -> Result<String, SetupError> {
+        if cancel.is_cancelled() {
+            return Err(interrupted(
+                id,
+                &request.install_root,
+                "cancelled before the XBX step",
+            ));
+        }
+        if id == "ingest" {
+            if ingest_complete(&request.install_root, crate::game::GameKind::Xcx) {
+                let _ = writeln!(
+                    log,
+                    "XBX ingest: the install root already exposes the ExeFS and RomFS"
+                );
+                return Ok("XBX input is present: ExeFS modules and romfs/sts.ard".into());
+            }
+            let _ = writeln!(
+                log,
+                "XBX ingest: resolving the ExeFS and RomFS from the imported dump"
+            );
+            let report = crate::setup::xcx::xcx_ingest(&request.install_root, &request.input)
+                .map_err(|detail| SetupError {
+                    step: "ingest",
+                    reason: SetupFailure::DumpInvalid,
+                    detail,
+                    log_path: setup_log_path(&request.install_root),
+                })?;
+            let _ = writeln!(
+                log,
+                "XBX ingest: exefs source {}, romfs source {}; links created: {}",
+                report.exefs_source.display(),
+                report.romfs_source.display(),
+                if report.created.is_empty() {
+                    "none (already present)".to_string()
+                } else {
+                    report.created.join(", ")
+                }
+            );
+            return Ok(format!(
+                "XBX ingest: {} and {} exposed at the install root (no copy, no re-extraction)",
+                report.exefs_source.display(),
+                report.romfs_source.display()
+            ));
+        }
+        let fail = |reason: SetupFailure, detail: String| SetupError {
+            step: id,
+            reason,
+            detail,
+            log_path: setup_log_path(&request.install_root),
+        };
+
+        if id == "lift" {
+            if let Some(path) = crate::setup::xcx::ensure_xcx_nxrt_ini(&request.install_root)
+                .map_err(|detail| fail(SetupFailure::Io, detail))?
+            {
+                let _ = writeln!(log, "XBX lift: wrote {}", path.display());
+            }
+            let paths = crate::setup::xcx::XcxPaths::new(&request.install_root);
+            let translation_enabled =
+                crate::mods::state::read_mods_state(&paths.ini).enabled("UNBURGER");
+            if crate::setup::xcx::xcx_patch_present(&paths.mods) && translation_enabled {
+                let command = crate::setup::xcx::xcx_staging_command(
+                    &request.python,
+                    &request.payload_root,
+                    &request.install_root,
+                )
+                .ok_or_else(|| {
+                    fail(
+                        SetupFailure::ManifestMismatch,
+                        format!(
+                            "ExeFS patches are staged under {} but the payload {} has no tools/mods/exefs_patch.py; the staged translation cannot be applied",
+                            paths.mods.display(),
+                            request.payload_root.display()
+                        ),
+                    )
+                })?;
+                let _ = writeln!(log, "XBX lift: staging {}", paths.patched_exefs.display());
+                let output = self.run_command("lift", &command, cancel, log, tracker)?;
+                if output.status != 0 {
+                    return Err(process_error(
+                        "lift",
+                        &request.install_root,
+                        &output,
+                        SetupFailure::ProcessFailed,
+                        "applying the staged ExeFS patches failed",
+                    ));
+                }
+                let active = fs::read_to_string(paths.patched_exefs.join("m3_state.json"))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .and_then(|value| value.get("active").and_then(serde_json::Value::as_bool))
+                    .unwrap_or(false);
+                if !active {
+                    return Err(fail(
+                        SetupFailure::ManifestMismatch,
+                        "ExeFS patches are staged under mods/ but none matched this ExeFS build; the translation cannot be applied and Setup will not link vanilla bytes silently"
+                            .into(),
+                    ));
+                }
+            } else {
+                crate::setup::xcx::stage_xcx_vanilla_exefs(&request.install_root)
+                    .map_err(|detail| fail(SetupFailure::Io, detail))?;
+                let _ = writeln!(
+                    log,
+                    "XBX lift: {} the vanilla modules to {}",
+                    if crate::setup::xcx::xcx_patch_present(&paths.mods) {
+                        "UNBURGER is installed but disabled; copied"
+                    } else {
+                        "no ExeFS patch is staged; copied"
+                    },
+                    paths.patched_exefs.display()
+                );
+            }
+            if !crate::setup::xcx::xcx_patched_exefs_complete(&request.install_root) {
+                return Err(fail(
+                    SetupFailure::IncompleteLift,
+                    format!(
+                        "{} is missing one or more modules or m3_state.json after staging",
+                        paths.patched_exefs.display()
+                    ),
+                ));
+            }
+            let _ = writeln!(
+                log,
+                "XBX lift: the staged ExeFS is the lift input; build_native_boot.sh lifts it during the link"
+            );
+            return Ok("XBX lift inputs staged (build/exefs-patched)".into());
+        }
+
+        if id == "done" {
+            if let Some(path) = crate::setup::xcx::ensure_xcx_nxrt_ini(&request.install_root)
+                .map_err(|detail| fail(SetupFailure::Io, detail))?
+            {
+                let _ = writeln!(log, "XBX done: wrote {}", path.display());
+            }
+            if !crate::setup::xcx::xcx_native_ready(&request.install_root) {
+                return Err(fail(
+                    SetupFailure::ManifestMismatch,
+                    format!(
+                        "{} is missing or does not match its native manifest; finish the native link",
+                        crate::setup::xcx::XCX_EXECUTABLE
+                    ),
+                ));
+            }
+            if !crate::setup::xcx::xcx_lift_current(&request.install_root) {
+                return Err(fail(
+                    SetupFailure::IncompleteLift,
+                    "the recorded XBX lift no longer describes the staged ExeFS and sites; run the link again".into(),
+                ));
+            }
+            return Ok(format!(
+                "XBX native install complete: {} verified against {}",
+                crate::setup::xcx::XCX_EXECUTABLE,
+                crate::setup::xcx::XCX_NATIVE_MANIFEST_REL
+            ));
+        }
+
+        let _ = writeln!(log, "XBX {id}: no runtime adapter handles this step");
+        Err(fail(
+            SetupFailure::ProcessFailed,
+            format!("XBX has no step implementation for `{id}`"),
         ))
     }
 
@@ -5639,6 +6007,90 @@ fn xb1_current_identity(
     ))
 }
 
+fn xcx_build_roots(script: &Path, options: &SetupRunOptions) -> Result<(PathBuf, PathBuf), String> {
+    let runtime_native = match options.native_runtime_root.clone() {
+        Some(path) => path,
+        None => script
+            .ancestors()
+            .find(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("runtime-native"))
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                format!(
+                    "could not derive the runtime-native root from the build script {}",
+                    script.display()
+                )
+            })?,
+    };
+    runtime_native.parent().ok_or_else(|| {
+        format!(
+            "{} has no parent repository root; pass native_runtime_root/native_upstream_root explicitly",
+            runtime_native.display()
+        )
+    })?;
+    // XBX uses the same Nintendo SDK audio/Opus shims as the other Switch 2 titles, which the
+    // shared runtime vendors under the XC3 source tree.
+    let upstream = options
+        .native_upstream_root
+        .clone()
+        .unwrap_or_else(|| runtime_native.join("vendor").join("xc3"));
+    Ok((runtime_native, upstream))
+}
+
+/// Recompute the XBX link identity so resume can reject an `xcx_boot` whose boot sources, game
+/// identity or shared runtime archives changed after the last link. Same tri-state rule as
+/// [`xb3_current_identity`]: a source-backed install whose identity cannot be recomputed is
+/// [`LinkIdentityState::Invalid`], never silently reused.
+fn xcx_current_identity(
+    options: &SetupRunOptions,
+) -> Option<crate::setup::native_build::LinkIdentityState<crate::setup::xcx::XcxLinkIdentity>> {
+    if options.game != crate::game::GameKind::Xcx
+        || options.build_target != crate::runtime::BuildTarget::LinuxGnu
+    {
+        return None;
+    }
+    let explicit = options
+        .native_build_script
+        .clone()
+        .or_else(|| std::env::var_os("XCX_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
+    if let Some(path) = explicit.as_ref() {
+        if !path.is_file() {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                format!(
+                    "the configured XBX native build script {} does not exist; the executable cannot be proven current",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let Some(script) = crate::setup::xcx::resolve_xcx_build_script(explicit.as_deref(), None)
+    else {
+        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+            "no XBX native build script: a packaged deploy has no sources to recompute the link identity from"
+                .into(),
+        ));
+    };
+    let (runtime_native, upstream) = match xcx_build_roots(&script, options) {
+        Ok(roots) => roots,
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
+    };
+    if !runtime_native.is_dir() || !upstream.is_dir() {
+        return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+            format!(
+                "the XBX sources needed to prove the native link are missing ({} or {})",
+                runtime_native.display(),
+                upstream.display()
+            ),
+        ));
+    }
+    Some(crate::setup::native_build::LinkIdentityState::Current(
+        crate::setup::xcx::XcxLinkIdentity::compute(&runtime_native, &upstream),
+    ))
+}
+
 fn interrupted(step: &'static str, install_root: &Path, detail: &str) -> SetupError {
     SetupError {
         step,
@@ -6003,6 +6455,332 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         assert!(!venv_for(SetupMode::Checkout, true));
         assert!(!venv_for(SetupMode::Package, false));
         assert!(!venv_for(SetupMode::Checkout, false));
+    }
+
+    struct StagingHook {
+        prepared: bool,
+        bdat: bool,
+        ips: bool,
+        calls: AtomicU64,
+    }
+
+    impl StagingHook {
+        fn new(prepared: bool) -> Self {
+            Self {
+                prepared,
+                bdat: true,
+                ips: true,
+                calls: AtomicU64::new(0),
+            }
+        }
+    }
+
+    impl TranslationHook for StagingHook {
+        fn is_prepared(&self, _request: &SetupRequest) -> bool {
+            self.prepared
+        }
+
+        fn prepare_before_lift(
+            &self,
+            request: &SetupRequest,
+            log: &mut dyn Write,
+        ) -> Result<(), String> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let _ = writeln!(log, "hook: staged provider payload");
+            stage_provider_payload(&request.install_root, self.bdat, self.ips);
+            Ok(())
+        }
+    }
+
+    /// The XB1/XBX provider staging shape: a loose bdat RomFS override and an ExeFS IPS under
+    /// `mods/UNBURGER`. `m3_state.json` is not part of this stage.
+    fn stage_provider_payload(install_root: &Path, bdat: bool, ips: bool) {
+        let payload = install_root.join("mods").join("UNBURGER");
+        if bdat {
+            fs::create_dir_all(payload.join("romfs").join("ub")).unwrap();
+            fs::write(payload.join("romfs").join("ub").join("a_ms.bdat"), b"BDAT").unwrap();
+        }
+        if ips {
+            fs::create_dir_all(payload.join("exefs")).unwrap();
+            fs::write(
+                payload
+                    .join("exefs")
+                    .join("CECD404955035A51747C746CFA652E10D3EBBBB2.ips"),
+                b"PATCH\0\0\x10\0\x02\xaa\xbbEOF",
+            )
+            .unwrap();
+        }
+    }
+
+    fn translation_orchestrator<'a>(
+        runner: &'a FakeRunner,
+        native: &'a NativeLinuxSetup,
+        hook: &'a dyn TranslationHook,
+    ) -> SetupOrchestrator<'a> {
+        SetupOrchestrator {
+            runner,
+            native: native.clone(),
+            translation: Some(hook),
+            observer: None,
+            bootstrap_http: None,
+        }
+    }
+
+    #[test]
+    fn xcx_translation_succeeds_with_the_staged_provider_payload_and_no_patch_state() {
+        let root = TempDir::new("xcx-translation-stage");
+        let request = request(&root.0);
+        let mut opts = options(true);
+        opts.game = crate::game::GameKind::Xcx;
+        let hook = StagingHook::new(false);
+        let runner = FakeRunner::ok();
+        let native = NativeLinuxSetup {
+            zig: None,
+            host_is_linux: true,
+            search_path: false,
+        };
+        let orch = translation_orchestrator(&runner, &native, &hook);
+        let mut log = Vec::new();
+        let detail = orch
+            .run_translation(&request, &opts, &CancelToken::new(), &mut log)
+            .expect("XBX translation stage");
+        assert!(detail.contains("staged the XBX"), "{detail}");
+        assert_eq!(hook.calls.load(Ordering::Relaxed), 1);
+        assert!(staged_translation_payload_complete(&root.0));
+        assert!(!root
+            .0
+            .join("build")
+            .join("exefs-patched")
+            .join("m3_state.json")
+            .exists());
+    }
+
+    #[test]
+    fn xcx_translation_rejects_a_provider_payload_without_an_ips() {
+        let root = TempDir::new("xcx-translation-no-ips");
+        let request = request(&root.0);
+        let mut opts = options(true);
+        opts.game = crate::game::GameKind::Xcx;
+        let hook = StagingHook {
+            prepared: false,
+            bdat: true,
+            ips: false,
+            calls: AtomicU64::new(0),
+        };
+        let runner = FakeRunner::ok();
+        let native = NativeLinuxSetup {
+            zig: None,
+            host_is_linux: true,
+            search_path: false,
+        };
+        let orch = translation_orchestrator(&runner, &native, &hook);
+        let mut log = Vec::new();
+        let error = orch
+            .run_translation(&request, &opts, &CancelToken::new(), &mut log)
+            .expect_err("missing IPS");
+        assert_eq!(error.step, "translation");
+        assert!(error.detail.contains("no bdat RomFS override and IPS"));
+    }
+
+    #[test]
+    fn resume_skips_an_already_staged_xcx_translation() {
+        let root = TempDir::new("xcx-translation-resume");
+        stage_provider_payload(&root.0, true, true);
+        let request = request(&root.0);
+        let mut opts = options(true);
+        opts.game = crate::game::GameKind::Xcx;
+        opts.resume = true;
+        let hook = StagingHook::new(true);
+        let runner = FakeRunner::ok();
+        let native = NativeLinuxSetup {
+            zig: None,
+            host_is_linux: true,
+            search_path: false,
+        };
+        let orch = translation_orchestrator(&runner, &native, &hook);
+        let mut log = Vec::new();
+        let detail = orch
+            .run_translation(&request, &opts, &CancelToken::new(), &mut log)
+            .expect("resume");
+        assert!(detail.contains("already staged"), "{detail}");
+        assert_eq!(hook.calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_xb1_and_xcx_translation_gate_uses_the_staged_payload() {
+        let root = TempDir::new("translation-payload-gate");
+        stage_provider_payload(&root.0, true, true);
+        assert!(step_artifact_complete(
+            &root.0,
+            &root.0,
+            "translation",
+            crate::runtime::BuildTarget::LinuxGnu,
+            crate::game::GameKind::Xcx,
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(step_artifact_complete(
+            &root.0,
+            &root.0,
+            "translation",
+            crate::runtime::BuildTarget::LinuxGnu,
+            crate::game::GameKind::Xc1,
+            None,
+            None,
+            None,
+            None,
+        ));
+        fs::remove_file(
+            root.0
+                .join("mods/UNBURGER/exefs/CECD404955035A51747C746CFA652E10D3EBBBB2.ips"),
+        )
+        .unwrap();
+        assert!(!step_artifact_complete(
+            &root.0,
+            &root.0,
+            "translation",
+            crate::runtime::BuildTarget::LinuxGnu,
+            crate::game::GameKind::Xcx,
+            None,
+            None,
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn xcx_original_mode_lift_stages_the_vanilla_exefs() {
+        let root = TempDir::new("xcx-original-lift");
+        let profile = crate::game::GameKind::Xcx.profile();
+        let exefs = root.0.join("exefs");
+        fs::create_dir_all(&exefs).unwrap();
+        for module in profile.modules {
+            let mut bytes = vec![0_u8; 0x60];
+            bytes[..4].copy_from_slice(b"NSO0");
+            let build_id = profile.module_build_id(module).unwrap();
+            let raw: Vec<u8> = (0..20)
+                .map(|index| u8::from_str_radix(&build_id[index * 2..index * 2 + 2], 16).unwrap())
+                .collect();
+            bytes[0x40..0x54].copy_from_slice(&raw);
+            fs::write(exefs.join(module), bytes).unwrap();
+        }
+        fs::create_dir_all(root.0.join("romfs")).unwrap();
+        fs::write(root.0.join("romfs").join("sts.ard"), b"archive").unwrap();
+        let request = request(&root.0);
+        let hook = Hook::new(false);
+        let runner = FakeRunner::ok();
+        let native = NativeLinuxSetup {
+            zig: None,
+            host_is_linux: true,
+            search_path: false,
+        };
+        let orch = translation_orchestrator(&runner, &native, &hook);
+        let mut log = Vec::new();
+        let mut tracker = ProgressTracker::default();
+        let detail = orch
+            .run_native_xcx_step(
+                "lift",
+                &request,
+                &CancelToken::new(),
+                &mut log,
+                &mut tracker,
+            )
+            .expect("original lift");
+        assert!(detail.contains("staged"), "{detail}");
+        let state = root
+            .0
+            .join("build")
+            .join("exefs-patched")
+            .join("m3_state.json");
+        assert!(state.is_file());
+        assert!(root.0.join("build/exefs-patched/main").is_file());
+    }
+
+    fn xcx_module_bytes(module: &str) -> Vec<u8> {
+        let profile = crate::game::GameKind::Xcx.profile();
+        let mut bytes = vec![0_u8; 0x60];
+        bytes[..4].copy_from_slice(b"NSO0");
+        let build_id = profile.module_build_id(module).unwrap();
+        let raw: Vec<u8> = (0..20)
+            .map(|index| u8::from_str_radix(&build_id[index * 2..index * 2 + 2], 16).unwrap())
+            .collect();
+        bytes[0x40..0x54].copy_from_slice(&raw);
+        bytes
+    }
+
+    #[test]
+    fn xcx_unburger_lift_applies_the_staged_ips_before_the_native_build() {
+        let root = TempDir::new("xcx-unburger-lift");
+        let exefs = root.0.join("exefs");
+        fs::create_dir_all(&exefs).unwrap();
+        for module in crate::game::GameKind::Xcx.profile().modules {
+            fs::write(exefs.join(module), xcx_module_bytes(module)).unwrap();
+        }
+        fs::create_dir_all(root.0.join("romfs")).unwrap();
+        fs::write(root.0.join("romfs").join("sts.ard"), b"archive").unwrap();
+        fs::create_dir_all(root.0.join("mods/UNBURGER/exefs")).unwrap();
+        fs::write(
+            root.0
+                .join("mods/UNBURGER/exefs/CECD404955035A51747C746CFA652E10D3EBBBB2.ips"),
+            b"PATCH\0\0\x10\0\x02\xaa\xbbEOF",
+        )
+        .unwrap();
+        let script = root.0.join("app/tools/mods/exefs_patch.py");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, b"# fixture patcher\n").unwrap();
+        fs::write(root.0.join("nxrt.ini"), b"[mods]\norder = UNBURGER\n").unwrap();
+
+        let patched = root.0.join("build/exefs-patched");
+        let runner = FakeRunner::new(move |command| {
+            if command
+                .args
+                .iter()
+                .any(|arg| arg.ends_with("exefs_patch.py"))
+            {
+                fs::create_dir_all(&patched).unwrap();
+                for module in crate::game::GameKind::Xcx.profile().modules {
+                    fs::write(patched.join(module), xcx_module_bytes(module)).unwrap();
+                }
+                fs::write(
+                    patched.join("m3_state.json"),
+                    br#"{"active":true,"modules":{},"applied":[{"name":"UNBURGER"}],"unmatched":[]}"#,
+                )
+                .unwrap();
+            }
+            Ok(CommandOutput {
+                status: 0,
+                stdout: "patched\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let request = request(&root.0);
+        let hook = Hook::new(false);
+        let native = NativeLinuxSetup {
+            zig: None,
+            host_is_linux: true,
+            search_path: false,
+        };
+        let orch = translation_orchestrator(&runner, &native, &hook);
+        let mut log = Vec::new();
+        let mut tracker = ProgressTracker::default();
+        let detail = orch
+            .run_native_xcx_step(
+                "lift",
+                &request,
+                &CancelToken::new(),
+                &mut log,
+                &mut tracker,
+            )
+            .expect("UNBURGER lift");
+        assert!(detail.contains("staged"), "{detail}");
+        assert!(runner.calls().iter().any(|command| command
+            .args
+            .iter()
+            .any(|arg| arg.ends_with("exefs_patch.py"))));
+        assert!(root.0.join("build/exefs-patched/m3_state.json").is_file());
+        assert!(root.0.join("build/exefs-patched/main").is_file());
     }
 
     #[test]
@@ -6541,6 +7319,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 None,
                 None,
                 None,
+                None,
             )
         };
         assert!(claimed().contains("shaders"));
@@ -6552,7 +7331,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             game,
             None,
             None,
-            None
+            None,
+            None,
         ));
 
         let missing = root.0.join("work/native/missing");
@@ -6578,7 +7358,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             game,
             None,
             None,
-            None
+            None,
+            None,
         ));
 
         fs::write(cache.join("9f.spv"), b"spv").unwrap();
@@ -7463,6 +8244,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             None,
             None,
             None,
+            None,
         );
         for step in ["ingest", "lift", "link", "shaders", "done"] {
             assert!(
@@ -7795,6 +8577,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 None,
                 None,
                 None,
+                None,
             )
         };
         assert!(lift_reusable(&request));
@@ -7873,7 +8656,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             crate::game::GameKind::Xc3,
             None,
             None,
-            None
+            None,
+            None,
         ));
         assert!(super::step_artifact_complete(
             &root.0,
@@ -7883,7 +8667,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             crate::game::GameKind::Xc3,
             None,
             None,
-            None
+            None,
+            None,
         ));
         assert!(!root.0.join("launch.env").exists());
 
@@ -7900,7 +8685,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     crate::game::GameKind::Xc3,
                     None,
                     None,
-                    None
+                    None,
+                    None,
                 ),
                 "`{id}` must reject a native link built from an older patched ExeFS"
             );
@@ -7977,7 +8763,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                         identity.clone()
                     )),
                     None,
-                    None
+                    None,
+                    None,
                 ),
                 "`{id}` must accept a link whose stub and closure match the current sources"
             );
@@ -7992,7 +8779,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                         stale_stub.clone()
                     )),
                     None,
-                    None
+                    None,
+                    None,
                 ),
                 "`{id}` must reject a link built before a play-defaults table change"
             );
@@ -8007,7 +8795,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                         stale_closure.clone()
                     )),
                     None,
-                    None
+                    None,
+                    None,
                 ),
                 "`{id}` must reject a link built before a runtime/boot-source change"
             );
@@ -8035,7 +8824,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 identity.clone()
             )),
             None,
-            None
+            None,
+            None,
         ));
     }
 
@@ -8079,6 +8869,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     id,
                     crate::runtime::BuildTarget::LinuxGnu,
                     game,
+                    None,
                     None,
                     None,
                     None,
@@ -8213,7 +9004,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     game,
                     None,
                     None,
-                    None
+                    None,
+                    None,
                 ),
                 "{game}: a complete translation must satisfy the step gate"
             );
@@ -8225,7 +9017,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     game,
                     None,
                     None,
-                    None
+                    None,
+                    None,
                 ),
                 "{game}: the next Setup reuses the translation instead of looping the prewarm"
             );
@@ -8311,7 +9104,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             game,
             None,
             None,
-            None
+            None,
+            None,
         ));
     }
 

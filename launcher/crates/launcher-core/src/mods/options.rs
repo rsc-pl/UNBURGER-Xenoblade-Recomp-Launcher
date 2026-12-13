@@ -12,8 +12,6 @@ use std::path::{Component, Path};
 
 use serde_json::Value;
 
-pub const SUPPORTED_GAME_VERSION: &str = "3.0.1";
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModMeta {
     pub name: String,
@@ -88,9 +86,17 @@ pub fn is_safe_layer_rel(raw: &str) -> bool {
     has_normal
 }
 
-pub fn game_version_matches(game: &str) -> bool {
+/// True when a `mod.json` `game` value describes the selected title's supported version. A
+/// caller without a title context cannot judge the value and does not flag a mismatch.
+pub fn game_version_matches(game: &str, supported: Option<&str>) -> bool {
     let game = game.trim();
-    game == SUPPORTED_GAME_VERSION || game == "*" || game.eq_ignore_ascii_case("any")
+    if game == "*" || game.eq_ignore_ascii_case("any") {
+        return true;
+    }
+    let Some(supported) = supported else {
+        return true;
+    };
+    game == supported.trim()
 }
 
 fn value_as_string(value: &Value) -> Option<String> {
@@ -111,10 +117,12 @@ fn spec_string(object: &serde_json::Map<String, Value>, key: &str) -> String {
         .to_string()
 }
 
-/// Parse `mod.json`. `saved_choices` is the mod's entry from `.mod_choices.json`.
+/// Parse `mod.json`. `saved_choices` is the mod's entry from `.mod_choices.json`; `supported`
+/// is the selected title's supported game version, or `None` when the caller has no title.
 pub fn parse_mod_json(
     mod_dir: &Path,
     saved_choices: Option<&BTreeMap<String, Value>>,
+    supported: Option<&str>,
 ) -> ParsedMod {
     let path = mod_dir.join(super::MOD_METADATA);
     if !path.is_file() {
@@ -152,7 +160,7 @@ pub fn parse_mod_json(
         author: spec_string(object, "author"),
         description: spec_string(object, "description"),
     };
-    let version_mismatch = !meta.game.is_empty() && !game_version_matches(&meta.game);
+    let version_mismatch = !meta.game.is_empty() && !game_version_matches(&meta.game, supported);
 
     let mut options = Vec::new();
     if let Some(raw_options) = object.get("options").and_then(Value::as_object) {

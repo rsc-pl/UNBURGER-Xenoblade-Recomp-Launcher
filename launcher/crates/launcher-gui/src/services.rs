@@ -18,6 +18,7 @@ use launcher_core::backend::proton::ProtonBackend;
 use launcher_core::backend::selection::{self, CompatSelection};
 use launcher_core::backend::xb1_native::Xb1NativeBackend;
 use launcher_core::backend::xb3_native::Xb3NativeBackend;
+use launcher_core::backend::xcx_native::XcxNativeBackend;
 use launcher_core::backend::{BackendId, ExecutionBackend, InstallKind, LaunchRequest};
 use launcher_core::config::install_config::{config_path as launcher_config_path, LauncherConfig};
 use launcher_core::config::PlatformSettings;
@@ -37,7 +38,7 @@ use launcher_unburger::{
 
 use crate::model::{
     ConfigView, InstallState, ProtonManagerView, TranslationView, Xb1InstalledView,
-    Xb3InstalledView,
+    Xb3InstalledView, XcxInstalledView,
 };
 
 /// Inert absolute path used while no installation is chosen. It cannot be the process working
@@ -338,6 +339,7 @@ impl GuiServices {
             GameKind::Xc3 => Arc::new(Xb3NativeBackend::new()),
             GameKind::Xc2 => Arc::new(NativeLinuxBackend::new()),
             GameKind::Xc1 => Arc::new(Xb1NativeBackend::new()),
+            GameKind::Xcx => Arc::new(XcxNativeBackend::new()),
         };
         let stored_mode = LauncherConfig::load(&launcher_config_path)
             .config
@@ -346,8 +348,8 @@ impl GuiServices {
             .ok()
             .and_then(|value| BackendId::parse(&value))
             .unwrap_or(stored_mode.backend);
-        // XB3 and XB1 have no Windows/Zig target. A command-line override must not point either at
-        // an XC2 executable.
+        // XB1, XB3 and XBX have no Windows/Zig target. A command-line override must not point any
+        // of them at an XC2 executable.
         let preferred_backend =
             if preferred_backend == BackendId::Proton && !selected_game.supports_proton() {
                 BackendId::NativeLinux
@@ -405,10 +407,10 @@ impl GuiServices {
         let releases = load_release_snapshot();
         let main_build_id =
             read_nso_build_id(&layout.shared.exefs.join("main")).unwrap_or_default();
-        // The compatibility facts are shown for both titles (the Build ID is the installed
-        // ExeFS one); the XB3 provider validates against `TARGET_BUILD_ID_40` itself.
+        // The compatibility facts name the selected title's own version and the installed ExeFS
+        // Build ID; the providers validate their own target Build ID separately.
         let compatibility = CompatibilityContext {
-            game_version: TARGET_GAME_VERSION.into(),
+            game_version: selected_game.profile().required_game_version().into(),
             main_build_id: main_build_id.clone(),
             patched_exefs_sha256: None,
         };
@@ -448,6 +450,19 @@ impl GuiServices {
                     required_language: installed.required_language,
                 });
                 TranslationView::for_xb1(installed, true)
+            }
+            // XBX uses its own provider and manifest with the same Switch 2 archive shape.
+            GameKind::Xcx => {
+                let manifest = launcher_unburger::xcx::read_manifest(
+                    &launcher_unburger::XcxPaths::new(&install_root).manifest,
+                );
+                let installed = manifest.installed.map(|installed| XcxInstalledView {
+                    version: installed.version,
+                    release_tag: installed.release_tag,
+                    enabled: installed.enabled,
+                    required_language: installed.required_language,
+                });
+                TranslationView::for_xcx(installed, true)
             }
         };
         let restart_launch = launcher_core::app_service::RestartLaunch::current_process(
@@ -631,27 +646,34 @@ pub struct UnburgerSetupHook {
     pub selection: crate::model::TranslationSelection,
     /// Install and activate the official English voice-subtitle JSON in the same Setup run.
     pub voice: bool,
-    /// Which provider drives the step. XB2, XB3 and XB1 share the "IPS before lift" contract but
-    /// not the package format, the Build ID or the patcher, so the hook never guesses.
+    /// Which provider drives the step. XB2, XB3, XB1 and XBX share the "IPS before lift" contract
+    /// but not the package format, the Build ID or the patcher, so the hook never guesses.
     pub game: launcher_core::game::GameKind,
 }
 
 impl TranslationHook for UnburgerSetupHook {
-    /// XB1's translation step stages the provider payload under `mods/`; the lift step is what
-    /// writes `build/exefs-patched`, so the resume evidence is the installed provider manifest.
-    /// Every other title keeps the upstream patch-state check.
+    /// XB1 and XBX stage the provider payload under `mods/`; their lift step is what writes
+    /// `build/exefs-patched`, so the resume evidence is the installed provider manifest. The
+    /// other titles keep the upstream patch-state check.
     fn is_prepared(&self, request: &SetupRequest) -> bool {
-        if self.game == launcher_core::game::GameKind::Xc1 {
-            let paths = launcher_unburger::Xb1Paths::new(request.install_root.clone());
-            let report = launcher_unburger::validate_xb1(&paths);
-            return report.installed_version.is_some() && report.problems.is_empty();
+        match self.game {
+            launcher_core::game::GameKind::Xc1 => {
+                let paths = launcher_unburger::Xb1Paths::new(request.install_root.clone());
+                let report = launcher_unburger::validate_xb1(&paths);
+                report.installed_version.is_some() && report.problems.is_empty()
+            }
+            launcher_core::game::GameKind::Xcx => {
+                let paths = launcher_unburger::XcxPaths::new(request.install_root.clone());
+                let report = launcher_unburger::validate_xcx(&paths);
+                report.installed_version.is_some() && report.problems.is_empty()
+            }
+            _ => request
+                .install_root
+                .join("build")
+                .join("exefs-patched")
+                .join("m3_state.json")
+                .is_file(),
         }
-        request
-            .install_root
-            .join("build")
-            .join("exefs-patched")
-            .join("m3_state.json")
-            .is_file()
     }
 
     fn prepare_before_lift(
@@ -669,6 +691,9 @@ impl TranslationHook for UnburgerSetupHook {
                 }
                 launcher_core::game::GameKind::Xc1 => {
                     install_xb1_translation(request, log, &self.selection)?
+                }
+                launcher_core::game::GameKind::Xcx => {
+                    install_xcx_translation(request, log, &self.selection)?
                 }
             }
         }
@@ -780,6 +805,61 @@ fn install_xb1_translation(
     let _ = writeln!(
         log,
         "translation: installed XB1 DE {} enabled={} language={} ips={:?}",
+        outcome.installed.version,
+        outcome.installed.enabled,
+        outcome.installed.required_language,
+        outcome.installed.ips.len()
+    );
+    Ok(())
+}
+
+/// The XBX half of the pre-lift step. The provider validates the archive against the ingested
+/// `main` Build ID, stages the RomFS override and IPS under `mods/UNBURGER` and selects the
+/// Japanese slot. The lift step then applies the IPS to the staging ExeFS before the native link.
+fn install_xcx_translation(
+    request: &SetupRequest,
+    log: &mut dyn std::io::Write,
+    selection: &crate::model::TranslationSelection,
+) -> Result<(), String> {
+    let paths = launcher_unburger::XcxPaths::new(request.install_root.clone());
+    let main = paths.exefs.join("main");
+    let build_id = read_nso_build_id(&main).ok_or_else(|| {
+        format!(
+            "UNBURGER needs the ingested XBX ExeFS main module; {} could not be read",
+            main.display()
+        )
+    })?;
+    let provider = launcher_unburger::XcxProvider::new(paths.clone());
+    let _ = writeln!(
+        log,
+        "translation: selecting XBX UNBURGER package ({}) for main Build ID {build_id}",
+        selection.label(),
+    );
+    let package = provider
+        .select(&selection.to_xcx_choice(), Some(&build_id))
+        .map_err(|error| format!("XBX UNBURGER selection failed: {error}"))?;
+    let _ = writeln!(
+        log,
+        "translation: selected {} ({} bytes, source {})",
+        package.path.display(),
+        package.validated.archive_bytes,
+        package.source
+    );
+    let outcome = provider
+        .install(&package, true)
+        .map_err(|error| format!("XBX UNBURGER install failed: {error}"))?;
+    if !outcome.installed.enabled {
+        return Err(
+            "XBX UNBURGER installed but is not enabled; refusing to continue with a vanilla ExeFS"
+                .into(),
+        );
+    }
+    for warning in &outcome.warnings {
+        let _ = writeln!(log, "translation: warning: {warning}");
+    }
+    let _ = writeln!(
+        log,
+        "translation: installed XBX {} enabled={} language={} ips={:?}",
         outcome.installed.version,
         outcome.installed.enabled,
         outcome.installed.required_language,

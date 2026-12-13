@@ -102,6 +102,16 @@ The XB3 target applies the diffs in `runtime-native/targets/xc3ns2/native/patche
 no line offset. A new upstream snapshot means regenerating a diff against it and re-running the
 affected test (`ctest -R xc2_nav_ui_language` for the XB2 overlay patch).
 
+The XBX target applies one correction to the installed `nxrecomp` package before it lifts:
+`runtime-native/targets/xcxns2/native/patches/nxrecomp-bounded-discovery.diff` (SHA-256
+`fcd671015d45c1ce230c226d932d96f5038ff5906993ddbe1abdfaab7ef96201`, against the v0.4.0
+`program.py` `6d4c0daecb07fb60af09fdb64c09bf56a65a6f6d29057fda7c6d56fa416e1663`, result
+`0c878889db8d0788bb8f7054aad98dcfbdaa51deb4bbb5ef1caf4f94be03afff`). It makes discovery end a
+found entry at the next known entry and rescan an entry whose end shrank, so one large gap without
+unwind data is not lifted into every branch target. `patch_nxrecomp.py` verifies the source, patch
+and result hashes, applies the correction to the installed package only, and writes a small marker
+beside it.
+
 ## Build interfaces
 
 The shared runtime is a CMake project:
@@ -122,8 +132,8 @@ cmake --build "$TASK_ROOT/xc2-native-build"
 | `NXRT_TEST_GAME` | empty | module id used to run the tests |
 | `NXRT_BUILD_LIFT_TESTS` | `ON` | lift test programs with `nxrecomp` and run them with CTest |
 
-A bare runtime build stays game-independent. The shipped title adapters are `xc2ns2` and
-`xc3ns2`. The native ELF link is driven by
+A bare runtime build stays game-independent. The shipped title adapters are `xc2ns2`, `xc3ns2`,
+`xc1de` and `xcxns2`. The native ELF link is driven by
 `runtime-native/targets/<title>/native/build_native_boot.sh`, which consumes the player's lifted
 C++ and writes `build/native/install-manifest.json`.
 
@@ -158,7 +168,7 @@ provider can be replaced independently:
 launcher-gui (Iced)       view models, navigation, consent prompts; never builds a process
 launcher-core             backend abstraction, storage, Setup orchestration, mods, voice,
                           diagnostics, launcher updates, Proton manager
-  └── backend trait       ProtonBackend (Linux/UMU) and NativeLinuxBackend (ELF)
+  └── backend trait       ProtonBackend (Linux/UMU) and one native ELF backend per title
 launcher-unburger         release discovery, archive validation, IPS planning and mod lifecycle
 runtime-native            game-independent OS/HLE runtime and graphics shell
   ├── games/<id>/         game adapter data and title facts
@@ -170,9 +180,10 @@ upstream setup engine     xc2_setup.py and its payload, pinned by the adapter re
 upstream file names. `launcher-gui/tests/no_process.rs` mechanically forbids process construction
 in the view layer, so another front end can reuse `launcher-core`.
 
-**Core to backend.** `ExecutionBackend` is the only place a launch plan is formed. Two
-implementations ship: `ProtonBackend` and `NativeLinuxBackend`. Adding a host backend means
-implementing the trait, not editing the GUI.
+**Core to backend.** `ExecutionBackend` is the only place a launch plan is formed. One
+implementation ships for the Windows route (`ProtonBackend`) and one native ELF implementation per
+title (`NativeLinuxBackend`, `Xb3NativeBackend`, `Xb1NativeBackend`, `XcxNativeBackend`). Adding a
+host backend means implementing the trait, not editing the GUI.
 
 **Core to upstream engine.** The Rust side invokes the upstream setup script through a versioned
 adapter. The adapter is local and an upstream ZIP does not overwrite it. An upstream change is
@@ -192,11 +203,11 @@ but it must not silently read a foreign file or report a syscall as successful w
 | Data adapter | `runtime-native/games/<id>/<id>_data.cpp`, `<id>_game.h` | identity, title ids, Build IDs, file names |
 | Core adapter | `runtime-native/games/<id>/<id>_core.cpp` | title facts from `main.npdm`; links `nxrt` |
 | Target descriptor | `runtime-native/targets/<id>/target.json` | machine-readable target identity |
-| Native build | `runtime-native/targets/<id>/native/build_native_boot.sh` and `write_native_manifest.py` | ELF link and `install-manifest.json` |
+| Native build | `runtime-native/targets/<id>/native/build_native_boot.sh`; XC2 and XC3 also ship `write_native_manifest.py` | ELF link; the launcher or that helper writes `install-manifest.json` |
 
 CMake keeps the base build game-free (`NXRT_BUILD_GAMES=OFF`). A module is built with
-`-DNXRT_BUILD_GAMES=ON -DNXRT_GAMES="xc2ns2;xc3ns2"`. The shipped adapters are the Xenoblade 2 and
-Xenoblade 3 Switch 2 targets. The launcher never embeds a game adapter's C++; it names the target
+`-DNXRT_BUILD_GAMES=ON -DNXRT_GAMES="xc2ns2;xc3ns2;xc1de;xcxns2"`. The shipped adapters are the
+four Xenoblade Switch 2 targets. The launcher never embeds a game adapter's C++; it names the target
 through the build script and the install manifest.
 
 ### UNBURGER is optional
@@ -220,9 +231,10 @@ through the build script and the install manifest.
 | Shader harness | Mesa NAK MIT, Ryubing MIT, Sascha Willems MIT, SuperMarioWonderRecomp MIT, `smo-recomp` GPL-3.0 | `shader-harness/third_party/` and the upstream notices |
 | Cargo dependencies | permissive licenses, no unlicensed package | `cargo metadata --offline` in `THIRD_PARTY_NOTICES.md` |
 
-The release package must carry the corresponding notices. See
-[`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) and the packaging limitation in
-[`KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md).
+The release package carries the corresponding notices: the root `LICENSE` and
+`THIRD_PARTY_NOTICES.md`, the shader-harness licence texts, and the `runtime-native` licence and
+notices. See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) and the packaging limitation
+in [`KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md).
 
 ### Changing one layer
 

@@ -5,7 +5,8 @@ keys the bundled native runtime reads that the table does not list.
 **Template:** the upstream `config/nxrt.ini.in`.
 
 This page documents the configuration keys for Xenoblade 1 Definitive Edition, Xenoblade 2,
-Xenoblade 3 and the shared runtime. Every entry below is a runtime key read from `nxrt.ini`
+Xenoblade 3, Xenoblade X Definitive Edition and the shared runtime. Every entry below is
+a runtime key read from `nxrt.ini`
 (or its environment override). The launcher UI edits only a subset; the rest remain available for
 diagnostics and advanced users. Keys that belong only to a title this launcher does not support
 are omitted.
@@ -24,8 +25,8 @@ A key the pinned upstream table lists for another title appears only when the sh
 parses it, and the column then names the shared implementation. Paths under `runtime-native/` are
 relative to this repository.
 
-- **Sections:** 47
-- **Keys:** 393
+- **Sections:** 48
+- **Key rows:** 409
 - **Environment-only rows with no ini section/key:** 4
 
 ## Per-title boot defaults (runtime)
@@ -72,6 +73,18 @@ registers the following boot defaults:
 | `[nvn] present_ahead` | `auto` | Lets the runtime select the presentation lead. |
 | `[nvn] mirror_gfx_storage_writeback` | `0` | Keeps graphics storage writes in the captured copy. |
 | `[nvn] front_face_mode` | `2` | Preserves the title's front-face convention. |
+| `[nvn] pipeline_cache_save` | `true` (non-Windows) | Saves the driver pipeline cache between runs. |
+
+Xenoblade X Definitive Edition (`runtime-native/games/xcxns2/xcxns2_data.cpp`,
+`kIniDefaults`) registers the following boot defaults:
+
+| Section/key | Value | Purpose |
+|---|---|---|
+| `[nvn] gob_switch1` | `1` | Keeps the Tegra X1 GOB byte order the title's textures use. |
+| `[nvn] front_face_mode` | `2` | Never flips the face: the title's console winding already matches Vulkan. |
+| `[nvn] mirror_capture` | `auto` | Captures guest pool data when the memory budget permits. |
+| `[nvn] snapshot_instances` | `auto` | Avoids duplicating instance data already captured by the pool mirror. |
+| `[nvn] present_ahead` | `auto` | Lets the runtime select the presentation lead. |
 | `[nvn] pipeline_cache_save` | `true` (non-Windows) | Saves the driver pipeline cache between runs. |
 
 ## Baseline template (`config/nxrt.ini.in`)
@@ -231,7 +244,7 @@ a change applies while the game runs. The launcher's In-Game Features page edits
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
 | `nickname` | `Player` | `NXRT_ACCOUNT_NICKNAME` | `src/services/common.cpp` | Nickname of the local user. |
-| `uid` | `the title's` (XC2 `00000000000000015843324e53325263`, XB3 `00000000000000015843334e53325263`) | `NXRT_ACCOUNT_UID` | `src/services/common.cpp` | Local user id as 32 hex digits. Anything that is not 32 hex digits keeps the default. |
+| `uid` | `the title's` (XC2 `00000000000000015843324e53325263`, XB3 `00000000000000015843334e53325263`, XBX `00000000000000015843584e53325263`) | `NXRT_ACCOUNT_UID` | `src/services/common.cpp` | Local user id as 32 hex digits. Anything that is not 32 hex digits keeps the default. |
 
 ### `[album]`
 
@@ -309,7 +322,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
-| `upscaler` | `taau` | `NXRT_DLSS_UPSCALER` | `src/gfx/nvn/api_dlss_replay.cpp` | The host upscaler behind the game's NVN2 DLSS API (`nvnCommandBufferEvaluateDlss`): `taau` (built in, temporal: the game's jitter, motion vectors, depth, reset and bias mask; no DLL), `bilinear` (the input at its unjittered position, no history), `fsr3` (AMD FSR 3.1, DLLs from `[upscale] fsr_dll`), `dlss` (NVIDIA DLSS through Streamline, DLLs from `[upscale] dlss_dll`; Streamline then starts before the Vulkan instance) or `auto` (`dlss` when Streamline started, else `fsr3` when its DLLs are found, else `taau`). An SDK upscaler that cannot run logs why and `taau` is used. Read at the first evaluation (`dlss`: at start). |
+| `upscaler` | `taau` | `NXRT_DLSS_UPSCALER` | `src/gfx/nvn/api_dlss_replay.cpp`, `src/gfx/extras/temporal.cpp` | The host upscaler behind the game's NVN2 DLSS API (`nvnCommandBufferEvaluateDlss`): `taau` (built in, temporal: the game's jitter, motion vectors, depth, reset and bias mask; no DLL), `bilinear` (the input at its unjittered position, no history), `fsr3` (AMD FSR 3.1, DLLs from `[upscale] fsr_dll`), `dlss` (NVIDIA DLSS through Streamline, DLLs from `[upscale] dlss_dll`; Streamline then starts before the Vulkan instance) or `auto` (`dlss` when Streamline started, else `fsr3` when its DLLs are found, else `taau`). An SDK upscaler that cannot run logs why and `taau` is used. Read at the first evaluation (`dlss`: at start). Xenoblade X finishes its picture in its own compute pass rather than an NVN DLSS call, so for that title `dlss` and `fsr3` also select the backend for that pass; `taau` leaves the title's spatial pass in place. `[upscale] mode = fsr1` or `nis` is the post-present window sharpener and does not override this choice. |
 | `ngx_dir` | `empty` | `NXRT_DLSS_NGX_DIR` | `src/gfx/extras/temporal_dlss.cpp` | Native Linux DLSS: the directory holding `libnvidia-ngx-dlss.so*`. Empty means the installation's `upscalers/ngx`, the build-time `third_party/ngx-sdk/runtime`, the executable's `ngx` folder, then the working directory are searched. A configured path without the library logs a warning and the search continues. Read at start. |
 | `history_weight` | `12` | `NXRT_DLSS_HISTORY_WEIGHT` | `src/gfx/nvn/api_dlss_replay.cpp` | `taau`: the most sample weight the history keeps (2 to 64): higher is smoother and slower to follow change; a texel landing on an output pixel's centre weighs 1. |
 | `jitter_sign` | `0` | `NXRT_DLSS_JITTER_SIGN` | `src/gfx/nvn/api_dlss_replay.cpp` | Debugging: flips the game's jitter (bit 0 x, bit 1 y) before any upscaler sees it. |
@@ -361,7 +374,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
 | `romfs` | `game/romfs` | `NXRT_FS_ROMFS` | `src/services/common.cpp` | Host folder served as the game's RomFS, relative to the working directory. |
-| `save_dir` | `the title's save folder` under `$XDG_DATA_HOME` (XC2 `Xenoblade2NS2RecompPC/save`, XB3 `Xenoblade3NS2RecompPC/save`) | `NXRT_FS_SAVE_DIR` | `src/services/common.cpp` | Folder for save data. Empty: `$XDG_DATA_HOME/<folder>/save`, falling back to `$HOME/.local/share/<folder>/save`; on Windows `%APPDATA%\<folder>\save`. |
+| `save_dir` | `the title's save folder` under `$XDG_DATA_HOME` (XC2 `Xenoblade2NS2RecompPC/save`, XB3 `Xenoblade3NS2RecompPC/save`, XBX `XenobladeXNS2RecompPC/save`) | `NXRT_FS_SAVE_DIR` | `src/services/common.cpp` | Folder for save data. Empty: `$XDG_DATA_HOME/<folder>/save`, falling back to `$HOME/.local/share/<folder>/save`; on Windows `%APPDATA%\<folder>\save`. |
 | `exefs` | `empty` | `NXRT_FS_EXEFS` | `src/core/cheats.cpp`, `src/gfx/play/play_ui_about.cpp` | ExeFS folder the runtime reads for the about page and the cheat module lookup. Empty: `./exefs` when it holds `main`, else `game/exefs`. The launch plans also pass `--exefs`. |
 | `mods` | `mods` | `NXRT_FS_MODS` | `src/services/fs_romfs.cpp`, `src/core/cheats.cpp` | A folder whose contents overlay the romfs; empty or missing means no mods. |
 | `save_backups` | `true` | `NXRT_FS_SAVE_BACKUPS` | `src/services/save_backup.cpp` | Before a save commit changes an account or device save, the save folder as it was (account and device saves with their `.meta` files) is copied to `<save_dir>_backups\<YYYY-MM-DD_HH-MM-SS>\`, laid out exactly like the save folder and named by when that save was made, so restoring is copying one dated folder's contents into the save folder (a `HOW TO RESTORE.txt` sits next to the folders). The backups sit beside the save folder, not in it. A commit that changes nothing copies nothing. A failed backup is logged and the save goes ahead unchanged. F1 > Gameplay toggles it live. |
@@ -553,6 +566,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `pipeline_cache` | `pipeline_cache.bin` | `NXRT_NVN_PIPELINE_CACHE` | `src/gfx/nvn/nvn_pipeline.cpp` | VkPipelineCache file, loaded with the first pipeline and written every 2 s while new pipelines appear (the prewarm's background thread does this, so only with `prewarm` on), and at shutdown. Empty disables. |
 | `pipeline_cache_save` | `auto` | `NXRT_NVN_PIPELINE_CACHE_SAVE` | `src/gfx/nvn/nvn_pipeline.cpp` | Whether to persist `VkPipelineCache` to disk via `vkGetPipelineCacheData`. `auto`: on for AMD/NVIDIA and off on Intel (`0x8086`, workaround for an `igvk64.dll` crash while keeping in-memory cache and the driver's own disk cache); `true` / `false` force on or off. |
 | `pipeline_keys` | `pipeline_keys.bin` | `NXRT_NVN_PIPELINE_KEYS` | `src/gfx/nvn/nvn_prewarm.cpp`, `src/gfx/nvn/nvn_gpl.cpp` | Key file of the pipeline prewarm: every graphics pipeline created at a draw and every compute pipeline created at a dispatch is appended; the next run builds the recorded pipelines of a program on worker threads when the game sets its shaders, and compute pipelines from boot. Empty disables the prewarm. Pipelines the key file does not know are linked from shader parts instead (`gpl`) and recorded here for the next run. Setup also reads it to prepare the recorded program/raster-state pairs and compute pipelines, and Play seeds its live raster-state set from it (the key-file prepare coverage; see `docs/SETUP_PIPELINE.md`). A title with no `programs.bin` (Xenoblade 1 Definitive Edition) prepares from these recorded pairs alone. |
+| `pipe_skip` | `recent` | `NXRT_NVN_PIPE_SKIP` | `src/gfx/nvn/nvn_replay.cpp`, `src/gfx/nvn/nvn_pipe_skip.h` | Which draws may be skipped while their pipeline compiles (`[nvn] gpl` with `gpl_async`). A skipped draw is left out of the recorded frame, so it is safe only for a target drawn again soon. `recent`: a draw may be skipped only when every attached target was drawn in one of the last two presented frames or qualifies as a window texture; a target drawn once and then sampled (a bake, a look-up table, a menu composition) builds its missing parts at the draw, so its first use is complete. `any`: at least one attachment qualifies. `all`: every draw may be skipped, the fully asynchronous path. `never` (`off`, `0`): no draw is skipped by this policy; missing pipeline parts are built synchronously. Read once at the first draw. |
 | `prewarm` | `true` | `NXRT_NVN_PREWARM` | `src/gfx/nvn/nvn_prewarm.cpp` | `false` turns the pipeline prewarm (recording and building ahead) off. The pipeline cache file is still used. |
 | `prewarm_threads` | `max(1, min(4, cpus / 6))` | `NXRT_NVN_PREWARM_THREADS` | `src/gfx/nvn/nvn_prewarm.cpp` | Worker threads that build recorded pipelines. |
 | `gpl` | `true` | `NXRT_NVN_GPL` | `src/gfx/nvn/nvn_gpl.cpp` | Link pipelines from separately compiled parts (VK_EXT_graphics_pipeline_library) when the key file has no pipeline for the draw. The shader parts of a program are compiled on background threads when the game sets its shaders. The draw links them together. Off, or on a GPU/driver without the extension: the whole pipeline is built at the draw. |
@@ -580,7 +594,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `pool_prefetch` | `true` | `NXRT_NVN_POOL_PREFETCH` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Import a memory pool into Vulkan on a background thread when a buffer is created over it, instead of on the render thread at the first draw. |
 | `shot_dir` | `shots` | `NXRT_NVN_SHOT_DIR` | `src/gfx/nvn/nvn_present.cpp` | Folder that `shot_frames` writes to, relative to the working directory. |
 | `shot_frames` | `empty` | `NXRT_NVN_SHOT_FRAMES` | `src/gfx/nvn/nvn_present.cpp` | Presented frames to save as PNG, counted from 1: a comma list of numbers and `from:to:step` ranges (e.g. `300,1000:2000:50`). Files are `<shot_dir>/<number, 6 digits>.png`. Lets a run be compared frame by frame with a reference capture. |
-| `present_interval_hz` | `the title's` (`30` for XC2 and XB3 when the ini and environment do not set it) | `NXRT_NVN_PRESENT_INTERVAL_HZ` | `src/gfx/nvn/nvn_present.cpp` | For a game that paces itself by the console's vsync and steps its logic by a fixed amount per frame: the frame limiter holds it to this rate divided by the NVN window's present interval (`nvnWindowSetPresentInterval`; 60 / 2 = 30 fps), on top of `[display] fps_limit`, whatever the host display's refresh rate and vsync. `0` ignores the interval (the game then runs as fast as the limit allows, and too fast). Interval 0 sets no rate. |
+| `present_interval_hz` | `the title's` (`30` for XC2 and XB3, `60` for XB1 and XBX, when the ini and environment do not set it) | `NXRT_NVN_PRESENT_INTERVAL_HZ` | `src/gfx/nvn/nvn_present.cpp` | For a game that paces itself by the console's vsync and steps its logic by a fixed amount per frame: the frame limiter holds it to this rate divided by the NVN window's present interval (`nvnWindowSetPresentInterval`; 60 / 2 = 30 fps), on top of `[display] fps_limit`, whatever the host display's refresh rate and vsync. `0` ignores the interval (the game then runs as fast as the limit allows, and too fast). Interval 0 sets no rate. |
 | `frame_csv` | `empty` | `NXRT_NVN_FRAME_CSV` | `src/gfx/nvn/nvn_present.cpp` | Frame pacing record: one line per present (number, the time it left the frame limiter, the time its present call returned, the limiter's wait, the game's rate). Time 0 is the log line `frame csv...: its time 0`. Window runs only (a headless run has no limiter). |
 | `dump_missing` | `empty` | `NXRT_NVN_DUMP_MISSING` | `src/gfx/nvn/nvn_shaders.cpp` | Folder that receives every shader block the shader cache has no translation for, as `code_<hash>.bin`, `ctrl_<hash>.bin` and `manifest.tsv`, for `spirv_harness --batch`. Empty: off. |
 | `ondemand` | `true` | `NXRT_NVN_ONDEMAND` | `src/gfx/nvn/nvn_shaders.cpp` | Translate a missing block while the game runs: on the first miss the block is copied and queued, a worker thread runs the shared harness on it (`--batch... --out... --no-val`), validates the SPIR-V with the same loader Setup uses, and installs `<hash>.spv` plus its `results.tsv` row in the shader cache, so the next launch reads it as a normal cache entry. The first bind of a program left unlinked waits a bounded time for it (see `ondemand_wait_ms`); later binds only retry the map lookup, so geometry reappears without a restart or a new `SetShaders`. Requests are deduplicated per hash; a block the harness cannot translate is reported once and left in `dump_missing`. Off, or with no harness, every miss takes the dump-to-Setup path. |
@@ -681,7 +695,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
 | `entropy_seed` | `0x1234567890ABCDEF` | `NXRT_PROCESS_ENTROPY_SEED` | `src/kernel/svc_info.cpp` | Seed for GetInfo RandomEntropy, subtypes 0 to 3. |
-| `system_resource_size` | `the title's` (XC2 `0`, XB3 `0x6000000`) | `NXRT_PROCESS_SYSTEM_RESOURCE_SIZE` | `src/kernel/svc_info.cpp` | Value returned by GetInfo SystemResourceSize. Non-zero turns on the SDK's virtual address memory manager. |
+| `system_resource_size` | `the title's` (XC2 `0`, XB3 `0x6000000`, XBX `0x6000000`) | `NXRT_PROCESS_SYSTEM_RESOURCE_SIZE` | `src/kernel/svc_info.cpp` | Value returned by GetInfo SystemResourceSize. Non-zero turns on the SDK's virtual address memory manager. |
 | `program_id` | `0` | `NXRT_PROCESS_PROGRAM_ID` | `src/kernel/svc_info.cpp` | Value returned by GetInfo ProgramId. |
 | `pid` | `0x51` | `NXRT_PROCESS_PID` | `src/kernel/svc_info.cpp` | Process id returned by GetProcessId. The InitialProcessIdRange query uses the built-in `0x51` and ignores this key. |
 
@@ -752,10 +766,10 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
-| `program_id` | `the title's` (XC2 `0x0100E95004038000`, XB3 `0x010074F013262000`, XB1 `0x0100FF500E34A000`) | `NXRT_TITLE_PROGRAM_ID` | `src/services/common.cpp` | Title id of the game. `[process] program_id`, when set, overrides it. Also the default for `save_owner_id`. |
-| `name` | `the title's name` (XC2 `Xenoblade 2 (Switch 2 Edition)`, XB3 `Xenoblade 3 (Switch 2 Edition)`, XB1 `Xenoblade 1 Definitive Edition (Switch 2 Edition)`) | `NXRT_TITLE_NAME` | `src/services/common.cpp` | Title name in the control data. |
-| `display_version` | `the title's version` (XC2 `0`, XB3 `3.0.0`, XB1 `2.0.0`) | `NXRT_TITLE_DISPLAY_VERSION` | `src/services/common.cpp` | Display version string in the control data. |
-| `supported_languages` | `empty (the title's shipped languages: 12 for XC2, 11 for XB3, 9 for XB1)` | `NXRT_TITLE_SUPPORTED_LANGUAGES` | `src/services/common.cpp` | Comma list of language names (e.g. `AmericanEnglish,Japanese`), or a hex or decimal mask. Empty, or a list that names no language: the default. |
+| `program_id` | `the title's` (XC2 `0x0100E95004038000`, XB3 `0x010074F013262000`, XB1 `0x0100FF500E34A000`, XBX `0x0100453019AA8000`) | `NXRT_TITLE_PROGRAM_ID` | `src/services/common.cpp` | Title id of the game. `[process] program_id`, when set, overrides it. Also the default for `save_owner_id`. |
+| `name` | `the title's name` (XB2 `Xenoblade 2 (Switch 2 Edition)`, XB3 `Xenoblade 3 (Switch 2 Edition)`, XB1 `Xenoblade 1 Definitive Edition (Switch 2 Edition)`, XBX `Xenoblade Chronicles X: Definitive Edition (Switch 2 Edition)`) | `NXRT_TITLE_NAME` | `src/services/common.cpp` | Title name in the control data. |
+| `display_version` | `the title's version` (XC2 `0`, XB3 `3.0.0`, XB1 `2.0.0`, XBX `2.0.0`) | `NXRT_TITLE_DISPLAY_VERSION` | `src/services/common.cpp` | Display version string in the control data. |
+| `supported_languages` | `empty (the title's language mask: 12 bits for XC2 and XBX, 11 for XB3, 9 for XB1)` | `NXRT_TITLE_SUPPORTED_LANGUAGES` | `src/services/common.cpp` | Comma list of language names (e.g. `AmericanEnglish,Japanese`), or a hex or decimal mask. Empty, or a list that names no language: the default. |
 | `save_owner_id` | `the effective program id` | `NXRT_TITLE_SAVE_OWNER_ID` | `src/services/common.cpp` | Owner id of the title's save data. Unset, it follows the program id. |
 | `account_save_size` | `4194304` (4 MiB) | `NXRT_TITLE_ACCOUNT_SAVE_SIZE` | `src/services/common.cpp` | Account save data size, in bytes. |
 | `account_save_journal` | `4194304` (4 MiB) | `NXRT_TITLE_ACCOUNT_SAVE_JOURNAL` | `src/services/common.cpp` | Account save data journal size, in bytes. |
@@ -783,14 +797,14 @@ Vulkan instead of the Streamline DLLs.
 |---|---|---|---|---|
 | `mode` | `off` | `NXRT_UPSCALE_MODE` | `src/gfx/extras/extras_state.cpp` | Upscaling: `off`, `fsr1` (AMD FSR 1; `spatial` is accepted as well) or `nis` (NVIDIA Image Scaling v1.0.3, any GPU; up to 2x per side, FSR 1 is used beyond that). Both upscale the picture when the render scale is below the window and the HDR scene when `scene_scale` is below 100. Temporal (`src/gfx/extras/temporal.cpp`, on the HDR scene before the tone map, with the scene depth, camera motion vectors made by the runtime and a sub-pixel jitter the runtime adds to the scene camera, see `jitter`): `fsr3` (AMD FSR 3.1 through the FidelityFX API, DLLs from `fsr_dll`), `dlss` (NVIDIA DLSS Super Resolution through Streamline, RTX GPUs, DLLs from `dlss_dll`; applies at the next start) and `dlaa` (DLSS at native size). `xess` is read and kept but runs as `off`. A temporal mode whose DLLs or GPU support are missing logs why and leaves the picture as `off`. Play mode reads the `[upscale]` section of `controls.ini` instead; the environment variable overrides the file. Applies live. |
 | `quality` | `quality` | `NXRT_UPSCALE_QUALITY` | `src/gfx/extras/extras_state.cpp` | Render size preset of `fsr3` and `dlss`: `native` (100%, anti-aliasing only), `quality` (67%), `balanced` (59%), `performance` (50%), `ultra_performance` (33%) or `custom` (`scene_scale`). Takes effect only where the scene is rendered below the output size; Pokopia's scene renders at full size, so its temporal modes run at native size. Same reading rules as `upscale` `mode`. |
-| `jitter` | `1` | `NXRT_UPSCALE_JITTER` | `src/gfx/extras/temporal.cpp` | With a temporal mode: `1` adds a Halton(2, 3) sub-pixel jitter (8 phases) to every scene camera block whose projection has none (the game's own TAA jitter never reaches its G-buffer camera); `0` never (debugging: no anti-aliasing gain). Read at start. |
+| `jitter` | `1` | `NXRT_UPSCALE_JITTER` | `src/gfx/extras/temporal.cpp` | With a temporal mode: `1` adds a Halton(2, 3) sub-pixel jitter to every scene camera block whose projection has none (the game's own TAA jitter never reaches its G-buffer camera). The shared column-major camera uses 8 phases; the row-major Xenoblade X camera uses 16. `0` never (debugging: no anti-aliasing gain). Read at start. |
 | `jitter_sign` | `0` | `NXRT_UPSCALE_JITTER_SIGN` | `src/gfx/extras/temporal.cpp` | Debugging: flips the sign of the jitter handed to FSR 3 / DLSS (bit 0 x, bit 1 y). Read at the first temporal frame. |
 | `sharpness` | `0.8` | `NXRT_UPSCALE_SHARPNESS` | `src/gfx/extras/extras_state.cpp` | FSR 1, NIS or FSR 3 sharpening, 0 to 1 (1 is the sharpest; DLSS has none). Same reading rules as `upscale` `mode`. Applies live. |
 | `scene_scale` | `100` | `NXRT_UPSCALE_SCENE_SCALE` | `src/gfx/play/play_display.cpp` | Percent of the output size per side that the 3D scene is rendered at, 25 to 100 (100 = off). The scene goes through the game's own dynamic-resolution path; the HUD and post effects stay at full size. Same reading rules as `upscale` `mode`. Applies live. |
 | `fsr_dll` | `empty` | `NXRT_UPSCALE_FSR_DLL` | `src/gfx/extras/extras_state.cpp` | Path of the FidelityFX API DLL for `fsr3`: `amd_fidelityfx_loader_vk.dll` (FidelityFX SDK v2.4.0, 39 KB, with `amd_fidelityfx_upscaler_vk.dll` beside it), the v1.1.4 `amd_fidelityfx_vk.dll`, or `amd_fidelityfx_upscaler_vk.dll` on its own (36 MB; it exports the same `ffx*` entry points, so the loader is optional); empty means the first of these that exists: the loader, then `amd_fidelityfx_vk.dll`, then the upscaler, in `upscalers\\fsr3\\` next to the executable (the release package's folder), then in the executable's own folder. Kept verbatim. Same reading rules as `upscale` `mode`. |
 | `dlss_dll` | `empty` | `NXRT_UPSCALE_DLSS_DLL` | `src/gfx/extras/extras_state.cpp` | Folder (or the path of `sl.interposer.dll`) holding the Streamline DLLs for `dlss` / `dlaa`: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and `nvngx_dlss.dll` (Streamline v2.14.16 `bin/x64`), empty means `upscalers\streamline\` next to the executable when it holds `sl.interposer.dll` (the release package: the three Streamline DLLs are bundled, `nvngx_dlss.dll` is downloaded from NVIDIA by the launcher), else the executable's own folder. The F1 page lists `dlss` / `dlaa` as available when `sl.interposer.dll`, `sl.dlss.dll` and `nvngx_dlss.dll` are in that folder. `sl.interposer.dll` must carry NVIDIA's signature. Kept verbatim. Same reading rules as `upscale` `mode`. |
-| `lock_render_size` | `0` | `NXRT_UPSCALE_LOCK_RENDER_SIZE` | ``xc2/src/xc2_boot.cpp` (the render-size hook)` | `1` keeps the 3D pass at the top dynamic-resolution rung (1280x720) instead of letting the game drop to 1216x684 / 1120x632 / 1024x576 / 960x540 under load. Sharper and steadier, a little slower in heavy scenes; some metal surfaces may shimmer slightly (known). The launcher's Picture page writes it. Read once, at the first render-target setup. |
-| `render_quality` | `empty` | `NXRT_UPSCALE_RENDER_QUALITY` | `src/gfx/nvn/nvn_gpu_texture.cpp`, `xc2/src/xc2_boot.cpp` | The F1 menu's render quality, stored as intent: `native`, `quality`, `balanced`, `performance`, `ultra_performance` or `console` (`nxrt/render_quality.h`). At start-up the scene and output scales follow from it and `[am] resolution`'s height, and every mode but `console` locks the render size. Empty: `[gfx] render_scale` / `output_scale` and `[upscale] lock_render_size` as set. |
+| `lock_render_size` | `0` | `NXRT_UPSCALE_LOCK_RENDER_SIZE` | `xc2/src/xc2_boot.cpp` (the render-size hook) | `1` keeps the 3D pass at the top dynamic-resolution rung (1280x720) instead of letting the game drop to 1216x684 / 1120x632 / 1024x576 / 960x540 under load. Sharper and steadier, a little slower in heavy scenes; some metal surfaces may shimmer slightly (known). The launcher's Picture page writes it. Read once, at the first render-target setup. Xenoblade X has no corresponding main-image hook, so this key does not change that title's own dynamic resolution. |
+| `render_quality` | `empty` | `NXRT_UPSCALE_RENDER_QUALITY` | `src/gfx/nvn/nvn_gpu_texture.cpp`, `xc2/src/xc2_boot.cpp` | The F1 menu's render quality, stored as intent: `native`, `quality`, `balanced`, `performance`, `ultra_performance` or `console` (`nxrt/render_quality.h`). At start-up the scene and output scales follow from it and `[am] resolution`'s height, and every mode but `console` locks the render size. Empty: `[gfx] render_scale` / `output_scale` and `[upscale] lock_render_size` as set. For Xenoblade X the modes set the scales, but the title's own dynamic resolution is not locked by them. |
 | `xess_dll` | `empty` | `NXRT_UPSCALE_XESS_DLL` | `src/gfx/extras/extras_state.cpp` | Location of `libxess.dll` supplied by the player; empty means not used. Kept verbatim. Same reading rules as `upscale` `mode`. |
 | `frame_generation` | `0` | `NXRT_UPSCALE_FRAME_GENERATION` | `src/gfx/extras/extras_state.cpp` | `1` turns on FSR 3 frame interpolation (needs the FSR 3 mode, which this game cannot use: no motion vectors). Same reading rules as `upscale` `mode`. |
 | `auto_mip_bias` | `1` | `NXRT_UPSCALE_AUTO_MIP_BIAS` | `src/gfx/nvn/api_dlss_replay.cpp`, `src/gfx/nvn/nvn_gpu_texture.cpp` | `1` computes an automatic negative texture LOD bias `log2(render_w / output_w) - 1` (quantized to 0.25 steps, clamped to `-3..0`) while DLSS, FSR 3 or TAAU is active, applied only to material samplers where the game originally requested anisotropy > 1 and linear mips (reflection cubemaps and blur chains stay untouched). `0` disables the automatic bias. Read once. |
@@ -800,6 +814,19 @@ Vulkan instead of the Streamline DLLs.
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
 | `buffer_max_resolution` | `docked 3, handheld 1` | `NXRT_VI_BUFFER_MAX_RESOLUTION` | `src/core/switch2.cpp` | What `nn::vi::QueryDisplayBufferMaxResolution` answers (0 720p, 1 1080p, 2 1440p, 3 2160p). |
+
+### `[xcx]`
+
+Character appearance preferences for Xenoblade X Definitive Edition. The launcher's Character
+Customization page and the runtime's F1 Gameplay page read and write the same keys, so a value set
+in either place applies to the other. The runtime scales the game's own bust vector; it does not
+write the character record or a save, and a key for a character the effective data does not mark
+as eligible is ignored.
+
+| Key | Default | Environment | Read by | Meaning |
+|---|---|---|---|---|
+| `body_avatar_bust` | `100` | `NXRT_XCX_BODY_AVATAR_BUST` | `games/xcxns2/xcxns2_character_overlay.cpp`, `launcher-core/src/character_prefs.rs` | Chest scale of the player's Avatar as a percentage of its creation-value bust vector, 70 to 140. `100` keeps the creation values. A missing or malformed value means 100; a value outside the range is clamped. |
+| `body_<pc_id>_bust` | `100` | `NXRT_XCX_BODY_<PC_ID>_BUST` | same | Chest scale of a party character (`pc_id` 1 to 22) as a percentage of the game's `DEF_PcList` bust vector, 70 to 140. `100` re-asserts the game-defined proportions even when the save carries a different value. |
 
 ## Environment-only switches (no ini key in `keys.tsv`)
 
@@ -827,6 +854,10 @@ The launcher (upstream `settings.rs`) writes a baseline and owns these paths:
 - `[xc2] fps`, `[xc2] nav_overlay`, `[xc2] nav_picker`, `[xc2] nav_color`, `[xc2] voice_subtitles`,
   `[xc2] voice_lang`, `[xc2] voice_max_lines`, `[xc2] voice_debug`
 - `[system] language`, `[media] video_decoder`, `[media] movie_timer_poke`, `[media] movie_pts_wallclock`
+
+The Character Customization page also writes `[xcx] body_avatar_bust` and `[xcx] body_<pc_id>_bust`
+through `character_prefs::write_bust_prefs`, which changes only the edited keys and preserves every
+other line of the file.
 
 `controls.ini` is a separate file (display/window/HDR/input) and is never auto-created by the
 launcher. The per-control inventory is kept in the launcher's settings model.

@@ -1,7 +1,7 @@
 # UNBURGER re-translation
 
-The launcher supports the optional UNBURGER re-translation mod for Xenoblade 2, Xenoblade 3 and
-Xenoblade 1 Definitive Edition. It is a first-class
+The launcher supports the optional UNBURGER re-translation mod for Xenoblade 2, Xenoblade 3,
+Xenoblade 1 Definitive Edition and Xenoblade X Definitive Edition. It is a first-class
 Setup choice, not a manual post-Setup procedure: when selected, Setup installs the mod, applies its
 IPS to a staging ExeFS copy and then lifts the patched modules, all in the same run. The provider
 lives in `launcher/crates/launcher-unburger/` and is reached from core through the
@@ -12,6 +12,12 @@ lives in `launcher/crates/launcher-unburger/` and is reached from core through t
 | Xenoblade 2 | `rsc-pl/Xenoblade-2-Unburger` | `3.0.1` | `Japanese` | `mods/UNBURGER` |
 | Xenoblade 3 | `rsc-pl/Xenoblade-3-Unburger` | `3.0.0` | `Japanese` | `mods/UNBURGER` |
 | Xenoblade 1 Definitive Edition | `rsc-pl/Xenoblade-DE-Unburger` | `2.0.0` | `Japanese` | `mods/UNBURGER` |
+| Xenoblade X Definitive Edition | `rsc-pl/Xenoblade-X-DE-Unburger` | `2.0.0` | `Japanese` | `mods/UNBURGER` |
+
+Xenoblade X Definitive Edition uses the same Switch 2 archive shape: a `romfs/ub` text override
+and one ExeFS IPS, staged under `mods/UNBURGER`, with the IPS applied before the native lift. The
+provider installs no audio and renames no content. Selection and the audited release are described
+below.
 
 Xenoblade 1 Definitive Edition uses its own provider in `launcher-unburger`. Setup selects the
 newest compatible release from `rsc-pl/Xenoblade-DE-Unburger`, or a local archive, validates the
@@ -48,6 +54,17 @@ Xenoblade 1 Definitive Edition:
   `18abd804d7e05fd629a9f0b8209476999adeea29a76e15769eaf94eebc1016ab`, with 60 BDAT files and a
   55-record IPS. A different archive is accepted only when its structure and Build ID are valid.
 
+Xenoblade X Definitive Edition:
+
+- Translation asset stem `xenoblade-x-de-unburger-sw2-` (the `sw1` prefix is never a candidate).
+- Switch 2 layout: at least one `romfs/ub/*.bdat` and one `exefs/<build-id>.ips`; the Switch 1
+  `romfs/mod/bdat` tree (`exefs/subsdk9` and `main.npdm`, no IPS) is rejected.
+- The IPS Build ID must match the installed XBX `main` Build ID
+  `CECD404955035A51747C746CFA652E10D3EBBBB2`. The audited V0.5.0 archive is
+  `Xenoblade-X-DE-Unburger-SW2-0-5-0.zip`, SHA-256
+  `0f7cca0660d66f6f60f810af8163a7fa84ba49df1278fc99462ca842bf7ce739`, with 1,802 BDAT files and
+  one classic IPS. A different archive is accepted only when its structure and Build ID are valid.
+
 Xenoblade 3:
 
 - Translation asset stem `xenoblade-3-unburger-switch2-` (the Switch 1 prefix is never a
@@ -68,7 +85,7 @@ Build ID rules before it is accepted.
 
 ## Archive layout and safety
 
-Xenoblade 2 Switch 2:
+Xenoblade 2, Xenoblade 1 Definitive Edition and Xenoblade X Definitive Edition Switch 2:
 
 ```text
 Xenoblade 2 Unburger SW2/          # one packaging wrapper may be stripped
@@ -190,6 +207,17 @@ Xenoblade 1 Definitive Edition provider (`Xb1Provider`):
 | Check / select | `check_update(manual, now)` / `select(…)` | strict Switch 2 rule, own repository and release cache |
 | Validate | `validate(paths)` | RomFS override, IPS presence and enabled state |
 
+Xenoblade X Definitive Edition provider (`XcxProvider`):
+
+| Action | API | Behaviour |
+|---|---|---|
+| Install | `install(package, enable)` | stages the validated RomFS text override and IPS under `mods/UNBURGER` |
+| Enable / disable | `set_enabled(paths, enabled)` | keeps the files; disable clears the `[mods]` entry |
+| Update | `update(package, enable)` | a RomFS-only change keeps the staged ExeFS, lift and link; a changed IPS set invalidates the staged patch state and lift records for the next Setup |
+| Uninstall | `uninstall(paths, restore_language)` | removes `mods/UNBURGER`, restores the language it changed and invalidates the staged build |
+| Check / select | `check_update(manual, now)` / `select(…)` | strict Switch 2 rule, own repository and release cache |
+| Validate | `validate(paths)` | RomFS override, IPS presence and enabled state |
+
 Xenoblade 2 distinguishes a translation-only update
 (same IPS hash: `compile_state = link_state = NotRequired`) from an IPS change (only modules whose
 patch hash changed are invalidated, using `m3_state.json`). An enable patches the modules that
@@ -279,11 +307,11 @@ Authoritative state is not duplicated:
 | Check | Behaviour |
 |---|---|
 | Edition | name, structure and IPS must all be Switch 2 |
-| Game version | base target is `3.0.1` (XB2) or `3.0.0` (XB3); unknown versions are rejected until metadata and the executable validate |
+| Game version | base target is `3.0.1` (XB2), `3.0.0` (XB3) or `2.0.0` (XB1 and XBX); unknown versions are rejected until metadata and the executable validate |
 | Build ID | the IPS must target the installed `main` NSO0 Build ID |
 | IPS format | `PATCH`/IPS32 framing, non-empty records, complete footer |
 | Patched content | applied only to `build/exefs-patched`; vanilla ExeFS is read-only |
-| RomFS layout | XB2 `romfs/ub`; XB3 `romfs/bdat/ub` plus `sortkey.bin` |
+| RomFS layout | `romfs/ub` for XB2, XB1 and XBX; `romfs/bdat/ub` plus `sortkey.bin` for XB3 |
 | Archive safety | no traversal, absolute paths, symlinks, duplicates or executables; entry and size caps |
 | Integrity | SHA-256 always stored, GitHub digest checked when present, archive cached by hash |
 | Transaction | staging, backup and restore; `recover()` cleans interrupted staging |

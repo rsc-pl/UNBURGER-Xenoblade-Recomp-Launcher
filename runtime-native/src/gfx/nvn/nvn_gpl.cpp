@@ -819,7 +819,7 @@ void queue_exact_locked(const std::string& key, std::function<VkPipeline()> buil
 }
 }  // namespace
 
-VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up, bool* pending) {
+VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::shared_ptr<PipeUpgrade>* up, bool* pending, DeferPolicy may_defer) {
     if (pending) *pending = false;
     if (!gpl_active()) return VK_NULL_HANDLE;
     // stream-out and tessellated draws, and anything without both a vertex and a fragment shader, are built whole
@@ -834,7 +834,10 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
     if (const std::vector<SpvIntSlot> ints = key_int_slots(key); !ints.empty()) g_pred_signed.store(ints[0].is_signed, std::memory_order_relaxed);
     StageModules sm;
     static const bool async = config_get_bool("nvn", "gpl_async", true);
-    if (async && pending && frames_flowing()) {
+    // A draw whose targets are not redrawn soon builds what it is missing here: skipping it would leave that target
+    // without the draw for the rest of the session. The decision belongs to the replay, which knows the pass targets.
+    const bool defer = async && pending && frames_flowing() && (!may_defer || may_defer());
+    if (defer) {
         const uint64_t kh = key.hash();
         std::lock_guard<std::mutex> lk(g_mu);
         if (!g_stop) {

@@ -368,7 +368,7 @@ pub const DEFINITIONS: &[SettingDef] = &[
         restart_required: true,
         restart_scope: Some("game"),
         rebuild_required: false,
-        tooltip: "Keeps the 3D pass at its full 1280x720 instead of dropping to 1024x576 / 960x540 when the load rises. Sharper and steadier; a little slower in heavy scenes. Known: some metal surfaces may shimmer slightly.",
+        tooltip: "Xenoblade 2: keeps the 3D pass at its full 1280x720 instead of dropping to 1024x576 / 960x540 when the load rises. Sharper and steadier; a little slower in heavy scenes, and some metal surfaces may shimmer slightly. Other titles keep their own dynamic-resolution policy; Xenoblade X reports its effective scene size in the log.",
         latent: false,
     },
     SettingDef {

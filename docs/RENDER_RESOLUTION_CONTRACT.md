@@ -154,7 +154,41 @@ and the scale path is exactly the general size-rule path. The present-crop raise
 on a `is_display` texture whose guest base is cropped to a smaller area than the texture; the XB2
 paths that do not set `apply_present_crop` are unchanged.
 
-## 7. Code map
+## 7. Xenoblade X
+
+Xenoblade X sizes its 3D scene itself and finishes the picture in a dedicated spatial
+compute pass (`97f8cdb9ffb73869`, `cp_t_cb0_18` -> `cp_i_cb0_1C_`) before it draws the 4K HUD.
+Its scene top rung is 1920x1080. The title's own dynamic resolution can step below that under
+load, and the NVN back end scales the scene it actually builds by the output scale (2.0 at
+2160p). The effective scene is the guest target size multiplied by that scale, not a fixed 4K
+scene.
+
+The dedicated pass is replaced by the scene temporal upscaler when `[upscale] mode` selects FSR 3,
+DLSS or DLAA, the runtime recognises that pass from its compute-shader bindings and has the
+G-buffer camera and depth for it. `[upscale] mode = fsr1` or `nis` is the post-present window
+sharpener, not a scene upscaler, and does not select the scene backend. XBX normally leaves
+`[upscale] mode` unset, because its upscale is that compute pass rather than an NVN DLSS call; the
+same replacement therefore follows `[dlss] upscaler` when it selects `dlss` or `fsr3` (`auto`
+follows the available backend). The replacement reads the colour picture and the G-buffer depth. The colour picture is the active
+region: it stays at the fixed post-tonemap size (1920x1080, scaled to the output) while the
+title's DRS changes the G-buffer depth size. The input pass samples both in normalised
+coordinates at the colour size, so a smaller DRS depth target is resampled to the colour region
+instead of being read as a top-left crop. The temporal input therefore stays at the colour size
+across a DRS step, which preserves native DLAA and avoids feature switching. Without a backend for
+the selection, or before the pass and its camera are recognised, the title's own spatial pass
+remains; `taau` has no scene backend in this path.
+
+The G-buffer camera block is row-major: view at floats 0..11, projection at 12..27 and
+view-projection at 28..43. It receives the runtime's 16-phase Halton jitter, which is also the
+camera the temporal pass reprojects with. The jitter changes only the projection's x/y offset, never
+its scale, so the field of view is unchanged across a dynamic-resolution step.
+
+`[upscale] lock_render_size` is the Xenoblade 2 boot's dynamic-resolution lock and has no XBX
+equivalent in this build: the title's own dynamic resolution is not hooked. The log reports the
+original target size and the effective scaled size whenever the targets are rebuilt, so a request
+above the scene that the title builds is not presented as internal 4K.
+
+## 8. Code map
 
 - `include/nxrt/render_quality.h`: `fixed_render_dimension`, `clamp_xc3_scene`, `kXc3SceneMax*`.
 - `include/nxrt/gfx_tuning.h`: `fixed_scene_width/height` (published scene size).
@@ -163,6 +197,10 @@ paths that do not set `apply_present_crop` are unchanged.
 - `src/gfx/nvn/nvn_gpu_texture.cpp`: `QualityScales`, `compute_attachment_scale_roles`,
   `attachment_scale`, `attachment_scaling_active`, `has_scaled_non_display_textures`.
 - `src/gfx/nvn/api_dlss_replay.cpp`: sets the reconstruction-output role.
+- `src/gfx/extras/temporal.cpp`: `scene_upscale_mode()`, `temporal_evaluate_as()`, the camera
+  layouts and the jitter.
+- `src/gfx/nvn/nvn_replay.cpp`: `try_temporal_upscaled_output_compute()` replaces the XBX
+  post-tonemap compute pass when a temporal backend is selected.
 - `src/gfx/nvn/api_texture.cpp`: resets the role on texture creation.
 - `src/gfx/nvn/nvn_replay.cpp`: the actual viewport and scissor of every pass are the guest's
   rectangles multiplied by `P.scale`, and `P.scale` is the pass's target scale from

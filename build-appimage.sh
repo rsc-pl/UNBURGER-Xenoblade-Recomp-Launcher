@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Build a release AppImage and its distribution tarball from the public source tree.
 #
+# Usage: ./build-appimage.sh [--latest | --glibc VERSION]
+#   (no flag)        target GLIBC 2.39 and enforce that ceiling
+#   --latest         use the host toolchain without a GLIBC ceiling
+#   --glibc VERSION  target and enforce a specific GLIBC ABI (requires Zig)
+#   -h, --help       show this help
+#
+# Explicit GLIBC flags override the legacy environment inputs below.
 # Inputs (all optional):
 #   VERSION                      image version label; must equal the product version in
 #                                launcher/crates/launcher-core/src/version.rs
@@ -9,8 +16,8 @@
 #   APPIMAGETOOL                 an existing appimagetool executable
 #   XC2_SHADER_HARNESS_ARTIFACT  use an existing harness bundle instead of building one
 #   XC2_SHADER_HARNESS_MANIFEST  manifest for that bundle (default <artifact>.manifest.json)
-#   XC2_RELEASE_GLIBC            link the launcher against Zig's glibc ABI stubs for that version
-#   XC2_MAX_GLIBC                reject a launcher that imports a newer GLIBC version
+#   XC2_RELEASE_GLIBC            override the default link ABI (empty: host linker)
+#   XC2_MAX_GLIBC                override the default ceiling (empty: no ceiling)
 #   NXRT_GFX_BUILD               optional runtime build directory used by Setup, not this script
 #
 # The launcher is built with path remapping, so panic locations and debug metadata name stable
@@ -35,6 +42,48 @@ MANIFEST_NAME="manifest.json"
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+usage() {
+    sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+}
+
+# A normal release uses the compatibility profile. Legacy environment inputs remain independent
+# overrides; an explicit command-line profile takes precedence over both.
+release_glibc="${XC2_RELEASE_GLIBC-2.39}"
+max_glibc="${XC2_MAX_GLIBC-$release_glibc}"
+profile_selected=false
+while (( $# )); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --latest|--glibc|--glibc=*)
+            [[ "$profile_selected" == false ]] || die "choose only one GLIBC profile"
+            profile_selected=true
+            case "$1" in
+                --latest) release_glibc="" ;;
+                --glibc)
+                    (( $# >= 2 )) || die "--glibc requires a version (e.g. 2.39)"
+                    shift
+                    release_glibc="$1"
+                    [[ -n "$release_glibc" ]] || die "--glibc requires a version"
+                    ;;
+                --glibc=*)
+                    release_glibc="${1#--glibc=}"
+                    [[ -n "$release_glibc" ]] || die "--glibc requires a version"
+                    ;;
+            esac
+            max_glibc="$release_glibc"
+            ;;
+        *) die "unknown argument: $1 (try --help)" ;;
+    esac
+    shift
+done
+for abi in "$release_glibc" "$max_glibc"; do
+    [[ -z "$abi" || "$abi" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] ||
+        die "invalid GLIBC version: $abi (expected e.g. 2.39)"
+done
+XC2_RELEASE_GLIBC="$release_glibc"
+XC2_MAX_GLIBC="$max_glibc"
+log "launcher GLIBC profile: target=${release_glibc:-host}, ceiling=${max_glibc:-none}"
+
 VERSION_FILE="$ROOT/launcher/crates/launcher-core/src/version.rs"
 PRODUCT_VERSION="$(sed -n 's/^pub const LAUNCHER_PRODUCT_VERSION: &str = "\([0-9][0-9.]*\)";$/\1/p' "$VERSION_FILE")"
 [[ -n "$PRODUCT_VERSION" ]] ||
@@ -42,16 +91,6 @@ PRODUCT_VERSION="$(sed -n 's/^pub const LAUNCHER_PRODUCT_VERSION: &str = "\([0-9
 VERSION="${VERSION:-$PRODUCT_VERSION}"
 [[ "$VERSION" == "$PRODUCT_VERSION" ]] ||
     die "VERSION=$VERSION does not match the product version $PRODUCT_VERSION in $VERSION_FILE"
-
-usage() {
-    sed -n '2,/^set -euo pipefail$/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
-}
-
-case "${1:-}" in
-    -h|--help) usage; exit 0 ;;
-    "") ;;
-    *) die "unknown argument: $1 (try --help)" ;;
-esac
 
 need() {
     command -v "$1" >/dev/null 2>&1 || die "required command not found: $1 ${2:-}"
@@ -117,12 +156,11 @@ REMAP_RUSTFLAGS+=" --remap-path-prefix=$ROOT=/build/xenoblade-launcher"
 export RUSTFLAGS="${REMAP_RUSTFLAGS# }"
 export CARGO_INCREMENTAL=0
 
-# An official release can pin its GLIBC floor to the ABI that Zig ships. The resulting binary
-# still runs on a newer host, and the imported symbol versions name the older ABI. Without this
-# variable the host linker decides, which is useful for a local build but not for a release.
+# By default Zig pins the launcher to the release ABI. The host profile leaves the linker
+# selection to the local toolchain.
 ZIG_LINKER=""
 if [[ -n "${XC2_RELEASE_GLIBC:-}" ]]; then
-    need zig "install Zig to set XC2_RELEASE_GLIBC"
+    need zig "install Zig for the selected GLIBC target, or use --latest for a host build"
     mkdir -p "$OUT"
     ZIG_LINKER="$OUT/zig-linker.sh"
     printf '#!/bin/sh\nexec "%s" cc -target x86_64-linux-gnu.%s "$@"\n' \
@@ -260,6 +298,17 @@ install -m 0644 "$HARNESS_ARCHIVE" \
     "$APPDIR/usr/share/xenoblade-launcher/shader-harness/$HARNESS_NAME"
 install -m 0644 "$BUNDLED_MANIFEST" \
     "$APPDIR/usr/share/xenoblade-launcher/shader-harness/$MANIFEST_NAME"
+# Licence notices. The runtime-native tree carries its own notices and vendored licence texts; the
+# launcher, the harness and the assets need the root notices and the harness licence directory.
+install -m 0644 "$ROOT/LICENSE" "$APPDIR/usr/share/xenoblade-launcher/LICENSE"
+install -m 0644 "$ROOT/THIRD_PARTY_NOTICES.md" \
+    "$APPDIR/usr/share/xenoblade-launcher/THIRD_PARTY_NOTICES.md"
+install -d "$APPDIR/usr/share/xenoblade-launcher/shader-harness/licenses"
+for license_file in "$ROOT"/shader-harness/licenses/*; do
+    [[ -f "$license_file" ]] || continue
+    install -m 0644 "$license_file" \
+        "$APPDIR/usr/share/xenoblade-launcher/shader-harness/licenses/$(basename "$license_file")"
+done
 
 # The native Setup and Play paths execute the title build scripts from this source closure. Build
 # products, test fixtures and VCS metadata are excluded; the managed runtime build directory and
@@ -284,6 +333,15 @@ RUNTIME_DIGEST="$(
     done | sha256sum | cut -d' ' -f1
 )"
 LAUNCHER_SHA256="$(sha256sum "$APPDIR/usr/bin/xenoblade-launcher" | cut -d' ' -f1)"
+LICENSE_SHA256="$(sha256sum "$APPDIR/usr/share/xenoblade-launcher/LICENSE" | cut -d' ' -f1)"
+NOTICES_SHA256="$(sha256sum "$APPDIR/usr/share/xenoblade-launcher/THIRD_PARTY_NOTICES.md" | cut -d' ' -f1)"
+HARNESS_LICENSES_DIGEST="$(
+    cd "$APPDIR/usr/share/xenoblade-launcher/shader-harness/licenses" && \
+    find . -type f -print0 | LC_ALL=C sort -z | \
+    while IFS= read -r -d '' file; do
+        printf '%s  %s\n' "$(sha256sum "$file" | cut -d' ' -f1)" "${file#./}"
+    done | sha256sum | cut -d' ' -f1
+)"
 cat >"$APPDIR/usr/share/xenoblade-launcher/manifest.json" <<EOF
 {
   "schema": 1,
@@ -305,6 +363,24 @@ cat >"$APPDIR/usr/share/xenoblade-launcher/manifest.json" <<EOF
   "runtime_sources": {
     "path": "usr/share/xenoblade-launcher/runtime-native",
     "digest": "$RUNTIME_DIGEST"
+  },
+  "notices": {
+    "license": {
+      "path": "usr/share/xenoblade-launcher/LICENSE",
+      "sha256": "$LICENSE_SHA256"
+    },
+    "third_party": {
+      "path": "usr/share/xenoblade-launcher/THIRD_PARTY_NOTICES.md",
+      "sha256": "$NOTICES_SHA256"
+    },
+    "shader_harness_licenses": {
+      "path": "usr/share/xenoblade-launcher/shader-harness/licenses",
+      "digest": "$HARNESS_LICENSES_DIGEST"
+    },
+    "runtime_native": {
+      "license": "usr/share/xenoblade-launcher/runtime-native/LICENSE",
+      "third_party": "usr/share/xenoblade-launcher/runtime-native/THIRD_PARTY_NOTICES.md"
+    }
   }
 }
 EOF
@@ -355,12 +431,37 @@ mkdir -p "$verify"
     die "AppImage payload is missing the shader harness"
 [[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/shader-harness/$MANIFEST_NAME" ]] || \
     die "AppImage payload is missing the shader-harness manifest"
+[[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/LICENSE" ]] || \
+    die "AppImage payload is missing the licence"
+[[ "$(sha256sum "$verify/squashfs-root/usr/share/xenoblade-launcher/LICENSE" | cut -d' ' -f1)" == "$LICENSE_SHA256" ]] || \
+    die "AppImage licence does not match the packaged identity"
+[[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/THIRD_PARTY_NOTICES.md" ]] || \
+    die "AppImage payload is missing the third-party notices"
+[[ "$(sha256sum "$verify/squashfs-root/usr/share/xenoblade-launcher/THIRD_PARTY_NOTICES.md" | cut -d' ' -f1)" == "$NOTICES_SHA256" ]] || \
+    die "AppImage third-party notices do not match the packaged identity"
+[[ -d "$verify/squashfs-root/usr/share/xenoblade-launcher/shader-harness/licenses" ]] || \
+    die "AppImage payload is missing the shader-harness licence texts"
+verify_licenses_digest="$(
+    cd "$verify/squashfs-root/usr/share/xenoblade-launcher/shader-harness/licenses" && \
+    find . -type f -print0 | LC_ALL=C sort -z | \
+    while IFS= read -r -d '' file; do
+        printf '%s  %s\n' "$(sha256sum "$file" | cut -d' ' -f1)" "${file#./}"
+    done | sha256sum | cut -d' ' -f1
+)"
+[[ "$verify_licenses_digest" == "$HARNESS_LICENSES_DIGEST" ]] || \
+    die "AppImage shader-harness licence texts do not match the packaged identity"
+[[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/runtime-native/LICENSE" ]] || \
+    die "AppImage payload is missing the runtime licence"
+[[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/runtime-native/THIRD_PARTY_NOTICES.md" ]] || \
+    die "AppImage payload is missing the runtime third-party notices"
 [[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/runtime-native/targets/xc2ns2/native/build_native_boot.sh" ]] || \
     die "AppImage payload is missing the XC2 native build script"
 [[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/runtime-native/targets/xc3ns2/native/build_native_boot.sh" ]] || \
     die "AppImage payload is missing the XC3 native build script"
 [[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/runtime-native/targets/xc1de/native/build_native_boot.sh" ]] || \
     die "AppImage payload is missing the XB1 native build script"
+[[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/runtime-native/targets/xcxns2/native/build_native_boot.sh" ]] || \
+    die "AppImage payload is missing the XBX native build script"
 verify_harness_bundle \
     "$verify/squashfs-root/usr/share/xenoblade-launcher/shader-harness/$HARNESS_NAME" \
     "" "$HARNESS_VERSION" >/dev/null || die "the harness inside the AppImage failed verification"

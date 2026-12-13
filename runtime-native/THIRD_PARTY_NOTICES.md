@@ -64,6 +64,22 @@ The nxrt parts that come from smo-recomp and ScarletNX are under GPL-3.0, like n
 
 `src/eh/unwind.cpp` and `src/eh/catch_call.cpp` rework the table walk and landing protocol of this test-only runtime (same upstream project and licence). `tests/tools/guest_build.py` and `tests/tools/unicorn_expect.py` import that project's `build_prog.py` and `unicorn_side.py` from a local `recomp/oracle/e2e` checkout at build time without copying them.
 
+## leitoga/XCX-PC-PORT (GPL-3.0)
+
+`targets/xcxns2/native/xcx_boot.cpp` adapts the Xenoblade X boot sequence and the two SDK hook
+handlers from this port at revision `f5bf9590a0eabbbcf7853ddf90a51514c8ab124f`, which is itself
+built on `weile10000/xc2-ns2-recomp`, the project's pinned upstream. The four-module loader table,
+the boot-parameter write at `sdk+0x150244` and the VammManager initializer before
+`sdk+0x14e040` follow that source.
+
+The snapshot's `LICENSE` is the GNU General Public License version 3 text (byte-identical to this
+repository's `LICENSE`, SHA-256 `3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986`),
+and its README states "GNU GPL v3"; its adapted source file carries
+`SPDX-License-Identifier: GPL-3.0-or-later`. The adaptation keeps that grant and is distributed under
+GPL-3.0-or-later. No copyright or licence notice from the snapshot is removed. The earlier
+`leitoga/xcx-switch2-port` snapshot publishes no licence file; it was read for facts only and no
+code was taken from it.
+
 ## libnx (ISC)
 
 `tests/tools/gen_hipc_vectors.py` re-implements the message packing of libnx `sf/hipc.h` and `sf/cmif.h` to produce independent test vectors. libnx is distributed under this licence:

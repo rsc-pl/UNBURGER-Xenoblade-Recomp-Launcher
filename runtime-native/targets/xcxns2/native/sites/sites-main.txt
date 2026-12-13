@@ -1,0 +1,24 @@
+# Xenoblade X (Switch 2 Edition) main: the character appearance entries.
+#
+# No scene or frame-boundary address has been verified for this image. The setter entry below is
+# the engine's bust-scale setter: it copies the character's three BustScale fractions from the source
+# vector at x1 into the appearance object at x0 + 720, 724 and 728, then clamps each axis to
+# 0.70..1.40. The runtime hooks the entry to scale the source fractions by the player's preference
+# before the engine stores them. The function was checked in the patched ExeFS of main Build ID
+# CECD404955035A51747C746CFA652E10D3EBBBB2, where it starts at 0x7100340c2c.
+#
+# The appearance apply at 0x7100340d44 receives the appearance provider in x0 and the appearance
+# object in x1. Its hook records the provider's character resource (provider+652) for the nested
+# setter call.
+#
+# The model update at 0x7100194a70 receives the model object in x0; +16 is the appearance provider
+# and +6936 is the appearance object the model build consumes. Its hook applies a stored party
+# preference to that object's transient bust vector and records the first observation of each
+# distinct identity state.
+# All three are verified entries in the same image.
+#
+# Every line is an address the lifter turns into a hook; no game bytes are here. ASCII only.
+
+entryhook 7100340c2c
+entryhook 7100340d44
+entryhook 7100194a70

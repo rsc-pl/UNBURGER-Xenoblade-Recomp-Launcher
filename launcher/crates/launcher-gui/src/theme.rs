@@ -7,11 +7,11 @@
 //!
 //! A small game-skin layer sits on top of the original tone tokens:
 //!
-//! * [`GameTheme`]: `XB2`, `XB3` and a neutral fallback. Each carries the full semantic surface
-//!   palette plus a subtle honeycomb identity (turquoise/emerald + restrained gold for XB2, muted
-//!   crimson + restrained silver for XB3). The default is *auto*: the shell follows the selected
-//!   game in the library.
-//! * [`GameThemeChoice`]: the explicit Appearance override (`Auto`/`XB2`/`XB3`/`Neutral`).
+//! * [`GameTheme`]: `XB2`, `XB3`, `XBX` and a neutral fallback. Each carries the full semantic
+//!   surface palette plus a subtle honeycomb identity (turquoise/emerald + restrained gold for XB2,
+//!   muted crimson + restrained silver for XB3, cool cyan/teal for XBX). The default is *auto*: the
+//!   shell follows the selected game in the library.
+//! * [`GameThemeChoice`]: the explicit Appearance override (`Auto`/`XB2`/`XB3`/`XBX`/`Neutral`).
 //! * [`MotionChoice`]: `Full` or `Reduced motion`. Animation is only ever driven by an operation
 //!   that is already running; nothing ticks while the shell is idle.
 //!
@@ -31,7 +31,7 @@ use std::fmt;
 use iced::gradient;
 use iced::theme::Palette;
 use iced::widget::{
-    button, checkbox, container, pick_list, progress_bar, radio, scrollable, text_input,
+    button, checkbox, container, pick_list, progress_bar, radio, scrollable, slider, text_input,
 };
 use iced::{Background, Border, Color, Radians, Shadow, Theme, Vector};
 use launcher_core::game::GameKind;
@@ -85,16 +85,23 @@ pub enum ResolvedTheme {
 pub enum GameTheme {
     Xb2,
     Xb3,
+    Xcx,
     Neutral,
 }
 
 impl GameTheme {
-    pub const ALL: [GameTheme; 3] = [GameTheme::Xb2, GameTheme::Xb3, GameTheme::Neutral];
+    pub const ALL: [GameTheme; 4] = [
+        GameTheme::Xb2,
+        GameTheme::Xb3,
+        GameTheme::Xcx,
+        GameTheme::Neutral,
+    ];
 
     pub const fn id(self) -> &'static str {
         match self {
             GameTheme::Xb2 => "xb2",
             GameTheme::Xb3 => "xb3",
+            GameTheme::Xcx => "xcx",
             GameTheme::Neutral => "neutral",
         }
     }
@@ -103,6 +110,7 @@ impl GameTheme {
         match self {
             GameTheme::Xb2 => "XB2",
             GameTheme::Xb3 => "XB3",
+            GameTheme::Xcx => "XBX",
             GameTheme::Neutral => "Neutral",
         }
     }
@@ -112,7 +120,8 @@ impl GameTheme {
         match game {
             GameKind::Xc2 => GameTheme::Xb2,
             GameKind::Xc3 => GameTheme::Xb3,
-            // XB1 uses the neutral shell: no XB1 brand palette is part of this build.
+            GameKind::Xcx => GameTheme::Xcx,
+            // XB1 uses the neutral slate shell: no brand palette for it is part of this build.
             GameKind::Xc1 => GameTheme::Neutral,
         }
     }
@@ -121,6 +130,7 @@ impl GameTheme {
         match self {
             GameTheme::Xb2 => &XB2_GAME_PALETTE,
             GameTheme::Xb3 => &XB3_GAME_PALETTE,
+            GameTheme::Xcx => &XCX_GAME_PALETTE,
             GameTheme::Neutral => &NEUTRAL_GAME_PALETTE,
         }
     }
@@ -130,6 +140,7 @@ impl GameTheme {
         let (dark, light) = match self {
             GameTheme::Xb2 => (XB2_DARK, XB2_LIGHT),
             GameTheme::Xb3 => (XB3_DARK, XB3_LIGHT),
+            GameTheme::Xcx => (XCX_DARK, XCX_LIGHT),
             GameTheme::Neutral => (NEUTRAL_DARK, NEUTRAL_LIGHT),
         };
         match tone {
@@ -152,14 +163,16 @@ pub enum GameThemeChoice {
     Auto,
     Xb2,
     Xb3,
+    Xcx,
     Neutral,
 }
 
 impl GameThemeChoice {
-    pub const ALL: [GameThemeChoice; 4] = [
+    pub const ALL: [GameThemeChoice; 5] = [
         GameThemeChoice::Auto,
         GameThemeChoice::Xb2,
         GameThemeChoice::Xb3,
+        GameThemeChoice::Xcx,
         GameThemeChoice::Neutral,
     ];
 
@@ -168,6 +181,7 @@ impl GameThemeChoice {
             GameThemeChoice::Auto => "Auto (follow game)",
             GameThemeChoice::Xb2 => "XB2",
             GameThemeChoice::Xb3 => "XB3",
+            GameThemeChoice::Xcx => "XBX",
             GameThemeChoice::Neutral => "Neutral",
         }
     }
@@ -177,6 +191,7 @@ impl GameThemeChoice {
             GameThemeChoice::Auto => GameTheme::for_game(selected_game),
             GameThemeChoice::Xb2 => GameTheme::Xb2,
             GameThemeChoice::Xb3 => GameTheme::Xb3,
+            GameThemeChoice::Xcx => GameTheme::Xcx,
             GameThemeChoice::Neutral => GameTheme::Neutral,
         }
     }
@@ -237,9 +252,9 @@ pub struct HoneycombSkin {
     pub radius: f32,
     /// Peak stroke alpha for the accent lines in a dark tone.
     pub accent_alpha: f32,
-    /// Peak stroke alpha for the restrained metal (gold/silver) lines.
+    /// Peak stroke alpha for the detail lines.
     pub detail_alpha: f32,
-    /// One cell in this many uses the metal tone; `0` disables the metal tint entirely.
+    /// One cell in this many uses the detail tone; `0` disables the detail tint entirely.
     pub detail_every: u16,
     /// Strength of the fade toward the window edges (`0.0..=1.0`).
     pub edge_fade: f32,
@@ -265,6 +280,15 @@ pub static XB3_HONEYCOMB: HoneycombSkin = HoneycombSkin {
     edge_fade: 0.88,
 };
 
+/// XBX: cool cyan/teal canvas with deep teal detail cells and a finer mesh.
+pub static XCX_HONEYCOMB: HoneycombSkin = HoneycombSkin {
+    radius: 30.0,
+    accent_alpha: 0.055,
+    detail_alpha: 0.06,
+    detail_every: 4,
+    edge_fade: 0.9,
+};
+
 /// Neutral: a quieter slate mesh with the cool blue accent and no strong metal tint.
 pub static NEUTRAL_HONEYCOMB: HoneycombSkin = HoneycombSkin {
     radius: 36.0,
@@ -274,8 +298,8 @@ pub static NEUTRAL_HONEYCOMB: HoneycombSkin = HoneycombSkin {
     edge_fade: 0.84,
 };
 
-/// Accent identity for a game skin. `detail` is the restrained metal accent (gold for XB2, silver
-/// for XB3); `accent_soft` is the low-contrast selected wash.
+/// Accent identity for a game skin. `detail` is the restrained secondary accent (warm gold for
+/// XB2, silver for XB3, deep teal for XBX); `accent_soft` is the low-contrast selected wash.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GamePalette {
     pub id: &'static str,
@@ -307,6 +331,17 @@ pub const XB3_GAME_PALETTE: GamePalette = GamePalette {
     accent_soft: Color::from_rgb8(0x2c, 0x1c, 0x22),
     detail: Color::from_rgb8(0xc8, 0xcd, 0xd6),
     honeycomb: XB3_HONEYCOMB,
+};
+
+/// XBX: cool cyan on deep blue-teal surfaces, with a deeper teal secondary for detail cells.
+pub const XCX_GAME_PALETTE: GamePalette = GamePalette {
+    id: "xcx",
+    label: "XBX",
+    accent: Color::from_rgb8(0x39, 0xc5, 0xd6),
+    accent_strong: Color::from_rgb8(0x6f, 0xe3, 0xf0),
+    accent_soft: Color::from_rgb8(0x10, 0x2d, 0x3b),
+    detail: Color::from_rgb8(0x20, 0x7b, 0x91),
+    honeycomb: XCX_HONEYCOMB,
 };
 
 /// Neutral: a calm slate skin with a cool blue accent.
@@ -420,6 +455,40 @@ const XB3_LIGHT: ThemePalette = ThemePalette {
     danger: Color::from_rgb8(0xa5, 0x2f, 0x3c),
     focus: Color::from_rgb8(0xa6, 0x2f, 0x3e),
     disabled: Color::from_rgb8(0x99, 0xa1, 0xac),
+};
+
+const XCX_DARK: ThemePalette = ThemePalette {
+    background: Color::from_rgb8(0x10, 0x1c, 0x26),
+    surface: Color::from_rgb8(0x14, 0x25, 0x2f),
+    surface_alt: Color::from_rgb8(0x1b, 0x35, 0x42),
+    surface_selected: Color::from_rgb8(0x10, 0x2d, 0x3b),
+    border: Color::from_rgb8(0x24, 0x50, 0x5e),
+    text: Color::from_rgb8(0xe8, 0xf6, 0xf8),
+    text_muted: Color::from_rgb8(0x9d, 0xbb, 0xc5),
+    accent: XCX_GAME_PALETTE.accent,
+    accent_strong: XCX_GAME_PALETTE.accent_strong,
+    success: Color::from_rgb8(0x3f, 0xc9, 0x8a),
+    warning: Color::from_rgb8(0xd9, 0xb4, 0x5a),
+    danger: Color::from_rgb8(0xff, 0x6f, 0x7d),
+    focus: Color::from_rgb8(0x7a, 0xf0, 0xf5),
+    disabled: Color::from_rgb8(0x6a, 0x87, 0x94),
+};
+
+const XCX_LIGHT: ThemePalette = ThemePalette {
+    background: Color::from_rgb8(0xed, 0xf6, 0xf7),
+    surface: Color::from_rgb8(0xff, 0xff, 0xff),
+    surface_alt: Color::from_rgb8(0xe0, 0xf0, 0xf2),
+    surface_selected: Color::from_rgb8(0xcf, 0xea, 0xee),
+    border: Color::from_rgb8(0xbc, 0xd6, 0xdb),
+    text: Color::from_rgb8(0x0a, 0x1c, 0x22),
+    text_muted: Color::from_rgb8(0x2f, 0x4c, 0x56),
+    accent: Color::from_rgb8(0x0e, 0x65, 0x73),
+    accent_strong: Color::from_rgb8(0x20, 0x7b, 0x91),
+    success: Color::from_rgb8(0x23, 0x7a, 0x51),
+    warning: Color::from_rgb8(0x8a, 0x62, 0x0f),
+    danger: Color::from_rgb8(0xb0, 0x30, 0x3c),
+    focus: Color::from_rgb8(0x0e, 0x65, 0x73),
+    disabled: Color::from_rgb8(0x8a, 0xa4, 0xaa),
 };
 
 const NEUTRAL_DARK: ThemePalette = ThemePalette {
@@ -617,6 +686,8 @@ impl ResolvedTheme {
             (GameTheme::Xb2, ResolvedTheme::Light) => "XB2 Light",
             (GameTheme::Xb3, ResolvedTheme::Dark) => "XB3 Dark",
             (GameTheme::Xb3, ResolvedTheme::Light) => "XB3 Light",
+            (GameTheme::Xcx, ResolvedTheme::Dark) => "XBX Dark",
+            (GameTheme::Xcx, ResolvedTheme::Light) => "XBX Light",
             (GameTheme::Neutral, ResolvedTheme::Dark) => "Neutral Dark",
             (GameTheme::Neutral, ResolvedTheme::Light) => "Neutral Light",
         }
@@ -1250,6 +1321,29 @@ pub fn checkbox_style(t: ThemeTokens) -> impl Fn(&Theme, checkbox::Status) -> ch
     }
 }
 
+pub fn slider_style(t: ThemeTokens) -> impl Fn(&Theme, slider::Status) -> slider::Style {
+    move |_theme, status| {
+        let palette = t.palette;
+        let active = match status {
+            slider::Status::Active => palette.accent,
+            slider::Status::Hovered | slider::Status::Dragged => palette.accent_strong,
+        };
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (active.into(), palette.surface_alt.into()),
+                width: 4.0,
+                border: border(palette.border, 0.0, 2.0),
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius: 7.0 },
+                background: active.into(),
+                border_width: 1.0,
+                border_color: palette.border,
+            },
+        }
+    }
+}
+
 pub fn radio_style(t: ThemeTokens) -> impl Fn(&Theme, radio::Status) -> radio::Style {
     move |_theme, status| {
         let (is_selected, hovered) = match status {
@@ -1377,6 +1471,8 @@ mod tests {
         let auto = UiPreferences::default();
         assert_eq!(auto.resolve_game(GameKind::Xc2), GameTheme::Xb2);
         assert_eq!(auto.resolve_game(GameKind::Xc3), GameTheme::Xb3);
+        assert_eq!(auto.resolve_game(GameKind::Xc1), GameTheme::Neutral);
+        assert_eq!(auto.resolve_game(GameKind::Xcx), GameTheme::Xcx);
 
         let pinned = UiPreferences {
             game_theme: GameThemeChoice::Xb3,
@@ -1384,12 +1480,88 @@ mod tests {
         };
         assert_eq!(pinned.resolve_game(GameKind::Xc2), GameTheme::Xb3);
         assert_eq!(pinned.resolve_game(GameKind::Xc3), GameTheme::Xb3);
+        assert_eq!(pinned.resolve_game(GameKind::Xcx), GameTheme::Xb3);
 
         let neutral = UiPreferences {
             game_theme: GameThemeChoice::Neutral,
             ..UiPreferences::default()
         };
         assert_eq!(neutral.resolve_game(GameKind::Xc2), GameTheme::Neutral);
+        assert_eq!(neutral.resolve_game(GameKind::Xcx), GameTheme::Neutral);
+
+        let xcx = UiPreferences {
+            game_theme: GameThemeChoice::Xcx,
+            ..UiPreferences::default()
+        };
+        assert_eq!(xcx.resolve_game(GameKind::Xc2), GameTheme::Xcx);
+        assert_eq!(xcx.resolve_game(GameKind::Xc1), GameTheme::Xcx);
+    }
+
+    #[test]
+    fn every_library_game_selects_a_distinct_skin_and_palette() {
+        let auto = UiPreferences::default();
+        let mut themes = Vec::new();
+        let mut accents = Vec::new();
+        for game in GameKind::ALL {
+            let theme = auto.resolve_game(game);
+            assert!(
+                !themes.contains(&theme),
+                "{game:?} reused {theme:?} from another library game"
+            );
+            themes.push(theme);
+
+            let tokens = auto.tokens(true, game);
+            assert_eq!(tokens.game.id, theme.id());
+            assert_eq!(tokens.game.label, theme.label());
+            assert_eq!(tokens.palette.accent, tokens.game.accent);
+            assert!(
+                !accents.contains(&tokens.game.accent),
+                "{game:?} reused another game's accent"
+            );
+            accents.push(tokens.game.accent);
+        }
+        assert_eq!(themes.len(), 4);
+        assert_eq!(
+            themes,
+            [
+                GameTheme::Xb2,
+                GameTheme::Xb3,
+                GameTheme::Neutral,
+                GameTheme::Xcx
+            ]
+        );
+    }
+
+    #[test]
+    fn game_theme_choices_resolve_every_explicit_skin() {
+        for game in GameKind::ALL {
+            assert_eq!(
+                GameThemeChoice::Xb2.resolve(game),
+                GameTheme::Xb2,
+                "pinned XB2"
+            );
+            assert_eq!(
+                GameThemeChoice::Xb3.resolve(game),
+                GameTheme::Xb3,
+                "pinned XB3"
+            );
+            assert_eq!(
+                GameThemeChoice::Xcx.resolve(game),
+                GameTheme::Xcx,
+                "pinned XBX"
+            );
+            assert_eq!(
+                GameThemeChoice::Neutral.resolve(game),
+                GameTheme::Neutral,
+                "pinned Neutral"
+            );
+            assert_eq!(
+                GameThemeChoice::Auto.resolve(game),
+                GameTheme::for_game(game),
+                "auto follows the library game"
+            );
+        }
+        assert_eq!(GameThemeChoice::ALL.len(), 5);
     }
 
     #[test]
@@ -1417,6 +1589,40 @@ mod tests {
                 .game
                 .honeycomb,
             NEUTRAL_HONEYCOMB
+        );
+
+        let xcx_dark = ResolvedTheme::Dark.tokens(GameTheme::Xcx);
+        let xcx_light = ResolvedTheme::Light.tokens(GameTheme::Xcx);
+        assert_eq!(xcx_dark.game.id, "xcx");
+        assert_eq!(xcx_dark.game.label, "XBX");
+        assert_eq!(xcx_dark.game.honeycomb, XCX_HONEYCOMB);
+        assert_eq!(xcx_light.game.honeycomb, XCX_HONEYCOMB);
+        assert_eq!(xcx_dark.palette.accent, XCX_GAME_PALETTE.accent);
+        assert_eq!(
+            xcx_dark.palette.surface_selected,
+            XCX_GAME_PALETTE.accent_soft
+        );
+        assert_eq!(
+            xcx_dark.palette.background,
+            Color::from_rgb8(0x10, 0x1c, 0x26)
+        );
+        assert_ne!(
+            xcx_dark.palette.accent,
+            ResolvedTheme::Dark.tokens(GameTheme::Xb2).palette.accent
+        );
+        assert_ne!(
+            xcx_dark.palette.background,
+            ResolvedTheme::Dark
+                .tokens(GameTheme::Xb2)
+                .palette
+                .background
+        );
+        assert_ne!(
+            xcx_dark.palette.background,
+            ResolvedTheme::Dark
+                .tokens(GameTheme::Neutral)
+                .palette
+                .background
         );
     }
 
@@ -1497,18 +1703,23 @@ mod tests {
         // the cached background pipeline and is never read from disk.
         let xb2 = GameTheme::Xb2.palette().honeycomb;
         let xb3 = GameTheme::Xb3.palette().honeycomb;
+        let xcx = GameTheme::Xcx.palette().honeycomb;
         let neutral = GameTheme::Neutral.palette().honeycomb;
         assert_eq!(xb2, XB2_HONEYCOMB);
         assert_eq!(xb3, XB3_HONEYCOMB);
+        assert_eq!(xcx, XCX_HONEYCOMB);
         assert_eq!(neutral, NEUTRAL_HONEYCOMB);
         assert_ne!(xb2, xb3);
-        for skin in [xb2, xb3, neutral] {
+        assert_ne!(xcx, xb2);
+        assert_ne!(xcx, xb3);
+        assert_ne!(xcx, neutral);
+        for skin in [xb2, xb3, xcx, neutral] {
             assert!(skin.radius >= 24.0);
             assert!(skin.accent_alpha > 0.0 && skin.accent_alpha <= 0.2);
             assert!(skin.detail_alpha > 0.0 && skin.detail_alpha <= 0.2);
             assert!(skin.edge_fade > 0.0 && skin.edge_fade <= 1.0);
         }
-        assert!(xb2.detail_every > 0 && xb3.detail_every > 0);
+        assert!(xb2.detail_every > 0 && xb3.detail_every > 0 && xcx.detail_every > 0);
     }
 
     #[test]

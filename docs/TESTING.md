@@ -198,10 +198,10 @@ source; there is no separate accepted artifact and no historical archive hash to
 
 `./build-appimage.sh` builds the release binary and the current-source harness, assembles the
 AppDir with the `runtime-native` source closure, creates the image and then extracts it to check
-the launcher, both title build scripts, the harness archive and its manifest. The minimum resource
-set is: `spirv-val` is not required, .NET is not required on the target machine, and no game data
-or private input is read. See [`BUILD.md`](BUILD.md) for the prerequisites and the payload
-contents. A visual start remains an explicit manual step.
+the launcher, the four title build scripts, the harness archive and its manifest. The minimum
+resource set is: `spirv-val` is not required, .NET is not required on the target machine, and no
+game data or private input is read. See [`BUILD.md`](BUILD.md) for the prerequisites and the
+payload contents. A visual start remains an explicit manual step.
 
 ## Fixtures and negative coverage
 

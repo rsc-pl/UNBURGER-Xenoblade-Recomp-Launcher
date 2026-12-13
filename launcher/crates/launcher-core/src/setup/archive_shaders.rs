@@ -253,6 +253,8 @@ impl ArchiveShaderLayout {
             // XB1 has no verified archive file name; the same RomFS root is used and discovery
             // fails closed when no known archive is present.
             crate::game::GameKind::Xc1 => install_root.join("romfs"),
+            // XBX exposes the imported RomFS at the install root and proves it with `sts.ard`.
+            crate::game::GameKind::Xcx => install_root.join("romfs"),
         };
         let archive = discover_archive(&romfs).ok_or_else(|| {
             format!(
@@ -581,6 +583,7 @@ fn infer_game(install_root: &Path) -> crate::game::GameKind {
     for game in [
         crate::game::GameKind::Xc3,
         crate::game::GameKind::Xc1,
+        crate::game::GameKind::Xcx,
         crate::game::GameKind::Xc2,
     ] {
         if install_root.join(game.profile().executable).is_file() {
@@ -2150,6 +2153,10 @@ pub fn discovery_run_command(
         // shape so a scripted pass would still start `xc1_boot` correctly.
         crate::game::GameKind::Xc1 => {
             crate::setup::xb1::xb1_native_run_command(install_root, executable, log, true, false)
+        }
+        // XBX uses its own boot environment and the same bounded headless shape.
+        crate::game::GameKind::Xcx => {
+            crate::setup::xcx::xcx_native_run_command(install_root, executable, log, true, false)
         }
     };
     let out = discovery_dir(install_root).join("out");

@@ -89,8 +89,8 @@ it does not silently disable the renderer.
 The graphics suite requires the Khronos validation layer and must run serially (`-j1`); without the
 layer its groups fail explicitly. See [`TESTING.md`](TESTING.md).
 
-Setup builds the same production runtime without a separate manual step. Both title build scripts
-source `runtime-native/targets/shared/prepare_runtime_build.sh`, which uses one managed build
+Setup builds the same production runtime without a separate manual step. Every title build script
+sources `runtime-native/targets/shared/prepare_runtime_build.sh`, which uses one managed build
 directory: `NXRT_GFX_BUILD` when set, otherwise
 `$XDG_CACHE_HOME/xenoblade-launcher/runtime-build` (or `$HOME/.cache/...`). When that directory is
 absent or does not describe this CMake project, the script configures it with `NXRT_BUILD_GFX=ON`,
@@ -110,12 +110,20 @@ cmake -S runtime-native -B "$TASK_ROOT/xc2-native-xb3-build" -G Ninja \
 cmake -S runtime-native -B "$TASK_ROOT/xc2-native-xb1-build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DNXRT_BUILD_GAMES=ON -DNXRT_GAMES=xc1de -DNXRT_TEST_GAME=xc1de
+
+cmake -S runtime-native -B "$TASK_ROOT/xc2-native-xcx-build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DNXRT_BUILD_GAMES=ON -DNXRT_GAMES=xcxns2 -DNXRT_TEST_GAME=xcxns2
 ```
 
 `xc1de` is the Xenoblade 1 Definitive Edition game boundary. It builds the data and core libraries
 that `xc1_boot` compiles in; the boot body itself is
 `runtime-native/targets/xc1de/native/xc1_boot.cpp`, and the native build script is
 `runtime-native/targets/xc1de/native/build_native_boot.sh`.
+
+`xcxns2` is the Xenoblade X Definitive Edition boundary. Its boot is built by
+`runtime-native/targets/xcxns2/native/build_native_boot.sh`; the dump uses four ExeFS modules and
+the `sts.ard` RomFS archive.
 
 ## Shader harness
 
@@ -170,7 +178,9 @@ manifest-less legacy harness keeps its conservative byte identity.
 
 ```bash
 ./build-appimage.sh --help
-./build-appimage.sh
+./build-appimage.sh              # GLIBC 2.39 (default release profile)
+./build-appimage.sh --latest     # host toolchain, no GLIBC ceiling
+./build-appimage.sh --glibc 2.39  # explicit ABI target and ceiling
 ```
 
 The script builds the launcher in release mode, builds the shader harness from the current public
@@ -182,29 +192,32 @@ sites use `--owner=0 --group=0 --numeric-owner`, and the script rejects a distri
 another owner. The harness archive SHA-256, the image SHA-256 and the distribution archive SHA-256
 are written after packaging. None is compared with a historical value.
 
-An official release can set `XC2_RELEASE_GLIBC` to the oldest supported glibc ABI and
-`XC2_MAX_GLIBC` to enforce it. The current release workflow uses `2.39` for both, for example
-`XC2_RELEASE_GLIBC=2.39 XC2_MAX_GLIBC=2.39 ./build-appimage.sh`. The launcher is then linked with
-Zig's glibc ABI stubs, which keeps it runnable on a newer host while importing the older symbol
-versions. The script reports the highest imported GLIBC version, and a newer requirement becomes a
-build failure. Without `XC2_RELEASE_GLIBC` the host toolchain decides the floor, which is
-appropriate for a local build.
+The default release profile targets GLIBC 2.39 using Zig's ABI stubs and rejects a launcher
+that imports newer GLIBC symbols. `--glibc VERSION` selects a different target and ceiling.
+`--latest` uses the host toolchain without a GLIBC ceiling; the actual requirement depends on
+the symbols imported by the resulting binary. It does not download or update glibc.
+The script reports the highest imported GLIBC version in every profile.
+
+The legacy environment inputs `XC2_RELEASE_GLIBC` and `XC2_MAX_GLIBC` remain supported. The
+first defaults to 2.39 and the second defaults to the selected link ABI. An explicitly empty
+value disables the corresponding setting. Explicit GLIBC profile flags override both inputs.
 
 The AppDir carries the launcher, its desktop entry, the icon, the harness archive with its
-manifest and the `runtime-native` source closure (sources, headers, CMake files, vendored
-dependencies and title build scripts). Bytecode, object files, compiled archives and test trees are
-excluded. Setup reads that read-only closure and writes its build tree, caches and game install to
-managed writable locations under `$XDG_CACHE_HOME`, `$XDG_DATA_HOME` or the player's chosen
-install root, so a mounted image and an extracted image behave the same way.
+manifest, the licence notices (root `LICENSE`, `THIRD_PARTY_NOTICES.md`, the shader-harness licence
+texts and the `runtime-native` notices) and the `runtime-native` source closure (sources, headers,
+CMake files, vendored dependencies and title build scripts). Bytecode, object files, compiled
+archives and test trees are excluded. Setup reads that read-only closure and writes its build tree,
+caches and game install to managed writable locations under `$XDG_CACHE_HOME`, `$XDG_DATA_HOME` or
+the player's chosen install root, so a mounted image and an extracted image behave the same way.
 
 `appimagetool` is taken from `PATH` when installed; otherwise it is downloaded from its pinned
 release URL into the managed tool cache and its SHA-256 is verified. The script extracts the
-finished image and checks the launcher, both title build scripts, the harness archive and its
-manifest, and that no private root entry is bundled.
+finished image and checks the launcher, the four title build scripts, the harness archive and its
+manifest, the licence and notice files, and that no private root entry is bundled.
 
 Build prerequisites are a Rust toolchain, `cargo`, `tar`, `xz`, `zstd`, `sha256sum`, `install`,
 `find`, `python3`, `curl`, binutils for `strings` and `readelf`, and any .NET 10 SDK for the source
-harness build. `XC2_RELEASE_GLIBC` also needs Zig. Running the image needs FUSE;
+harness build. The default release profile and `--glibc VERSION` also need Zig. Running the image needs FUSE;
 `--appimage-extract-and-run` works when FUSE is unavailable.
 
 The AppDir does not contain Proton, game data, saves, the private workspace or a previous package
@@ -216,11 +229,10 @@ bundle. A source build reads only public inputs and declared public downloads.
   launcher payload and the downloaded `appimagetool` are verified against manifests or checksums
   generated during the build; no historical artifact hash is required.
 - The image contains no compiled title binaries. A distributed AppImage is built against the
-  configured `XC2_RELEASE_GLIBC` ceiling (2.39 for the current release workflow). Without that
-  setting the host toolchain decides the floor; with it, Zig's ABI stubs keep the launcher runnable
-  on a newer host while importing the older symbol versions. `XC2_MAX_GLIBC` turns a newer
-  requirement into a build failure, and `readelf --version-info` reports what the binary actually
-  imports. The ceiling is a build target, not a portability claim: run the image on the oldest
+  selected GLIBC ABI (2.39 by default). With `--latest`, the host toolchain decides the floor;
+  otherwise Zig's ABI stubs keep the launcher runnable on a newer host while importing the older
+  symbol versions. The selected ceiling turns a newer requirement into a build failure, and
+  `readelf --version-info` reports what the binary actually imports. The ceiling is a build target, not a portability claim: run the image on the oldest
   supported distribution before claiming that floor.
 - Setup builds the title executables on the player's host from the shipped source closure. Their
   GLIBC, C++ runtime and media-library requirements follow that host toolchain and its libraries,

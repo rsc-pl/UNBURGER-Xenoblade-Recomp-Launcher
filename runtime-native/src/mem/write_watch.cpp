@@ -316,7 +316,7 @@ LONG CALLBACK on_fault(EXCEPTION_POINTERS* ep) {
             SharedLock lk(r);
             const uint64_t pg = (addr - r->base) / kPage;
             // guard() (exclusive lock) may have guarded the page since guarded_at above: under the shared lock the bit is final. Releasing a
-            // guarded page cleared its armed bit and left it no-access with nobody to claim the fault (a crash in Dagsion).
+            // guarded page cleared its armed bit and left it no-access with nobody to claim the fault.
             if (test(r->guard.get(), pg)) { guarded_now = true; continue; }
             if (pass == 0 && !test(r->prot.get(), pg)) continue;
             const bool mine = release_page(r, pg);

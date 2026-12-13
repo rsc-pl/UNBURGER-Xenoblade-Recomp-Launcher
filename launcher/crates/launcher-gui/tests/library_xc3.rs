@@ -78,13 +78,15 @@ fn the_library_shows_both_games_and_marks_the_selected_profile() {
     let app = app_at(&root, &config);
 
     let library = app.game_library();
-    assert_eq!(library.len(), 3);
+    assert_eq!(library.len(), 4);
     assert_eq!(library[0].game, GameKind::Xc2);
     assert_eq!(library[1].game, GameKind::Xc3);
     assert_eq!(library[2].game, GameKind::Xc1);
+    assert_eq!(library[3].game, GameKind::Xcx);
     assert!(library[0].selected);
     assert!(!library[1].selected);
     assert!(!library[2].selected);
+    assert!(!library[3].selected);
     assert_eq!(
         library[0].install_root.as_deref(),
         Some(root.as_path()),
@@ -98,9 +100,14 @@ fn the_library_shows_both_games_and_marks_the_selected_profile() {
         library[2].install_root.is_none(),
         "the XB1 row never inherits the XC2 root"
     );
+    assert!(
+        library[3].install_root.is_none(),
+        "the XBX row never inherits the XC2 root"
+    );
     assert!(library[0].setup_available);
     assert!(library[1].setup_available, "XC3 extraction is available");
     assert!(library[2].setup_available, "XB1 extraction is available");
+    assert!(library[3].setup_available, "XBX extraction is available");
     assert!(library[0].runtime_available);
     assert!(
         library[1].runtime_available,
@@ -109,6 +116,10 @@ fn the_library_shows_both_games_and_marks_the_selected_profile() {
     assert!(
         library[2].runtime_available,
         "the XB1 native runtime adapter is wired"
+    );
+    assert!(
+        library[3].runtime_available,
+        "the XBX native runtime adapter is wired"
     );
 }
 
@@ -406,7 +417,10 @@ fn xc3_summary_names_its_own_executable_and_plan() {
         lines.contains("IPS-patched before the native link"),
         "{lines}"
     );
-    assert!(lines.contains("Voice subtitles: off"), "{lines}");
+    assert!(
+        !lines.contains("Voice subtitles"),
+        "XB3 has no voice-subtitle stage: {lines}"
+    );
     assert!(lines.contains("native ELF"), "{lines}");
 }
 

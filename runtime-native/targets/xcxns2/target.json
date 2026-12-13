@@ -1,0 +1,303 @@
+{
+  "schema": "nxrt.game_target/1",
+  "warning": "Declarative target facts for the native Linux build. No game data is present and no binary is produced by this description.",
+  "id": "xcxns2",
+  "title": "Xenoblade X Definitive Edition (Switch 2 Edition)",
+  "product": "Xenoblade X NS2 PC",
+  "short_title": "Xenoblade X",
+  "base_title_id": "0100453019AA8000",
+  "runtime_program_id": "0100453019AA8000",
+  "recompiled_program_id": "0400453019AA8001",
+  "recompiler_config_title_id": "0400453019AA8001",
+  "title_id_note": "The base application keeps the Definitive Edition title id 0100453019AA8000. The Switch 2 program is 0400453019AA8001; the reference port's .nup is named [0400453019AA8001][2.0.0]. The Switch 1 update 0100453019AA8800 is a different release and is never accepted as this target.",
+  "user_version": "NS2 Edition 2.0.0",
+  "display_version": "2.0.0",
+  "nup_title_version": null,
+  "nup_title_version_note": "The per-title version field of the Switch 2 .nup is not recorded by the reference material. The importer reads the title table and never assumes 0.",
+  "platform": "Switch2",
+  "main_base": "0x7100000000",
+  "main_base_note": "The console loader's main base. Lifting is base-relative inside a module; the boot maps main there.",
+  "main_build_id": "CECD404955035A51747C746CFA652E10D3EBBBB2",
+  "main_build_id_note": "Published 40-hex Build ID, also targeted by the Switch 2 UNBURGER 0.5.0 IPS. The installed NSO0 header carries the full 64-hex value; the launcher compares the documented 40-hex prefix and never pads it.",
+  "engine": "Monolith Soft engine; NintendoSDK/NVN2 generation not yet established (the sdk image differs from the XC2 3.0.1 one at the boot sites recorded here)",
+  "modules": [
+    {
+      "name": "main",
+      "base": "0x7100000000",
+      "build_id": "CECD404955035A51747C746CFA652E10D3EBBBB2",
+      "size": 18159082,
+      "module_index": 0,
+      "loader_position": 1,
+      "note": "Switch 2 program main NSO0; the header at 0x40 carries this Build ID."
+    },
+    {
+      "name": "sdk",
+      "base": "0x7500000000",
+      "build_id": "DFB937C3D3E764F8393C5CE38DD276BF49B6BFE8",
+      "size": 7325970,
+      "module_index": 1,
+      "loader_position": 3,
+      "note": "Nintendo SDK image of the Switch 2 program. Not byte-identical to the XC2/XC1 3.0.1 sdk: its boot functions sit at different offsets."
+    },
+    {
+      "name": "subsdk0",
+      "base": "0x7600000000",
+      "build_id": "03D74164C82E09504DCC218AE4493F62292EA21D",
+      "size": 748651,
+      "module_index": 2,
+      "loader_position": 2,
+      "note": "Third module in loader order. The reference boot treats it as an ordinary NSO0."
+    },
+    {
+      "name": "rtld",
+      "base": "0x7700000000",
+      "build_id": "E8D03A20F69A04DE1AA5EE3AF3DF0FCE64FBBF15",
+      "size": 10477,
+      "module_index": 3,
+      "loader_position": 0,
+      "note": "Process entry image of the Switch 2 program. Not byte-identical to the XC2/XC1 3.0.1 rtld: the helper at the XC2 0x1470 point is at 0x16b0 here."
+    }
+  ],
+  "loader_order": [
+    "rtld",
+    "main",
+    "subsdk0",
+    "sdk"
+  ],
+  "module_index_order": [
+    "main",
+    "sdk",
+    "subsdk0",
+    "rtld"
+  ],
+  "release_module_count": 4,
+  "retail_module_count": 4,
+  "exefs_layout": {
+    "format": "NSO0",
+    "module_count": 4,
+    "modules": [
+      "main",
+      "sdk",
+      "subsdk0",
+      "rtld"
+    ],
+    "build_id_offset": "0x40",
+    "npdm_size": 1860,
+    "note": "The four modules and main.npdm are the whole ExeFS. There is no subsdk1..3 in this dump; an installer must not invent them or reuse the seven-module module table of the other Xenoblade targets."
+  },
+  "address_space": {
+    "module_window": "0x7100000000 to 0x7700000000 (the four module bases); the runtime heap view begins at 0x7800000000",
+    "relocation": "base-relative lift; each module is mapped at its own base and the host image stays low (-fno-pie)",
+    "bucket": "0x40000"
+  },
+  "entry_points": {
+    "process": {
+      "module": "rtld",
+      "offset": "0x0",
+      "verified": true,
+      "note": "The console loader calls rtld offset 0 with x0 = 0 and x1 = the adopted main thread handle."
+    },
+    "extra_entries": {
+      "rtld": [
+        "0x0",
+        "0x16b0"
+      ]
+    },
+    "nnmain": null,
+    "nnmain_note": "No nnMain address is verified for this main Build ID. The reference boot still carries the XC2 nnMain offset on its optional --entry main path; that address belongs to another title and the native target does not use it."
+  },
+  "hook_sites": [
+    {
+      "module": "sdk",
+      "offset": "0x150244",
+      "absolute": "0x7500150244",
+      "kind": "entry",
+      "required": true,
+      "purpose": "ThreadManagerImplByHorizon constructor. The host writes the adopted main thread handle into the boot parameter block reached through the pointer at sdk+0xddfbd0 at this entry, before the constructor body runs.",
+      "detail": {
+        "boot_parameter_pointer": "0xddfbd0"
+      },
+      "verified_by": "reference port boot; the supported dump's runtime boot writes the boot parameter block at this entry"
+    },
+    {
+      "module": "sdk",
+      "offset": "0x14e040",
+      "absolute": "0x750014e040",
+      "kind": "entry",
+      "required": true,
+      "purpose": "VammManager::AllocateAddressRegion. Nothing in the ExeFS calls InitializeIfEnabled, so the manager's allocator at +0x40 is null; the host runs the initializer at sdk+0x14de3c before the first allocation.",
+      "detail": {
+        "initialize_if_enabled": "0x14de3c"
+      },
+      "verified_by": "reference port boot; the supported dump's runtime boot runs the initializer before the first allocation"
+    },
+    {
+      "module": "rtld",
+      "offset": "0x16b0",
+      "absolute": "0x77000016b0",
+      "kind": "entry",
+      "required": false,
+      "purpose": "Flag-setting helper at the point the XC2 image has its PLT0 helper. The address is declared so the lift roots it; the reference run never reached it.",
+      "verified_by": "reference port: declared, not reached"
+    }
+  ],
+  "scene_hooks": {
+    "required": [],
+    "optional": [],
+    "note": "No main-image scene or frame-boundary address has been verified for this Build ID. sites-main.txt holds the three character appearance entries (setter 0x7100340c2c, apply 0x7100340d44, model update 0x7100194a70), none of which is a scene or frame site; the reference port disables every XC2 main hook for this title, and an address from another title's main is never transplanted."
+  },
+  "services": {
+    "system_resource_size": "0x6000000",
+    "main_thread_stack": "0x100000",
+    "main_thread_priority": 44,
+    "main_thread_core": 0,
+    "firmware": null,
+    "note": "The reference port reports the same main.npdm boot fields as XC2 3.0.1 (SystemResourceSize 0x6000000, stack 1 MiB, priority 44, core 0). XBX therefore takes the VAMM path. The firmware string, the SDK/NVN version, the supported language list and the save sizes come from the installed main.npdm and control data, which are the authority."
+  },
+  "romfs": {
+    "main_archive": "sts.ard",
+    "companion_index": "sts.arh",
+    "secondary_archives": [
+      "stso.ard",
+      "stso.arh"
+    ],
+    "directories": [
+      "movie",
+      "movie4",
+      "sound"
+    ],
+    "dlc_layout": "dump/dlc/<title id>/romfs",
+    "aoc_key": "[aoc] dir",
+    "extraction": "The reference extractor reads the .nup without keys. The base and update program titles both carry RomFS and are extracted in ascending (version, id) order into one merged romfs tree; add-on titles go to dlc/<id>/romfs.",
+    "note": "Completeness is romfs/sts.ard. A bare RomFS directory without the archive is not a complete XBX dump."
+  },
+  "media": {
+    "video": "VP9 in movie/movie4 (*.webm); the runtime must link libvpx. The opening movie is movie4/xs00010100.webm (4K).",
+    "audio": "Opus. The title reaches the SDK's hardware Opus decoder, which the host has no service for; the shared runtime's software Opus path and audio sink cover it.",
+    "archive": "Monolith .ard with xbc1 records and an .arh index, the same container family as the other Xenoblade titles."
+  },
+  "save": {
+    "folder": "save",
+    "account_size_reference": "0x4000000",
+    "device_size_reference": "0x4000000",
+    "verified": false,
+    "note": "The reference port uses 0x4000000 for the account and device save areas and journals, but those values are its provisional defaults. The control data is the authority; keep the neutral runtime defaults until the installed control data proves them."
+  },
+  "shader": {
+    "archive": "sts.ard",
+    "reference_inventory": 8257,
+    "reference_first_screen": 3248,
+    "reference_after_movie": 3691,
+    "note": "The reference census found 8,257 distinct shaders in sts.ard; the boot requested 3,248 and 443 more after the opening movie. These counts describe the reference dump and are not a promise about translation completeness.",
+    "secondary_archive_note": "1,070 of the 3,248 first-screen shaders were not found in sts.ard; the reference suspects stso.ard but did not verify it."
+  },
+  "lift": {
+    "game": "xcxns2",
+    "bucket": "0x40000",
+    "tool": "nxrecomp",
+    "modules": [
+      "main",
+      "sdk",
+      "subsdk0",
+      "rtld"
+    ],
+    "sites": {
+      "main": "sites/sites-main.txt",
+      "sdk": "sites/sites-sdk.txt",
+      "rtld": "sites/sites-rtld.txt"
+    },
+    "extra_entries": {
+      "rtld": [
+        "0x0",
+        "0x16b0"
+      ]
+    },
+    "patches": null,
+    "note": "The four modules lift with the pinned nxrecomp v0.4.0 and no per-module site patch. The shared discovery correction described below is applied to the installed package before the lift.",
+    "partition": {
+      "scheme": "address-bucket",
+      "bucket": "0x40000",
+      "discovery": "next-known-entry",
+      "note": "The bucket is the unit; discovery makes every found entry end at the next known entry so a gap without unwind data is not lifted once per branch target. The largest exact function in main is 5,090 instructions and the largest bucket is 69,314, so no smaller bucket and no per-function split are needed."
+    },
+    "lifter_correction": {
+      "file": "patches/nxrecomp-bounded-discovery.diff",
+      "target": "program.py",
+      "reason": "Upstream discovery gave every entry found in an FDE-less gap the same end, so one 236 KB gap produced a 2.59 GB translation unit. The correction shortens a found entry when a later entry appears inside it and rescans it."
+    }
+  },
+  "manifest": {
+    "schema_version": 1,
+    "lift_shape": "object",
+    "link_shape": "non-empty-sha256-string",
+    "target_isolated": true,
+    "note": "The launcher's XBX setup recomputes the lift and link identities and writes build/native/install-manifest.json; the tree is separate from every other target's."
+  },
+  "linux_target": {
+    "target": "x86_64-unknown-linux-gnu",
+    "executable": "xcx_boot",
+    "link_shape": "monolithic-elf",
+    "backend": "native-linux",
+    "module_count": 4,
+    "builder": "runtime-native/targets/xcxns2/native/build_native_boot.sh",
+    "inputs": {
+      "install_env": "XCX_INSTALL",
+      "upstream_env": "XCX_UPSTREAM",
+      "upstream_default": "runtime-native/vendor/xc3",
+      "runtime_build_env": "NXRT_GFX_BUILD",
+      "patched_exefs": "<install>/build/exefs-patched",
+      "lifted_cpp": "<install>/build/lift/<module>",
+      "shared_runtime_archives": "<NXRT_GFX_BUILD or the managed runtime build>",
+      "upstream_note": "The default names the vendor tree whose x2_opus301.cpp and x2_audio301.cpp build on Linux; the launcher's link closure must hash the same path.",
+      "boot_body": "runtime-native/targets/xcxns2/native/xcx_boot.cpp",
+      "game_adapter": "runtime-native/games/xcxns2"
+    },
+    "outputs": [
+      "<install>/xcx_boot",
+      "<install>/build/lift/",
+      "<install>/build/native/",
+      "<install>/work/native/"
+    ],
+    "link": {
+      "group_lifted_archives": true,
+      "runtime_archives_before_system_libs": true,
+      "rdynamic": true,
+      "linker_map": "xcx_boot.map",
+      "unresolved_symbols_ignored": false,
+      "ngx_optional": true,
+      "system_libs": [
+        "SDL3",
+        "dav1d",
+        "vpx",
+        "vorbis",
+        "ogg",
+        "opus",
+        "pthread",
+        "dl",
+        "m"
+      ]
+    }
+  },
+  "unburger": {
+    "repo": "rsc-pl/Xenoblade-X-DE-Unburger",
+    "release": "SW2 0.5.0",
+    "asset": "Xenoblade-X-DE-Unburger-SW2-0-5-0.zip",
+    "layout": "romfs/ub/*.bdat + exefs/<build-id>.ips",
+    "required_language": "Japanese",
+    "ips_before_lift": true,
+    "bdat_files": 1802,
+    "main_build_id": "CECD404955035A51747C746CFA652E10D3EBBBB2",
+    "note": "The Switch 2 archive's ExeFS IPS name is the target Build ID, which cross-checks the main identity."
+  },
+  "evidence": {
+    "identity_and_layout": "leitoga/XCX-PC-PORT: recomp/games/xcxns2/config.py, src/xcxns2/xcxns2_game.cpp, VIABILIDAD.md",
+    "hook_sites": "leitoga/XCX-PC-PORT: sites/sites-sdk.txt, sites/sites-rtld.txt, scripts/make_boot.py, src/xcx_boot.cpp",
+    "lift_shape": "leitoga/XCX-PC-PORT: scripts/lift.sh, src/xcxns2/xcxns2_game.cpp",
+    "runtime_settings": "leitoga/XCX-PC-PORT: run/nxrt.ini",
+    "nup_layout": "leitoga/XCX-PC-PORT: installer/tools/nup-extraer.py, installer/backend.py",
+    "switch1_identities": "jmars125/xcx-recomp: NOTES.md, installer/layout.py (Switch 1 base/update/DLC ids and file formats only; never the Switch 2 target)",
+    "build_id_cross_check": "rsc-pl/Xenoblade-X-DE-Unburger SW2 0.5.0: exefs/CECD404955035A51747C746CFA652E10D3EBBBB2.ips",
+    "boot_source": "runtime-native/targets/xcxns2/native/xcx_boot.cpp",
+    "lift_script": "runtime-native/targets/xcxns2/native/lift_native.py"
+  }
+}

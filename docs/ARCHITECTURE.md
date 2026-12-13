@@ -1,17 +1,18 @@
 # Architecture
 
-The project is a native Iced desktop launcher for the Xenoblade 2, Xenoblade 3 and Xenoblade 1
-Definitive Edition Nintendo Switch 2 editions on Linux. The launcher does not contain a game, a
-recompiler or an emulator: it manages the player's game files, runs the pinned upstream setup
-engine to produce a native executable, and starts that executable through an explicit execution
-backend.
+The project is a native Iced desktop launcher for four Xenoblade titles on Linux: Xenoblade 2,
+Xenoblade 3, Xenoblade 1 Definitive Edition and Xenoblade X Definitive Edition, all
+Nintendo Switch 2 editions. The launcher does not contain a game, a recompiler or an emulator: it
+manages the player's game files, runs the pinned upstream setup engine to produce a native
+executable, and starts that executable through an explicit execution backend.
 
 Three things must be kept distinct:
 
 - **launcher** (`launcher/`): configuration, storage, mods, voice packs, launcher updates,
   diagnostics, the Setup orchestration and the Play service. Written in Rust.
 - **native runtime** (`runtime-native/`): the shared NVN/Vulkan runtime and the title adapters for
-  Xenoblade 1 Definitive Edition, Xenoblade 2 and Xenoblade 3. C++/CMake.
+  Xenoblade 1 Definitive Edition, Xenoblade 2, Xenoblade 3 and Xenoblade X Definitive
+  Edition. C++/CMake.
 - **shader harness** (`shader-harness/`): the pinned Ryubing translator and its shader tooling.
   Setup installs it; Play points the runtime at it.
 
@@ -34,10 +35,12 @@ runtime-native/
   games/xc1de/         Xenoblade 1 Definitive Edition game boundary (identity, launch facts, input defaults)
   games/xc2ns2/        Xenoblade 2 title adapter
   games/xc3ns2/        Xenoblade 3 title adapter
+  games/xcxns2/        Xenoblade X Definitive Edition title adapter
   targets/shared/      common CMake and build helpers
   targets/xc1de/       target descriptor, native boot and lift/build driver
   targets/xc2ns2/      target descriptor, lift/link scripts, manifest writer
   targets/xc3ns2/      target descriptor, lift/link scripts, manifest writer
+  targets/xcxns2/      target descriptor, native boot and lift/build driver
 shader-harness/        pinned translator, patches, spv tooling
 docs/                  maintained reference documentation
 ```
@@ -52,7 +55,8 @@ launcher-gui (Iced views, view models, navigation)
         │ typed messages and view models only
         ▼
 launcher-core (contracts and services)
-        ├── ExecutionBackend  ProtonBackend | NativeLinuxBackend (XB2) | Xb3NativeBackend | Xb1NativeBackend
+        ├── ExecutionBackend  ProtonBackend | NativeLinuxBackend (XB2) | Xb3NativeBackend |
+        │                     Xb1NativeBackend | XcxNativeBackend
         ├── SetupEngine       UpstreamPythonSetup | NativeLinuxSetup (link step)
         ├── StorageLayout     shared game data + per-backend platform artifacts
         └── sessions          PlaySession, SetupSession, ProtonInstallSession,
@@ -90,21 +94,23 @@ the title id, accepted `main` Build ID, RomFS archive name, executable base name
 Target descriptors and title adapters repeat some of those facts as data for their build steps, so a
 change starts in `game.rs` and is carried to those copies. The current values:
 
-| Fact | Xenoblade 2 | Xenoblade 3 | Xenoblade 1 Definitive Edition |
-|---|---|---|---|
-| Base title | `0100e95004038000` | `010074f013262000` | `0100ff500e34a000` |
-| Program title | `0400e95004038001` | `040074f013262001` | `0400ff500e34a001` |
-| Accepted `main` Build ID (prefix) | `8bef68ed1eebc24bf7278040e63b83f6e417e2e2` | `d93b70bcb9347c11c815f29b6f18bda0c4acbef1` | `bb7b2f62784f5faa1282aa5f5c61ef168763dcd7` |
-| RomFS archive | `bf2.ard` | `bf3.ard` | none verified; program index 0 RomFS |
-| Executable | `xc2_boot` | `xc3_boot` | `xc1_boot` |
-| NUP layout | `BaseDir` | `Switch2Dlc` | `Switch2ProgramZero` |
-| Save folder | `Xenoblade2NS2RecompPC` | `Xenoblade3NS2RecompPC` | `Xenoblade1NS2RecompPC` |
+| Fact | Xenoblade 2 | Xenoblade 3 | Xenoblade 1 Definitive Edition | Xenoblade X Definitive Edition |
+|---|---|---|---|---|
+| Base title | `0100e95004038000` | `010074f013262000` | `0100ff500e34a000` | `0100453019aa8000` |
+| Program title | `0400e95004038001` | `040074f013262001` | `0400ff500e34a001` | `0400453019aa8001` |
+| Accepted `main` Build ID (prefix) | `8bef68ed1eebc24bf7278040e63b83f6e417e2e2` | `d93b70bcb9347c11c815f29b6f18bda0c4acbef1` | `bb7b2f62784f5faa1282aa5f5c61ef168763dcd7` | `cecd404955035a51747c746cfa652e10d3ebbbb2` |
+| RomFS archive | `bf2.ard` | `bf3.ard` | none verified; program index 0 RomFS | `sts.ard` |
+| Executable | `xc2_boot` | `xc3_boot` | `xc1_boot` | `xcx_boot` |
+| NUP layout | `BaseDir` | `Switch2Dlc` | `Switch2ProgramZero` | `Switch2Program` (four modules) |
+| Save folder | `Xenoblade2NS2RecompPC` | `Xenoblade3NS2RecompPC` | `Xenoblade1NS2RecompPC` | `XenobladeXNS2RecompPC` |
 
-All three titles have `runtime_available = true`: the native link, boot and Play plan exist for
+All four titles have `runtime_available = true`: the native link, boot and Play plan exist for
 each. Xenoblade 1 Definitive Edition lifts inside its own build script and shares the three
 SDK-level launch corrections with Xenoblade 2, because its `sdk` and `rtld` images are byte-identical
-to the Xenoblade 2 3.0.1 images. The live windowed boot is covered by the limitations in
-[`KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md).
+to the Xenoblade 2 3.0.1 images. Xenoblade X ships four ExeFS modules instead of seven. Its profile
+records the verified Switch 2 program Build ID for each module, so a Switch 1 base executable set
+is refused instead of being mixed in. It lifts inside its own build script too. The limits of a
+live windowed boot are in [`KNOWN_LIMITATIONS.md`](KNOWN_LIMITATIONS.md).
 
 Shared player data is backend-neutral and is read directly by the game, never by the runner:
 
@@ -124,7 +130,7 @@ Shared player data is backend-neutral and is read directly by the game, never by
 `SharedLayout` owns these paths. `StorageLayout` adds one `PlatformLayout` for exactly one
 backend/target pair. The Proton package layout keeps the upstream release-package names
 (`xc2_boot.exe`, `build/`, `build/install-manifest.json`); the native layout names
-`<install>/xc2_boot`, `<install>/xc3_boot` or `<install>/xc1_boot`,
+`<install>/xc2_boot`, `<install>/xc3_boot`, `<install>/xc1_boot` or `<install>/xcx_boot`,
 `build/native/install-manifest.json` and
 `work/native/`. The two manifests are separate, so a native link cannot overwrite the Windows
 target's evidence.
@@ -201,6 +207,15 @@ it.
 Readiness requires the `xc1_boot` ELF, the native manifest `link` and lift records that still
 describe the staged ExeFS.
 
+### Native Linux backend, Xenoblade X Definitive Edition
+
+`backend/xcx_native.rs` adapts `setup::xcx::boot_plan` for `xcx_boot`: it runs from the install
+root with an absolute `--exefs build/exefs-patched`, resolves RomFS from the player's
+`romfs_source()`, and installs no Proton/Wine switch. Readiness requires the `xcx_boot` ELF, the
+native manifest `link` and lift records that still describe the staged four-module ExeFS. The
+title's own runtime defaults decide front-face orientation and presentation cadence; the launcher
+does not transplant another title's values.
+
 The title adapter is selected by `GameKind`; adding another title means adding a profile and an
 adapter, not editing the GUI.
 
@@ -275,7 +290,8 @@ The harness build, pin and identity are in [`BUILD.md`](BUILD.md) and
   everything first and then use temp file plus rename.
 - `launch.rs` is the only `nxrt.ini`/`launch.env` to `LaunchRequest` bridge. It does not construct a
   process environment; each backend's `plan` exports the `NXRT_*` launch values for its own route
-  (`ProtonBackend`, `NativeLinuxBackend`, `Xb3NativeBackend`).
+  (`ProtonBackend`, `NativeLinuxBackend`, `Xb3NativeBackend`, `Xb1NativeBackend`,
+  `XcxNativeBackend`).
 
 The configuration reference, defaults and title scope are in
 [`INI_REFERENCE.md`](INI_REFERENCE.md).
@@ -306,9 +322,11 @@ network mutation by accident.
 
 ## GUI shell
 
-`launcher/crates/launcher-gui` builds `xenoblade-launcher`. It has 14 pages: Overview, Play, Setup,
-Graphics, Audio, Controls, In-Game Features, Voice Subtitles, Mods, Compatibility, Updates,
-Diagnostics, About and Settings. `nav.rs` owns labels, shortcuts and order; `model.rs` holds pure
+`launcher/crates/launcher-gui` builds `xenoblade-launcher`. It has 15 pages: Overview, Play, Setup,
+Graphics, Audio, Controls, In-Game Features, Character Customization, Voice Subtitles, Mods,
+Compatibility, Updates, Diagnostics, About and Settings. Character Customization appears only for
+Xenoblade X and Voice Subtitles only for Xenoblade 2; a title without the capability does
+not offer the page. `nav.rs` owns labels, shortcuts and order; `model.rs` holds pure
 view models; `view.rs` renders; `message.rs` defines every UI message; `app.rs` is the update loop
 and subscription owner; `services.rs` is the composition root.
 

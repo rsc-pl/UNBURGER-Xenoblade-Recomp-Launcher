@@ -40,7 +40,8 @@ The native backends use their own plans, described in [`LAUNCH_CONTRACT.md`](LAU
 Xenoblade 2 runs `<install>/xc2_boot` from `work/native` with the literal `exefs\<module>` shims;
 Xenoblade 3 runs `<install>/xc3_boot` from the install root with an absolute
 `--exefs build/exefs-patched`; Xenoblade 1 Definitive Edition runs `<install>/xc1_boot` the same way
-from the install root.
+from the install root, and Xenoblade X Definitive Edition runs `<install>/xcx_boot` from
+the install root with an absolute `--exefs build/exefs-patched`.
 
 ### Working directory and prefix
 
@@ -163,8 +164,10 @@ native link never overwrites the Windows evidence.
 `lift_is_reusable` requires the `lift` entry and every expected module's
 `build/lift/<module>/module_<module>.cpp`. The XC2 native backend also requires the recorded lift
 fingerprints to match the current patched ExeFS, sites file and installed lifter
-(`native_lift_current`); XB3 uses `xb3_lift_complete` and `xb3_lift_current`. A payload migration
-or a new patch therefore forces a relift even when the old module files are still present.
+(`native_lift_current`); XB3 uses `xb3_lift_complete` and `xb3_lift_current`, and XB1 and XBX use
+their own `xb1_lift_current` and `xcx_lift_current` against the staged ExeFS and site lists. A
+payload migration or a new patch therefore forces a relift even when the old module files are still
+present.
 
 Readiness requires the selected backend's link evidence and the executable it belongs to. The
 native manifest's `artifact` block must match the executable's size and SHA-256 (`native_ready`,
@@ -241,8 +244,8 @@ Checks, in contract order:
 | `game` | the selected title has a launcher runtime |
 | `backend` | `ExecutionBackend::capability` reports available |
 | `executable` | the package executable or checkout script exists |
-| `manifest` | the selected backend's link evidence is present and the configured executable exists; a native manifest must also match the executable's size and SHA-256. XB3 uses `build/native/install-manifest.json` |
-| `lift` | XC2: the `lift` entry and every expected module source exist, and the native backend also requires the recorded lift to match the current patched ExeFS, sites and lifter. XB3: every module source exists and the recorded native lift is current |
+| `manifest` | the selected backend's link evidence is present and the configured executable exists; a native manifest must also match the executable's size and SHA-256. XB1, XB3 and XBX use `build/native/install-manifest.json` |
+| `lift` | XC2: the `lift` entry and every expected module source exist, and the native backend also requires the recorded lift to match the current patched ExeFS, sites and lifter. XB1, XB3 and XBX: every module source exists and the recorded native lift is current |
 | `prefill` | Proton: `shader_cache/spirv` has at least one entry. Native: `.spv` files, `results.tsv` and `build/prefilled` are complete, and the preparation is current, has only grown, or did not finish while the translated cache did (see below) |
 | `rebuild` | no mod output is pending a relink |
 

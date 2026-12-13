@@ -48,12 +48,12 @@ add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WI
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" OFF)
 # Game modules (games/<id>/): the title-specific code a game exe links. The test executables register one of them, so
 # the tests of the base run against that game's tables (title facts, sites, probes, hooks) as the game exe does.
-# This Linux runtime tree ships the XC2 and XC3 Switch 2 adapters and the XC1 DE identity module;
+# This Linux runtime tree ships the XC2 and XC3 Switch 2 adapters and the XC1 DE and XBX DE identity modules;
 # the default build still leaves NXRT_BUILD_GAMES off so a bare runtime build stays game-independent.
-# Pass -DNXRT_BUILD_GAMES=ON [-DNXRT_GAMES=xc2ns2;xc3ns2;xc1de] to build a module, and
+# Pass -DNXRT_BUILD_GAMES=ON [-DNXRT_GAMES=xc2ns2;xc3ns2;xc1de;xcxns2] to build a module, and
 # -DNXRT_TEST_GAME=<id> to run the tests with it.
 option(NXRT_BUILD_GAMES "Build the game modules in games/" OFF)
-set(NXRT_GAMES "xc2ns2;xc3ns2;xc1de" CACHE STRING "ids of the game modules to build (games/<id>/), a list")
+set(NXRT_GAMES "xc2ns2;xc3ns2;xc1de;xcxns2" CACHE STRING "ids of the game modules to build (games/<id>/), a list")
 set(NXRT_TEST_GAME "" CACHE STRING "id of the game module the test executables register (empty: none)")
 if(NOT NXRT_BUILD_GAMES OR NOT NXRT_TEST_GAME IN_LIST NXRT_GAMES)
     set(NXRT_TEST_GAME "")      # the test game must be one of the modules built
@@ -123,6 +123,10 @@ if(NXRT_BUILD_TESTS)
     endif()
     add_executable(nxrt_tests ${NXRT_TEST_SOURCES})
     target_include_directories(nxrt_tests PRIVATE tests)
+    if(NXRT_TEST_GAME STREQUAL "xcxns2")
+        # The XBX overlay test reads the title's play table, whose GameDefaults definition lives in src/gfx/play.
+        target_include_directories(nxrt_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx")
+    endif()
     # nxrt calls into the graphics shell (switch2.cpp: HDR metadata, tt_core.cpp: screenshot writes), so the tests link it when it is built
     target_link_libraries(nxrt_tests PRIVATE nxrt $<TARGET_NAME_IF_EXISTS:nxrt_gfx>)
     target_compile_definitions(nxrt_tests PRIVATE NXRT_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")

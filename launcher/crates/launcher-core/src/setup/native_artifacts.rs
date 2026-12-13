@@ -306,7 +306,7 @@ pub(crate) fn hash_named_files(pairs: &mut [(String, PathBuf)]) -> String {
 
 /// The upstream `lift_inputs_hash` tool component (`xc2_setup.py:1158-1189`): the nxrecomp Python
 /// sources plus the fixed package bucket. In a package `repo` is `<install>/app`.
-fn lift_tool_hash(repo: &Path) -> String {
+pub(crate) fn lift_tool_hash(repo: &Path) -> String {
     const PACKAGE_BUCKET: u32 = 0x40000;
     let roots = [
         repo.join("tools")

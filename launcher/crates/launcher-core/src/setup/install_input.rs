@@ -108,6 +108,12 @@ pub fn restore(game: GameKind, install_root: &Path) -> InstallInputState {
             super::xb1::xb1_native_ready(install_root)
                 || super::xb1::xb1_patched_exefs_complete(install_root)
         }
+        // The native XBX link records its artifact beside the install, so a later maintenance
+        // action can run after the original source folder is gone.
+        GameKind::Xcx => {
+            super::xcx::xcx_native_ready(install_root)
+                || super::xcx::xcx_patched_exefs_complete(install_root)
+        }
     };
     if derived {
         return InstallInputState::DerivedOnly(exefs_romfs(install_root));

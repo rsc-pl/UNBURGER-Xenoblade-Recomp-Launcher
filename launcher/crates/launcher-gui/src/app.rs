@@ -53,11 +53,13 @@ use launcher_core::voice::{
     VoiceDensity, VoiceDownloadConfig, VoiceDownloadSession, VoiceDownloadSnapshot,
     VoiceDownloadState, VoiceError, VoiceManager, VoiceStatus, OFFICIAL_VOICE_URL,
 };
+use launcher_core::xcx_character::PcId;
 use launcher_unburger::{
     CompatibilityContext, UnburgerConsent, UnburgerInstallSession, UnburgerInstallSnapshot,
     UnburgerUpdateSession, UpdateRequest, UpdateTarget, REPO_URL,
 };
 
+use crate::character_customization::CharacterCustomizationPage;
 use crate::services::UnburgerSetupHook;
 
 use crate::message::Message;
@@ -176,6 +178,9 @@ pub struct App {
     pub translation: TranslationView,
     pub config: ConfigView,
     pub settings: SettingsPage,
+    /// XBX character appearance drafts. The page is reachable only for a title whose profile
+    /// declares the capability; the field stays idle otherwise.
+    pub character_customization: CharacterCustomizationPage,
     /// Per-game CPU scheduling policy and the detected topology shown by the Graphics card.
     pub sched: SchedView,
     /// Settings search: filters by id, name, description and ini key.
@@ -444,7 +449,7 @@ impl App {
                 "No execution backend was discovered. Play stays disabled; this is not a launch failure.",
             ),
         };
-        let mods = ModsPage::from_layout(&layout);
+        let mods = ModsPage::from_layout(&layout, service_game);
         let voice = VoicePage::from_layout(&layout);
         let native_link = native_link_view(host_is_linux, &install_root, None, true);
         let compat_context = compatibility;
@@ -533,6 +538,7 @@ impl App {
             translation,
             config,
             settings,
+            character_customization: CharacterCustomizationPage::idle(),
             sched,
             settings_query: String::new(),
             diagnostics,
@@ -644,13 +650,17 @@ impl App {
         // The Setup default is the UNBURGER Re-translation Mod. Applying the same defaults here
         // as on an explicit selection keeps first-run Setup, the summary and the plan consistent:
         // voice subtitles and the Japanese language slot are on unless the player chose otherwise.
+        // A stored falsey `[xc2] voice_subtitles` value is the player's choice: the overlay
+        // defaults to on, so a false reading comes from an explicit stored off. Treating it as an
+        // opt-out keeps a restart and a profile switch from re-enabling the pack.
+        app.voice_explicit_off = !app.voice.status.settings.subtitles;
         if app.selected_game == GameKind::Xc3 {
             app.translation = TranslationView::for_xb3(
                 app.translation.xb3_installed.clone(),
                 app.translation.xb3_wired,
             );
         } else {
-            apply_unburger_defaults(&mut app, true);
+            apply_unburger_defaults(&mut app, false);
         }
         app.apply_stored_game_backend();
         app.refresh_derived_state();
@@ -774,7 +784,7 @@ impl App {
     }
 
     /// Restore the backend remembered for the selected profile. The global `backend` key remains
-    /// the last used value; this map keeps XB2 and XB3 from inheriting each other's target.
+    /// the last used value; this map keeps the titles from inheriting each other's target.
     fn apply_stored_game_backend(&mut self) {
         let Some(id) = LauncherConfig::load(&self.launcher_config_path)
             .config
@@ -784,9 +794,9 @@ impl App {
         else {
             return;
         };
-        // XB1 and XB3 have no Windows/Zig link. A record written before the native adapter existed
-        // (or by hand) must not route their Setup/link through the Proton target; the native
-        // layout is the only one that can produce their boot executable.
+        // XB1, XB3 and XBX have no Windows/Zig link. A record written before the native adapter
+        // existed (or by hand) must not route their Setup/link through the Proton target; the
+        // native layout is the only one that can produce their boot executable.
         let id = if !self.selected_game.supports_proton() && id == BackendId::Proton {
             BackendId::NativeLinux
         } else {
@@ -963,6 +973,99 @@ impl App {
         self.game_roots.get(game.id()).map(PathBuf::as_path)
     }
 
+    /// True when the selected title's runtime implements party voice subtitles. Availability is a
+    /// title capability, not the player's stored enabled/disabled choice.
+    pub fn voice_subtitles_supported(&self) -> bool {
+        self.selected_game.supports_voice_subtitles()
+    }
+
+    /// True when the selected title has a native character appearance path. The page is a title
+    /// capability: it does not exist for a game that cannot apply the preference.
+    pub fn character_customization_supported(&self) -> bool {
+        self.selected_game.supports_character_customization()
+    }
+
+    /// Load the page's effective character data once, when that page is the current page. An
+    /// explicit Refresh reloads it.
+    fn ensure_character_customization_loaded(&mut self) {
+        if self.tab == Tab::CharacterCustomization
+            && self.character_customization_supported()
+            && !self.character_customization.loaded
+        {
+            self.load_character_customization();
+        }
+    }
+
+    fn reload_character_customization(&mut self) {
+        if self.character_customization_supported() {
+            self.load_character_customization();
+        }
+    }
+
+    /// Re-resolve the page after a state that changes effective names, such as a mods rescan, a
+    /// language change or a UNBURGER update. An unopened page stays lazy.
+    fn reload_character_customization_if_loaded(&mut self) {
+        if self.character_customization.loaded {
+            self.reload_character_customization();
+        }
+    }
+
+    fn load_character_customization(&mut self) {
+        if !self.install_state.is_ready() {
+            self.character_customization
+                .unavailable("Choose a Xenoblade X installation to read its character data.");
+            return;
+        }
+        let root = self.install_root.clone();
+        self.character_customization.load(&root);
+    }
+
+    /// True when the diagnostics page should show a report section. The voice section is display
+    /// only for a title whose runtime implements the overlay. The underlying report and its log
+    /// lines are still produced for the support bundle.
+    pub fn diagnostic_section_visible(&self, id: &str) -> bool {
+        id != "voice" || self.voice_subtitles_supported()
+    }
+
+    /// True when a page describes a capability the selected title actually implements. The voice
+    /// page is omitted for a title without the overlay, so no disabled destination or empty page
+    /// is offered.
+    pub fn tab_available(&self, tab: Tab) -> bool {
+        match tab {
+            Tab::VoiceSubtitles => self.voice_subtitles_supported(),
+            Tab::CharacterCustomization => self.character_customization_supported(),
+            _ => true,
+        }
+    }
+
+    /// The pages the shell offers, in stable order.
+    pub fn visible_tabs(&self) -> Vec<Tab> {
+        Tab::ALL
+            .iter()
+            .copied()
+            .filter(|tab| self.tab_available(*tab))
+            .collect()
+    }
+
+    fn next_visible_tab(&self) -> Tab {
+        let tabs = self.visible_tabs();
+        let index = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+        tabs[(index + 1) % tabs.len()]
+    }
+
+    fn previous_visible_tab(&self) -> Tab {
+        let tabs = self.visible_tabs();
+        let index = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
+        tabs[(index + tabs.len() - 1) % tabs.len()]
+    }
+
+    /// Keep the shell on a page the selected title can show after a profile switch.
+    fn coerce_available_tab(&mut self) {
+        if !self.tab_available(self.tab) {
+            self.tab = Tab::Play;
+        }
+    }
+
     /// Switching profiles is a context switch, not a reuse: the target game's own remembered root
     /// is loaded, or the shell becomes unconfigured for that game. A worker owning the current
     /// root blocks the switch so a running extraction/install cannot be rebound mid-flight.
@@ -1051,6 +1154,7 @@ impl App {
         rebuilt.system_theme = system_theme;
         rebuilt.tab = tab;
         rebuilt.selected_game = game;
+        rebuilt.coerce_available_tab();
         // Merge: the rebuilt shell already loaded the persisted sources; keep any pick made since
         // the last save without ever borrowing another game's archive.
         for (id, path) in nup_sources {
@@ -1351,8 +1455,8 @@ impl App {
         if self.selected_backend == id {
             return;
         }
-        // XB1 and XB3 have no Windows/Zig link, so Proton is not a selectable target for them.
-        // Refusing is better than persisting a backend that could never produce their boot
+        // XB1, XB3 and XBX have no Windows/Zig link, so Proton is not a selectable target for
+        // them. Refusing is better than persisting a backend that could never produce their boot
         // executable.
         if id == BackendId::Proton && !self.selected_game.supports_proton() {
             self.status = Some(StatusMessage::info(format!(
@@ -1401,7 +1505,7 @@ impl App {
         self.layout = layout;
         self.backend_impl = backend;
         self.target = self.layout.launch_target(InstallKind::Package);
-        self.mods.snapshot = ModsManager::from_layout(&self.layout).snapshot();
+        self.mods.snapshot = ModsManager::from_layout(&self.layout, self.selected_game).snapshot();
         self.refresh_backend();
         self.refresh_derived_state();
     }
@@ -1491,10 +1595,13 @@ impl App {
         // `build/lift-state.json`; the Windows `install-manifest.json` pair never exists there.
         let xb3 = self.selected_game == GameKind::Xc3;
         let xb1 = self.selected_game == GameKind::Xc1;
+        let xcx = self.selected_game == GameKind::Xcx;
         let manifest_link = if xb3 {
             launcher_core::setup::xb3::xb3_native_ready(&self.layout.shared.root)
         } else if xb1 {
             launcher_core::setup::xb1::xb1_native_ready(&self.layout.shared.root)
+        } else if xcx {
+            launcher_core::setup::xcx::xcx_native_ready(&self.layout.shared.root)
         } else if self.selected_backend == BackendId::NativeLinux {
             // The link entry must name the executable on disk; a manifest left beside a
             // replacement ELF (a failed manifest write) is not a completed link.
@@ -1517,6 +1624,11 @@ impl App {
             native_target
                 && launcher_core::setup::xb1::xb1_patched_exefs_complete(&self.layout.shared.root)
                 && launcher_core::setup::xb1::xb1_lift_current(&self.layout.shared.root)
+        } else if xcx {
+            // XBX uses the same staged-ExeFS lift contract with its four modules.
+            native_target
+                && launcher_core::setup::xcx::xcx_patched_exefs_complete(&self.layout.shared.root)
+                && launcher_core::setup::xcx::xcx_lift_current(&self.layout.shared.root)
         } else {
             match (xb3, native_target) {
                 (true, true) => {
@@ -2145,6 +2257,9 @@ impl App {
             GameKind::Xc1 => UpdateTarget::Xc1 {
                 paths: launcher_unburger::Xb1Paths::new(root),
             },
+            GameKind::Xcx => UpdateTarget::Xcx {
+                paths: launcher_unburger::XcxPaths::new(root),
+            },
         })
     }
 
@@ -2253,6 +2368,21 @@ impl App {
                     expected_build_id: Some(build_id),
                 }
             }
+            GameKind::Xcx => {
+                let main = launcher_unburger::XcxPaths::new(self.install_root.clone())
+                    .exefs
+                    .join("main");
+                let Some(build_id) = launcher_unburger::ips::read_nso_build_id(&main) else {
+                    self.status = Some(StatusMessage::error(
+                        "The XBX main module could not be read; the update cannot be validated.",
+                    ));
+                    return;
+                };
+                UpdateRequest::Xcx {
+                    choice: launcher_unburger::XcxTranslationChoice::Release(tag),
+                    expected_build_id: Some(build_id),
+                }
+            }
         };
         let game_running = self
             .play_session
@@ -2290,10 +2420,11 @@ impl App {
         SetupDispatch::for_game(self.selected_backend, &self.layout, self.selected_game)
     }
 
-    /// Whether Setup installs the Xenoblade 2 UNBURGER voice-subtitle pack. Other titles do not
-    /// use this pack; their text language selection is independent.
+    /// Whether Setup installs the Xenoblade 2 UNBURGER voice-subtitle pack. Only the title whose
+    /// runtime implements the overlay uses this pack; every other title's text language selection
+    /// is independent.
     pub fn setup_voice_enabled(&self) -> bool {
-        self.selected_game == GameKind::Xc2
+        self.voice_subtitles_supported()
             && (self.voice.status.settings.subtitles
                 || (self.translation.uses_translation() && !self.voice_explicit_off))
     }
@@ -2401,12 +2532,9 @@ impl App {
                 .into(),
             ];
         }
-        // The UNBURGER voice-subtitle pack is specific to Xenoblade 2.
-        let voice = if self.selected_game == GameKind::Xc2 && self.voice.status.settings.subtitles {
-            format!("{UNBURGER_VOICE_NAME} (install + activate)")
-        } else {
-            "off".into()
-        };
+        // The UNBURGER voice-subtitle pack belongs to the XB2 runtime. A title without that
+        // overlay gets no voice stage in its plan, so the summary names none instead of reporting
+        // an unavailable control.
         let dispatch = self.setup_dispatch();
         let mut lines = vec![
             format!("Source: {source}"),
@@ -2417,12 +2545,19 @@ impl App {
             ),
             format!("Link: {}", dispatch.link_step),
             format!("Translation: {}", self.translation.selection.label()),
-            format!("Voice subtitles: {voice}"),
-            format!(
-                "Game language: {}",
-                self.request.language.as_deref().unwrap_or("auto")
-            ),
         ];
+        if self.voice_subtitles_supported() {
+            let voice = if self.voice.status.settings.subtitles {
+                format!("{UNBURGER_VOICE_NAME} (install + activate)")
+            } else {
+                "off".into()
+            };
+            lines.push(format!("Voice subtitles: {voice}"));
+        }
+        lines.push(format!(
+            "Game language: {}",
+            self.request.language.as_deref().unwrap_or("auto")
+        ));
         if dispatch.proton_section_visible {
             let proton = self
                 .proton
@@ -2443,6 +2578,10 @@ impl App {
             }
             GameKind::Xc1 => {
                 "Translation mod: installed and IPS-patched before the native link; the XB2 voice pack is never installed into an XB1 root."
+                    .into()
+            }
+            GameKind::Xcx => {
+                "Translation mod: installed and IPS-patched before the native link; the archive stages the text override and its IPS only."
                     .into()
             }
         });
@@ -2577,28 +2716,44 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             return iced::window::close(id);
         }
         Message::TabSelected(tab) => {
+            if !app.tab_available(tab) {
+                return Task::none();
+            }
             app.tab = tab;
+            if tab == Tab::CharacterCustomization {
+                app.ensure_character_customization_loaded();
+            }
             if matches!(tab, Tab::Graphics | Tab::InGameFeatures) {
                 refresh_upscaler_support(app);
             }
         }
-        Message::NextTab => app.tab = app.tab.next(),
-        Message::PreviousTab => app.tab = app.tab.previous(),
+        Message::NextTab => {
+            app.tab = app.next_visible_tab();
+            app.ensure_character_customization_loaded();
+        }
+        Message::PreviousTab => {
+            app.tab = app.previous_visible_tab();
+            app.ensure_character_customization_loaded();
+        }
         Message::Keyboard(event) => {
             if let iced::keyboard::Event::KeyPressed { key, modifiers, .. } = event {
                 if modifiers.control() {
                     match key {
                         iced::keyboard::Key::Character(character) => {
                             if let Some(tab) = Tab::from_shortcut(character.as_ref()) {
-                                app.tab = tab;
+                                if app.tab_available(tab) {
+                                    app.tab = tab;
+                                    app.ensure_character_customization_loaded();
+                                }
                             }
                         }
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab) => {
                             app.tab = if modifiers.shift() {
-                                app.tab.previous()
+                                app.previous_visible_tab()
                             } else {
-                                app.tab.next()
+                                app.next_visible_tab()
                             };
+                            app.ensure_character_customization_loaded();
                         }
                         _ => {}
                     }
@@ -3090,6 +3245,20 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 "Editing {id}; press Save to write it."
             )));
         }
+        Message::CharacterBustChanged(pc_id, percent) => {
+            app.character_customization
+                .set_percent(PcId::new(pc_id), i64::from(percent));
+            app.status = Some(StatusMessage::info(
+                "Editing a character percentage; press Save to write it.",
+            ));
+        }
+        Message::CharacterRowReset(pc_id) => {
+            app.character_customization
+                .reset_character(PcId::new(pc_id));
+            app.status = Some(StatusMessage::info(
+                "Character reset to its original appearance. Press Save to write it.",
+            ));
+        }
         Message::SchedPolicySelected(policy) => select_sched_policy(app, policy),
         Message::SettingsReset => {
             app.settings.reset();
@@ -3199,6 +3368,7 @@ fn save_settings(app: &mut App) {
     match write_settings(&paths, &edits) {
         Ok(report) => {
             app.settings.reload(&paths);
+            app.reload_character_customization_if_loaded();
             refresh_upscaler_support(app);
             if let Ok(text) = std::fs::read_to_string(&app.layout.shared.config) {
                 app.config = ConfigView::from_text(app.layout.shared.config.clone(), &text);
@@ -3232,6 +3402,49 @@ fn save_settings(app: &mut App) {
         Err(error) => {
             let message = error.to_string();
             app.settings.error = Some(message.clone());
+            app.status = Some(StatusMessage::error(message));
+        }
+    }
+}
+
+fn save_character_settings(app: &mut App) {
+    if !app.character_customization_supported() {
+        let message = "Character settings belong to Xenoblade X only.";
+        app.character_customization.error = Some(message.into());
+        app.status = Some(StatusMessage::error(message));
+        return;
+    }
+    if !app.install_state.is_ready() || !app.install_root_explicit {
+        let message =
+            "Saving character settings needs an explicitly chosen Xenoblade X installation.";
+        app.character_customization.error = Some(message.into());
+        app.status = Some(StatusMessage::error(message));
+        return;
+    }
+    let edits = app.character_customization.edits();
+    if edits.is_empty() {
+        app.character_customization.notice = Some("No character setting changed.".into());
+        app.status = Some(StatusMessage::info("No character setting changed."));
+        return;
+    }
+    let nxrt_ini = SettingsPaths::from_install_root(&app.install_root).nxrt_ini;
+    match launcher_core::character_prefs::write_bust_prefs(&nxrt_ini, &edits) {
+        Ok(()) => {
+            app.character_customization.mark_saved();
+            if let Ok(text) = std::fs::read_to_string(&app.layout.shared.config) {
+                app.config = ConfigView::from_text(app.layout.shared.config.clone(), &text);
+            }
+            let message = format!(
+                "Saved {} character preference{} in [xcx].",
+                edits.len(),
+                if edits.len() == 1 { "" } else { "s" }
+            );
+            app.character_customization.notice = Some(message.clone());
+            app.status = Some(StatusMessage::info(message));
+        }
+        Err(error) => {
+            let message = error.to_string();
+            app.character_customization.error = Some(message.clone());
             app.status = Some(StatusMessage::error(message));
         }
     }
@@ -4191,6 +4404,35 @@ fn perform_action(app: &mut App, id: &'static str) -> Task<Message> {
         }
         "settings.save" => {
             save_settings(app);
+            Task::none()
+        }
+        "character.save" => {
+            save_character_settings(app);
+            Task::none()
+        }
+        "character.reset_all" => {
+            app.character_customization.reset_all();
+            app.status = Some(StatusMessage::info(
+                "All shown characters reset to their original appearance. Press Save to write it.",
+            ));
+            Task::none()
+        }
+        "character.refresh" => {
+            app.reload_character_customization();
+            app.status = Some(StatusMessage::info(
+                match &app.character_customization.error {
+                    Some(error) => error.clone(),
+                    None => format!(
+                        "Read {} eligible character{}.",
+                        app.character_customization.rows.len(),
+                        if app.character_customization.rows.len() == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ),
+                },
+            ));
             Task::none()
         }
         "mods.refresh" => {
@@ -5562,7 +5804,7 @@ fn mods_import(app: &mut App, path: Option<&Path>) {
     if !mods_consent(app) {
         return;
     }
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     match manager.import_path(path, None, false) {
         Ok(result) => {
             app.mods.snapshot = result.snapshot;
@@ -5611,7 +5853,7 @@ fn mods_set_enabled(app: &mut App, name: &str, enabled: bool) {
         }
         return;
     }
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     let result = manager.set_enabled(name, enabled);
     store_mods_result(app, result, if enabled { "Enabled" } else { "Disabled" });
 }
@@ -5648,6 +5890,10 @@ fn set_translation_enabled(app: &App, enabled: bool) -> Result<(), String> {
             launcher_unburger::set_xb1_enabled(&launcher_unburger::Xb1Paths::new(root), enabled)
                 .map(|_| ())
         }
+        GameKind::Xcx => {
+            launcher_unburger::set_xcx_enabled(&launcher_unburger::XcxPaths::new(root), enabled)
+                .map(|_| ())
+        }
     }
 }
 
@@ -5655,7 +5901,7 @@ fn mods_move(app: &mut App, name: &str, up: bool) {
     if !mods_consent(app) {
         return;
     }
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     let direction = if up {
         MoveDirection::Up
     } else {
@@ -5690,7 +5936,7 @@ fn mods_delete(app: &mut App, name: &str) {
         }
         return;
     }
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     let result = manager.delete(name).map(|result| result.snapshot);
     let succeeded = result.is_ok();
     store_mods_result(app, result, "Deleted");
@@ -5721,6 +5967,9 @@ fn uninstall_translation(app: &App) -> Result<(), String> {
         GameKind::Xc1 => {
             launcher_unburger::uninstall_xb1(&launcher_unburger::Xb1Paths::new(root), true)
         }
+        GameKind::Xcx => {
+            launcher_unburger::uninstall_xcx(&launcher_unburger::XcxPaths::new(root), true)
+        }
     }
 }
 
@@ -5728,7 +5977,7 @@ fn mods_set_option(app: &mut App, name: &str, key: &str, value: &str) {
     if !mods_consent(app) {
         return;
     }
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     let result = manager.set_option(name, key, value);
     store_mods_result(app, result, "Saved option");
 }
@@ -5737,15 +5986,16 @@ fn mods_set_cheat(app: &mut App, name: &str, title: &str, enabled: bool) {
     if !mods_consent(app) {
         return;
     }
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     let result = manager.set_cheat(name, title, enabled);
     store_mods_result(app, result, "Updated cheat");
 }
 
 fn refresh_mods(app: &mut App) {
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     app.mods.snapshot = manager.snapshot();
     app.mods.error = None;
+    app.reload_character_customization_if_loaded();
     let message = format!("Rescanned mods; {}.", app.mods.summary());
     app.mods.notice = Some(message.clone());
     app.status = Some(StatusMessage::info(message));
@@ -5795,6 +6045,20 @@ fn refresh_translation_manifest(app: &mut App) {
                         required_language: installed.required_language,
                     });
         }
+        GameKind::Xcx => {
+            let manifest = launcher_unburger::xcx::read_manifest(
+                &launcher_unburger::XcxPaths::new(&root).manifest,
+            );
+            app.translation.xcx_installed =
+                manifest
+                    .installed
+                    .map(|installed| crate::model::XcxInstalledView {
+                        version: installed.version,
+                        release_tag: installed.release_tag,
+                        enabled: installed.enabled,
+                        required_language: installed.required_language,
+                    });
+        }
     }
 }
 
@@ -5802,7 +6066,7 @@ fn mods_rebuild(app: &mut App) {
     if !mods_consent(app) {
         return;
     }
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     match manager.mark_rebuild_pending() {
         Ok(plan) => {
             app.mods.snapshot = manager.snapshot();
@@ -5828,7 +6092,7 @@ fn mods_rebuild(app: &mut App) {
 }
 
 fn mods_safe_mode(app: &mut App) {
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     let plan = manager.safe_mode_plan();
     let env = plan
         .env_pairs()
@@ -5845,7 +6109,7 @@ fn mods_safe_mode(app: &mut App) {
 }
 
 fn mods_view_log(app: &mut App) {
-    let manager = ModsManager::from_layout(&app.layout);
+    let manager = ModsManager::from_layout(&app.layout, app.selected_game);
     let log = manager.log();
     let message = format!(
         "Loaded {} mod log line(s) and {} setup tail line(s).",
@@ -5888,8 +6152,19 @@ fn pick_voice_pack() -> Task<Message> {
     )
 }
 
-/// Voice mutations require an explicit install root; the current directory is not consent.
+/// Voice mutations require an explicit install root; the current directory is not consent. They
+/// also require the selected title to implement the overlay, so a stale control or an inherited
+/// shortcut cannot write the XB2-only `[xc2]` keys into another title's ini.
 fn voice_consent(app: &mut App) -> bool {
+    if !app.voice_subtitles_supported() {
+        let message = format!(
+            "Voice subtitles are not available for {}.",
+            app.selected_game
+        );
+        app.voice.error = Some(message.clone());
+        app.status = Some(StatusMessage::error(message));
+        return false;
+    }
     if !app.install_root_explicit {
         let message = crate::model::VOICE_CONSENT_REASON;
         app.voice.error = Some(message.to_string());
@@ -6063,9 +6338,9 @@ fn setup_translation_wired(app: &App) -> bool {
 /// also installable with the original game.
 fn apply_unburger_defaults(app: &mut App, from_selection: bool) {
     if app.translation.uses_translation() {
-        // The official voice pack belongs to XB2 (`Xenoblade-2-Unburger`); XB3 records the
-        // Japanese slot but never enables or installs that pack.
-        if app.selected_game == GameKind::Xc2 {
+        // The official voice pack belongs to the XB2 runtime. A title without the overlay records
+        // the shared text language but never enables or installs that pack.
+        if app.voice_subtitles_supported() {
             if from_selection {
                 app.voice_explicit_off = false;
             }
@@ -6080,6 +6355,9 @@ fn apply_unburger_defaults(app: &mut App, from_selection: bool) {
 }
 
 fn auto_enable_voice(app: &mut App) {
+    if !app.voice_subtitles_supported() {
+        return;
+    }
     app.voice_auto_from_translation = true;
     if !app.install_root_explicit {
         app.voice.notice = Some(format!(
@@ -6241,7 +6519,7 @@ fn poll_voice_download(app: &mut App) {
             VoiceDownloadState::Complete => {
                 refresh_voice(app);
                 let manager = VoiceManager::for_install_root(&app.install_root);
-                if app.install_root_explicit {
+                if app.voice_subtitles_supported() && app.install_root_explicit {
                     let _ = manager.set_subtitles(true);
                     if let Ok(status) = manager.set_language(UNBURGER_VOICE_STEM) {
                         app.voice.status = status;
