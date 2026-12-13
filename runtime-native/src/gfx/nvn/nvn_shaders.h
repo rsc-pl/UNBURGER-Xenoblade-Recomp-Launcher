@@ -325,6 +325,7 @@ public:
     bool ondemand_enabled() const;
     size_t ondemand_translated() const;   // blocks this process translated and installed
     size_t ondemand_failed() const;       // blocks the translator rejected or could not translate
+    size_t ondemand_queued() const;       // blocks waiting for a translation batch (see [nvn] ondemand_queue)
 
     // [nvn] spv_hot = "2649526f,ab12" (NXRT_NVN_SPV_HOT, default empty = off): the .spv files of these shaders are read again when the file
     // changes on disk, every 250 ms at most, so a probe build can be A/B-ed without restarting the game (the preload pack is not consulted:
@@ -352,10 +353,11 @@ private:
     // `record`: the resources column of this block's results.tsv line, or null.
     const ShaderInfo* load(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size,
                            const std::string* record);
-    // [nvn] ondemand worker (nvn_shaders.cpp "the on-demand translator"): one thread, one harness run per batch, bounded
-    // by config. request_ondemand() copies the block (the game owns the pointer only while SetShaders runs) and returns
-    // at once. wait_ondemand() and find_by_hash() are how the game sees the result. Nothing here touches Vulkan or holds
-    // lock_ while the harness runs, so it cannot deadlock the render thread.
+    // [nvn] ondemand worker (nvn_shaders.cpp "the on-demand translator"): one persistent low-priority thread, one harness
+    // run per batch, bounded by config ([nvn] ondemand_batch / ondemand_jobs / ondemand_queue / ondemand_coalesce_ms).
+    // request_ondemand() copies the block (the game owns the pointer only while SetShaders runs) and returns at once;
+    // a burst is coalesced into one batch. wait_ondemand() and find_by_hash() are how the game sees the result. Nothing
+    // here touches Vulkan or holds lock_ while the harness runs, so it cannot deadlock the render thread.
     void start_ondemand();
     void ondemand_worker();
     void run_ondemand_batch(const std::vector<std::string>& batch);
@@ -434,9 +436,15 @@ private:
     std::unordered_map<std::string, std::unique_ptr<OndemandBlock>> ond_blocks_;
     std::unordered_map<std::string, OndemandState> ond_state_;
     size_t ond_bytes_ = 0;                                                  // copied block bytes held for queued work
+    int ond_waiters_ = 0;                                                   // game threads blocked in wait_ondemand() (ond_mu_)
     std::string ond_harness_, ond_inbox_;                                   // resolved once, immutable after open()
     std::atomic<bool> ond_enabled_{false};
     int ond_batch_ = 64;                                                    // blocks per harness run
+    int ond_jobs_ = 4;                                                      // harness --jobs (translation threads inside one run)
+    int ond_coalesce_ms_ = 20;                                              // wait this long for a burst to become one batch
+    size_t ond_max_items_ = 4096;                                           // queued blocks cap (with ond_bytes_)
+    int ond_nice_ = 10;                                                     // POSIX nice for the worker; Windows uses ond_priority_
+    std::string ond_priority_;                                              // normal | below | idle (the child's priority class)
     int ond_attempts_ = 2;                                                  // translation attempts per block (transient failures)
     int ond_wait_ms_ = 2000;                                                // first-use wait, per program and SetShaders serial
     int ond_child_ms_ = 120000;                                             // hard cap on one harness run

@@ -5,7 +5,8 @@
 # The check creates a disposable build tree, runs the same preparation the title build scripts
 # use, verifies every header and archive the boot link consumes, and compiles a translation unit
 # against the generated headers. It then removes one archive and the recorded input fingerprint and
-# proves that a second preparation restores them. Nothing is written to the repository or to the
+# proves that a second preparation restores them. The managed-tree classification check uses its own
+# cache under the temporary directory, so nothing is written to the repository or to the real
 # managed runtime build directory.
 #
 # Usage:
@@ -33,6 +34,27 @@ source "$RT/targets/shared/runtime_freshness.sh"
 # resolver before they call the preparation.
 RUNTIME_BUILD="$NXRT_GFX_BUILD"
 INPUT_FP_FILE="$RUNTIME_BUILD/.nxrt-inputs.fingerprint"
+
+# A launcher may pin the managed directory in NXRT_GFX_BUILD. A cache configured for another
+# source tree is still replaceable then; a genuinely explicit directory is not touched.
+echo "-- classifying a pinned managed tree and an explicit tree"
+(
+  export XDG_CACHE_HOME="$WORK/cache"
+  export NXRT_GFX_BUILD="$(managed_runtime_build_dir)"
+  mkdir -p "$NXRT_GFX_BUILD"
+  printf 'CMAKE_HOME_DIRECTORY:INTERNAL=/elsewhere/runtime-native\n' >"$NXRT_GFX_BUILD/CMakeCache.txt"
+  touch "$NXRT_GFX_BUILD/stale-marker"
+  runtime_reset_invalid_tree "$NXRT_GFX_BUILD"
+  [[ ! -e "$NXRT_GFX_BUILD/stale-marker" ]] || { echo "a pinned managed tree was not replaced" >&2; exit 1; }
+)
+explicit="$WORK/explicit"
+mkdir -p "$explicit"
+touch "$explicit/dev-marker"
+if NXRT_GFX_BUILD="$explicit" runtime_reset_invalid_tree "$explicit" 2>/dev/null; then
+  echo "an explicit tree was replaced" >&2
+  exit 1
+fi
+[[ -e "$explicit/dev-marker" ]] || { echo "an explicit tree was deleted" >&2; exit 1; }
 
 echo "-- preparing an empty runtime build tree"
 prepare_runtime_build

@@ -54,6 +54,7 @@
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
 #include "nxrt/overlay.h"
+#include "nxrt/screenshot.h"
 #include "nxrt/platform.h"
 #include "nxrt/runtime.h"
 #include "nxrt/timestep.h"
@@ -62,6 +63,7 @@
 #include "menu_mouse.h"
 #include "play_engine.h"
 #include "play_game.h"
+#include "play_mouse.h"
 #include "play_selftest.h"
 #include "play_types.h"
 #include "play_vpad.h"
@@ -240,6 +242,8 @@ struct G {
     std::thread::id pump_thread;
     uint64_t base = 0;                   // set by load: [play] game_base, default the game's Info::main_base
     uint32_t hook_update = 0;            // the frame boundary (the game's GamePlay::frame_update)
+    std::atomic<bool> clock_from_present{false};   // no hook and no external boundary: pre_frame ticks frame_clock()
+    MouseCameraState mouse_cam;          // no-hook games: relative movement -> right stick
     bool capture_mouse = true, quit_on_close = true, log_status = false;
     bool pointer_draw = false;         // [play] pointer_draw: the menu pointer is also drawn into the frame (screenshots show it); a test aid
  bool late_sample = true; // pump the window's events again right before the mouse counts are taken (the counts are as new as ProcessInput)
@@ -687,6 +691,62 @@ void apply_frame_cap(const Settings& s) {
     extras::lowlat_note_cap(cap);     // Reflex / Anti-Lag pace to the same cap (remembered for a renderer that is created later)
 }
 
+// ---- mouse capture --------------------------------------------------------------------------------------------------------------------
+// The one place the pointer state changes. Callers decide what the game is doing; this helper only
+// applies the shared policy and clears or hands over the relative counts at the transition.
+void apply_mouse_capture(bool want, bool show_cursor_on_release) {
+    if (want != platform::relative_mouse()) {
+        platform::set_relative_mouse(want);
+        if (want) input::mouse_delta_take();   // drop what piled up before the capture
+        NXLOG_I(kTag, "mouse capture %s (relative mode)", want ? "on" : "off");
+    }
+    if (!want && show_cursor_on_release) platform::set_cursor_visible(true);
+}
+
+MouseCaptureInputs capture_inputs(G& st, bool overlay_blocks, bool cursor_wanted, bool playing, bool camera_capture) {
+    MouseCaptureInputs in;
+    in.window = st.window;
+    in.focused = platform::focused();
+    in.minimized = platform::minimized();
+    in.overlay_blocks = overlay_blocks;
+    in.cursor_wanted = cursor_wanted;
+    in.capture_enabled = st.capture_mouse;
+    in.camera_capture = camera_capture;
+    in.rebinding = st.capture_state.load(std::memory_order_relaxed) != 0;
+    in.jc2_pointer = hid::jc2_mouse_wants_pointer();
+    in.playing = playing;
+    in.external_owner = g_external_mouse.load(std::memory_order_relaxed);
+    return in;
+}
+
+// Games without a frame-update hook have no update_hook to own the pointer. keyboard_service owns it
+// instead: capture while the window is focused and no overlay wants the pointer, then turn the
+// relative counts into the right stick the guest reads.
+void update_no_hook_mouse(uint64_t now) {
+    G& st = g();
+    if (!st.engine || !st.window) return;
+    if (st.ext_pad_active.load(std::memory_order_relaxed) || g_external_mouse.load(std::memory_order_relaxed)) return;
+    const bool overlay_blocks = st.overlay && (st.overlay->blocks_game() || st.overlay->keyboard_open());
+    const bool cursor_wanted = st.overlay && st.overlay->wants_cursor();
+    MouseCaptureInputs in = capture_inputs(st, overlay_blocks, cursor_wanted, true, live_pad_config().mouse_camera_capture);
+    // A scripted run has no window focus; the test tooling bypasses the same gate for the pointer.
+    if (tt::enabled()) in.focused = true;
+    const bool want = mouse_capture_wanted(in);
+    apply_mouse_capture(want, true);
+    if (!want) {
+        mouse_camera_reset(st.mouse_cam);
+        (void)input::mouse_delta_take();
+        st.engine->set_aux_sticks(0, 0, 0, 0);
+        return;
+    }
+    const LivePadConfig live = live_pad_config();
+    MouseCameraConfig cfg;
+    cfg.stick_scale = live.mouse_stick_scale;
+    cfg.invert_y = live.invert_y;
+    const MouseCameraOutput out = mouse_camera_update(st.mouse_cam, input::mouse_delta_take(), frame_clock(), now, cfg);
+    st.engine->set_aux_sticks(0, 0, out.rx, out.ry);
+}
+
 // ---- hooks ----------------------------------------------------------------------------------------------------------------------------
 void pre_frame(void*) {
     // On the presenting thread, before the frame: the one place a present-mode change cannot collide with a frame in flight.
@@ -703,6 +763,12 @@ void pre_frame(void*) {
     const int want = st.want_present.exchange(-1);
     if (st.renderer && want >= 0) st.renderer->set_present_mode(static_cast<gfx::PresentMode>(want));
     if (st.overlay) st.overlay->apply_present_pending();
+    // A game with no frame-update hook has no other frame clock. One tick per presented frame lets
+    // the shared mouse camera normalise to the real period, exactly like an external boundary does.
+    if (st.clock_from_present.load(std::memory_order_acquire) && extras::pace_boundary_due()) {
+        st.boundary_frames.fetch_add(1, std::memory_order_relaxed);
+        st.boundary_ns.store(now_ns(), std::memory_order_relaxed);
+    }
 }
 
 bool key_sink(const char* name, bool down) {
@@ -763,6 +829,12 @@ bool screenshot_provider(const char* path, void*) {
     for (int i = 0; i < 200 && st.renderer->capture_pending(); ++i) Sleep(5);
     st.renderer->request_screenshot(path);
     return true;
+}
+
+// The PNG worker calls this after a write attempt. The overlay is only touched here; the worker never draws.
+void screenshot_notify(const char* text, bool ok, void*) {
+    G& st = g();
+    if (st.overlay) st.overlay->notify(text ? text : (ok ? "Screenshot saved" : "Screenshot failed"), ok);
 }
 
 void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
@@ -945,6 +1017,24 @@ void handle_event(const input::Event& e, uint64_t now) {
     if (st.overlay && (e.type == EventType::KeyDown || e.type == EventType::KeyUp) && st.settings.fps.key.kind == InKind::Key &&
         e.u.key.scancode == st.settings.fps.key.code) {
         if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat)) toggle_fps_counter();
+        return;
+    }
+    // The screenshot key ([screenshot] key, F12 by default): the same input identifier the binding engine uses, kept out
+    // of Settings so the title boot objects do not change layout.
+    // The key is consumed here and never reaches the game.
+    InputId shot_key{InKind::Key, SDL_SCANCODE_F12};
+    {
+        static const InputId configured = [] {
+            InputId id;
+            const std::string name = config_get_str("screenshot", "key", "");
+            if (!name.empty() && parse_input(name, &id) && id.kind == InKind::Key) return id;
+            return InputId{InKind::Key, SDL_SCANCODE_F12};
+        }();
+        shot_key = configured;
+    }
+    if ((e.type == EventType::KeyDown || e.type == EventType::KeyUp) && e.u.key.scancode == shot_key.code) {
+        if (e.type == EventType::KeyDown && !(e.flags & input::kFlagRepeat) && !nxrt::screenshot::request("hotkey"))
+            NXLOG_W(kTag, "screenshot key pressed, but no capture could be queued");
         return;
     }
     if (st.overlay && st.overlay->handle_event(e)) return;
@@ -1290,15 +1380,10 @@ int update_hook(::Ctx*, uint64_t, void*) {
         // set_relative_mouse itself, edge-triggered). Leave the mode alone: comparing `want` (false while the flag is on)
         // with the relative mode it just enabled would switch it off on the first frame hook, and LiveInput does not
         // re-arm, so the camera would stop turning. platform.cpp only accumulates mouse_delta_add while relative is on.
-        // Inert when nothing claims the pointer.
-        if (!g_external_mouse.load(std::memory_order_relaxed)) {
-            const bool want = st.capture_mouse && platform::focused() && !platform::minimized() && !cursor_wanted && playing &&
-                              st.capture_state.load() == 0 && !hid::jc2_mouse_wants_pointer();
-            if (want != platform::relative_mouse()) {
-                platform::set_relative_mouse(want);
-                if (want) input::mouse_delta_take();      // nothing that piled up before the capture
-            }
-        }
+        // The shared predicate makes the frame-boundary path and the no-hook service use the same rule; ownership of the
+        // claim decides whether play mode re-evaluates it at all.
+        const MouseCaptureInputs in = capture_inputs(st, overlay_visible, cursor_wanted, playing, true);
+        if (mouse_capture_owned_by_play(in)) apply_mouse_capture(mouse_capture_wanted(in), false);
     }
     {   // the map: dragging with the left button rotates it (the left stick), with the middle button moves it (the right stick); the speed is the pointer's speed
         static float px = 0, py = 0;
@@ -1387,8 +1472,9 @@ int update_hook(::Ctx*, uint64_t, void*) {
 // presented (Pokopia's name entry: the freeze watchdog fired 10 s after the question, frame count still). update_hook, which pumps the window
 // and feeds the overlay, does not run then. keyboard_service does that part on the window's thread while it is blocked in the kernel
 // (kernel::set_blocked_hook) or about to make an SVC (busy_pump), every 8 ms at most: the window's events and the pads go to the overlay's
-// on-screen keyboard, the mouse is free, typing is on, and the game's last frame is presented again so the keyboard is drawn. Nothing
-// happens while no question is open, or from inside update_hook.
+// on-screen keyboard, the mouse is free, typing is on, and the game's last frame is presented again so the keyboard is drawn. A game with
+// no frame-update hook has no update_hook at all, so the same service pumps the window and publishes the pads for the whole run. It never
+// runs from inside update_hook, and a game with a frame hook reaches it only while a question is open.
 void keyboard_service() {
     static thread_local uint64_t last_ms = 0;
     const uint64_t t = SDL_GetTicks();
@@ -1425,6 +1511,8 @@ void keyboard_service() {
         if (!got) break;
         for (size_t i = 0; i < got; ++i) handle_event(buf[i], now);
     }
+    // No frame-update hook: this service owns the pointer and the mouse camera.
+    if (st.hook_update == 0) update_no_hook_mouse(now);
     if (st.window && !platform::relative_mouse()) {
         const bool overlay_blocks = swkbd || (st.overlay && st.overlay->wants_cursor());
         platform::set_cursor_visible(!should_autohide_fullscreen_cursor(now, overlay_blocks));
@@ -1459,6 +1547,11 @@ void keyboard_service() {
             st.rumble_hi = hi;
             st.last_rumble_ns = now;
         }
+    } else {
+        // A game without a frame-update hook has no update_hook to poll the pads. keyboard_service
+        // is the only pump on the window thread then, and it already drains the SDL events, so it
+        // must publish the pad state as well or the controller never reaches the game.
+        poll_pads(now);
     }
 }
 
@@ -1776,6 +1869,8 @@ bool start(const StartOptions& opt) {
     tt::set_mouse_sink(&input::mouse_delta_add);
     tt::set_key_sink(&key_sink);
     if (st.renderer) tt::set_screenshot_provider(&screenshot_provider, nullptr);
+    nxrt::screenshot::init();
+    nxrt::screenshot::set_notify(&screenshot_notify, nullptr);
     if (const std::string script = config_get_str("play", "selftest", ""); !script.empty()) {
         std::string err;
         if (!st.selftest.parse(script, &err)) {
@@ -1851,6 +1946,8 @@ bool start(const StartOptions& opt) {
                                                           : "limiter in the present call (no frame update to hook)"));
     if (gp && gp->install) gp->install(st.base, &g_game_host, st.settings);
     nxrt::cheats::init_from_config(st.base);
+    mouse_camera_reset(st.mouse_cam);
+    st.clock_from_present.store(st.window && st.hook_update == 0 && !opt.external_frame_boundary, std::memory_order_release);
     st.started = true;
     NXLOG_I(kTag, "play mode started (%s, overlay %s, base 0x%llx, game %s, frame hook %u)", st.window ? "window" : "no window", st.overlay ? "on" : "off",
             static_cast<unsigned long long>(st.base), game::info().id, st.hook_update);
@@ -1870,6 +1967,12 @@ void stop() {
     kernel::set_blocked_hook(0, nullptr);
     if (st.hook_update) hook_remove(st.hook_update);
     st.hook_update = 0;
+    st.clock_from_present.store(false, std::memory_order_release);
+    mouse_camera_reset(st.mouse_cam);
+    if (st.window) {
+        platform::set_relative_mouse(false);   // never leave the desktop pointer grabbed after play mode
+        platform::set_cursor_visible(true);
+    }
     hid::set_vibration_sink(nullptr, nullptr);
     if (hid::input_source() == st.source) hid::set_input_source(nullptr);
     if (st.dirty) {

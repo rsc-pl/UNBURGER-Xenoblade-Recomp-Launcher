@@ -359,6 +359,8 @@ mkdir -p "$verify"
     die "AppImage payload is missing the XC2 native build script"
 [[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/runtime-native/targets/xc3ns2/native/build_native_boot.sh" ]] || \
     die "AppImage payload is missing the XC3 native build script"
+[[ -f "$verify/squashfs-root/usr/share/xenoblade-launcher/runtime-native/targets/xc1de/native/build_native_boot.sh" ]] || \
+    die "AppImage payload is missing the XB1 native build script"
 verify_harness_bundle \
     "$verify/squashfs-root/usr/share/xenoblade-launcher/shader-harness/$HARNESS_NAME" \
     "" "$HARNESS_VERSION" >/dev/null || die "the harness inside the AppImage failed verification"

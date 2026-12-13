@@ -635,6 +635,7 @@ pub fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
 /// `xc2_boot.exe` into the shared manifest, while the native target writes `xc2_boot` into
 /// `build/native/install-manifest.json`. Reusing a Windows `link` for a native run (or the
 /// reverse) would skip the link that is actually missing, so the artifact gate is target-aware.
+#[allow(clippy::too_many_arguments)]
 pub fn resume_completed_steps(
     request: &SetupRequest,
     mode: SetupMode,
@@ -646,6 +647,9 @@ pub fn resume_completed_steps(
     >,
     current_xb2_identity: Option<
         &crate::setup::native_build::LinkIdentityState<crate::setup::native_build::Xb2LinkIdentity>,
+    >,
+    current_xb1_identity: Option<
+        &crate::setup::native_build::LinkIdentityState<crate::setup::xb1::Xb1LinkIdentity>,
     >,
 ) -> BTreeSet<&'static str> {
     let mut claimed: BTreeSet<String> = BTreeSet::new();
@@ -726,6 +730,7 @@ pub fn resume_completed_steps(
                 game,
                 current_xb3_identity,
                 current_xb2_identity,
+                current_xb1_identity,
             )
         {
             completed.insert(spec.id);
@@ -749,6 +754,9 @@ fn completed_step_reusable(
     current_xb2_identity: Option<
         &crate::setup::native_build::LinkIdentityState<crate::setup::native_build::Xb2LinkIdentity>,
     >,
+    current_xb1_identity: Option<
+        &crate::setup::native_build::LinkIdentityState<crate::setup::xb1::Xb1LinkIdentity>,
+    >,
 ) -> bool {
     step_artifact_complete(
         &request.install_root,
@@ -758,6 +766,7 @@ fn completed_step_reusable(
         game,
         current_xb3_identity,
         current_xb2_identity,
+        current_xb1_identity,
     )
     // A complete cache is not the whole shader step when Play has since dumped blocks the
     // cache cannot translate: those must be drained by a shaders run, never skipped.
@@ -776,6 +785,7 @@ fn ngx_link_ready() -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_artifact_complete(
     install_root: &Path,
     payload_root: &Path,
@@ -787,6 +797,9 @@ fn step_artifact_complete(
     >,
     current_xb2_identity: Option<
         &crate::setup::native_build::LinkIdentityState<crate::setup::native_build::Xb2LinkIdentity>,
+    >,
+    current_xb1_identity: Option<
+        &crate::setup::native_build::LinkIdentityState<crate::setup::xb1::Xb1LinkIdentity>,
     >,
 ) -> bool {
     match id {
@@ -827,6 +840,14 @@ fn step_artifact_complete(
                         && crate::setup::native_build::native_lift_current(install_root)
                 }
                 crate::runtime::BuildTarget::WindowsGnu => lift_is_reusable(install_root),
+            },
+            // XB1 lifts inside its own build script (the link step), so the lift row artifact is
+            // the staging ExeFS that script reads; the link gate proves the lifted C++ matches it.
+            crate::game::GameKind::Xc1 => match build_target {
+                crate::runtime::BuildTarget::LinuxGnu => {
+                    crate::setup::xb1::xb1_patched_exefs_complete(install_root)
+                }
+                crate::runtime::BuildTarget::WindowsGnu => false,
             },
         },
         "link" => match (build_target, game) {
@@ -870,6 +891,23 @@ fn step_artifact_complete(
                     ),
                 }
             }
+            (crate::runtime::BuildTarget::LinuxGnu, crate::game::GameKind::Xc1) => {
+                // The XB1 executable is reusable only while the lift driver still records the
+                // patched ExeFS it was lifted from AND the boot sources, game identity and
+                // shared runtime archives still hash to the recorded values.
+                match current_xb1_identity {
+                    Some(state) => {
+                        ngx_link_ready()
+                            && crate::setup::xb1::xb1_native_link_reusable_with(install_root, state)
+                    }
+                    None => crate::setup::xb1::xb1_native_link_reusable_with(
+                        install_root,
+                        &crate::setup::native_build::LinkIdentityState::Unavailable(
+                            "the caller did not recompute the XB1 link identity".into(),
+                        ),
+                    ),
+                }
+            }
             (crate::runtime::BuildTarget::WindowsGnu, _) => {
                 install_root.join("xc2_boot.exe").is_file()
                     && manifest_entry_non_empty(install_root, "link")
@@ -881,8 +919,7 @@ fn step_artifact_complete(
         // target keeps its existing artifact contract.
         "shaders" => match build_target {
             crate::runtime::BuildTarget::LinuxGnu => {
-                crate::setup::archive_shaders::native_shaders_ready(game, install_root)
-                    .translation_complete()
+                crate::setup::archive_shaders::native_shaders_step_complete(game, install_root)
             }
             crate::runtime::BuildTarget::WindowsGnu => {
                 install_root.join("shader_cache").join("spirv").is_dir()
@@ -912,6 +949,26 @@ fn step_artifact_complete(
             crate::game::GameKind::Xc2 => {
                 install_root.join("nxrt.ini").is_file() && install_root.join("launch.env").is_file()
             }
+            // XB1 has no Windows `launch.env`; the planner builds its boot environment, so the
+            // `done` artifact is `nxrt.ini` plus a ready `xc1_boot` and native manifest.
+            crate::game::GameKind::Xc1 => {
+                install_root.join("nxrt.ini").is_file()
+                    && match current_xb1_identity {
+                        Some(state) => {
+                            ngx_link_ready()
+                                && crate::setup::xb1::xb1_native_link_reusable_with(
+                                    install_root,
+                                    state,
+                                )
+                        }
+                        None => crate::setup::xb1::xb1_native_link_reusable_with(
+                            install_root,
+                            &crate::setup::native_build::LinkIdentityState::Unavailable(
+                                "the caller did not recompute the XB1 link identity".into(),
+                            ),
+                        ),
+                    }
+            }
         },
         _ => false,
     }
@@ -937,6 +994,7 @@ fn missing_mandatory_artifact(
             options.game,
             xb3_current_identity(options).as_ref(),
             xb2_current_identity(options).as_ref(),
+            xb1_current_identity(options).as_ref(),
         ) {
             continue;
         }
@@ -998,6 +1056,9 @@ pub(crate) fn ingest_complete(install_root: &Path, game: crate::game::GameKind) 
                 || lift_is_reusable(install_root);
             exefs_ok && (romfs.is_dir() || install_root.join("game").join("romfs-301").exists())
         }
+        // XB1 carries the game RomFS on program index 0, which the import extracts to `romfs/`.
+        // There is no `bf1.ard` fact, so the module set plus a non-empty RomFS root is the gate.
+        crate::game::GameKind::Xc1 => crate::setup::xb1::xb1_ingest_complete(install_root),
     }
 }
 
@@ -1347,6 +1408,11 @@ impl SetupOrchestrator<'_> {
         } else {
             None
         };
+        let current_xb1_identity = if options.resume {
+            xb1_current_identity(options)
+        } else {
+            None
+        };
         let completed = if options.resume {
             resume_completed_steps(
                 request,
@@ -1356,6 +1422,7 @@ impl SetupOrchestrator<'_> {
                 options.game,
                 current_xb3_identity.as_ref(),
                 current_xb2_identity.as_ref(),
+                current_xb1_identity.as_ref(),
             )
         } else {
             BTreeSet::new()
@@ -1407,6 +1474,7 @@ impl SetupOrchestrator<'_> {
                     options.game,
                     current_xb3_identity.as_ref(),
                     current_xb2_identity.as_ref(),
+                    current_xb1_identity.as_ref(),
                 ) {
                     steps[index].state = StepRunState::Skipped;
                     steps[index].detail = "already complete; reused without running".into();
@@ -1532,6 +1600,14 @@ impl SetupOrchestrator<'_> {
             } else if id == "done" && options.game == crate::game::GameKind::Xc3 {
                 // XB3 has no Windows `launch.env`: the boot environment comes from the planner.
                 self.run_native_xb3_done(&effective, cancel, &mut log)
+            } else if options.game == crate::game::GameKind::Xc1
+                && matches!(id, "ingest" | "lift" | "done")
+            {
+                // XB1 has its own ingest check, ExeFS staging and finalisation: the pinned XC2
+                // engine knows `bf2.ard`, the XC2 lifter and a Windows `launch.env`, none of which
+                // is valid evidence for Xenoblade 1 Definitive Edition. `link` and `shaders` fall
+                // through to the shared native steps, which take the XB1 branch themselves.
+                self.run_native_xb1_step(id, &effective, cancel, &mut log, &mut tracker)
             } else if id == "link" {
                 self.run_link(&effective, options, cancel, &mut log, &mut tracker)
             } else if id == "shaders"
@@ -1832,6 +1908,7 @@ impl SetupOrchestrator<'_> {
         inputs.python =
             (!request.python.as_os_str().is_empty()).then_some(request.python.as_path());
         inputs.search_python = true;
+        inputs.python_required = true;
         inputs.zig = self.native.zig.as_deref();
         inputs.search_zig = self.native.search_path;
         inputs.aoc_dir = request.aoc_dir.as_deref();
@@ -1873,12 +1950,17 @@ impl SetupOrchestrator<'_> {
                 log_path: setup_log_path(&request.install_root),
             });
         }
-        let host_python = report.python.clone().ok_or_else(|| SetupError {
-            step: "doctor",
-            reason: SetupFailure::PythonMissing,
-            detail: "no native Python was resolved after the doctor passed".into(),
-            log_path: setup_log_path(&request.install_root),
-        })?;
+        let host_python = match report.python.clone() {
+            Some(path) => path,
+            None => {
+                return Err(SetupError {
+                    step: "doctor",
+                    reason: SetupFailure::PythonMissing,
+                    detail: "no native Python was resolved after the doctor passed".into(),
+                    log_path: setup_log_path(&request.install_root),
+                })
+            }
+        };
         let python = if venv_for(options.mode, options.managed_venv) {
             if cancel.is_cancelled() {
                 return Err(interrupted(
@@ -1978,7 +2060,7 @@ impl SetupOrchestrator<'_> {
         };
         let mut toolchain_inputs = ToolchainInputs::new(&toolchain_layout);
         toolchain_inputs.host_is_linux = self.native.host_is_linux;
-        toolchain_inputs.python = Some(python.as_path());
+        toolchain_inputs.python = (!python.as_os_str().is_empty()).then_some(python.as_path());
         toolchain_inputs.zig = self.native.zig.as_deref();
         toolchain_inputs.search_zig_path = self.native.search_path;
         toolchain_inputs.harness = native_harness;
@@ -2038,7 +2120,7 @@ impl SetupOrchestrator<'_> {
             },
         });
 
-        if options.mode == SetupMode::Package {
+        if options.mode == SetupMode::Package && options.game != crate::game::GameKind::Xc1 {
             let base = base_script_path(&request.payload_root, options.mode);
             if base.is_file() {
                 if cancel.is_cancelled() {
@@ -2070,7 +2152,7 @@ impl SetupOrchestrator<'_> {
             }
         }
 
-        if options.run_upstream_doctor {
+        if options.run_upstream_doctor && options.game != crate::game::GameKind::Xc1 {
             if cancel.is_cancelled() {
                 return Err(interrupted(
                     "doctor",
@@ -2132,6 +2214,13 @@ impl SetupOrchestrator<'_> {
             log_path: setup_log_path(&request.install_root),
         })?;
         if options.resume && hook.is_prepared(request) {
+            if options.game == crate::game::GameKind::Xc1 {
+                let _ = writeln!(
+                    log,
+                    "translation: the XB1 DE RomFS override and IPS are already staged; prepare_before_lift not repeated"
+                );
+                return Ok("already staged (mods/UNBURGER is complete)".into());
+            }
             let _ = writeln!(
                 log,
                 "translation: patched ExeFS is already recorded; prepare_before_lift not repeated"
@@ -2140,7 +2229,12 @@ impl SetupOrchestrator<'_> {
         }
         let _ = writeln!(
             log,
-            "translation: applying UNBURGER IPS before lift via UnburgerProvider::prepare_before_lift"
+            "translation: {} before lift via the selected provider",
+            if options.game == crate::game::GameKind::Xc1 {
+                "staging the UNBURGER RomFS override and IPS"
+            } else {
+                "applying the UNBURGER IPS"
+            }
         );
         hook.prepare_before_lift(request, log)
             .map_err(|detail| SetupError {
@@ -2149,6 +2243,44 @@ impl SetupOrchestrator<'_> {
                 detail,
                 log_path: setup_log_path(&request.install_root),
             })?;
+        // XB1's provider stages the IPS under `mods/`; the lift step applies it to
+        // `build/exefs-patched`. The provider payload is the evidence that the translation step
+        // did real work.
+        if options.game == crate::game::GameKind::Xc1 {
+            let payload = request.install_root.join("mods").join("UNBURGER");
+            let bdat = fs::read_dir(payload.join("romfs").join("ub"))
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("bdat"))
+                    })
+                })
+                .unwrap_or(false);
+            let ips = fs::read_dir(payload.join("exefs"))
+                .map(|entries| {
+                    entries.flatten().any(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("ips"))
+                    })
+                })
+                .unwrap_or(false);
+            if !bdat || !ips {
+                return Err(SetupError {
+                    step: "translation",
+                    reason: SetupFailure::ProcessFailed,
+                    detail: format!(
+                        "the XB1 DE provider returned success but {} has no bdat RomFS override and IPS",
+                        payload.display()
+                    ),
+                    log_path: setup_log_path(&request.install_root),
+                });
+            }
+            return Ok("staged the XB1 DE RomFS override and IPS in mods/UNBURGER".into());
+        }
         let patched = request
             .install_root
             .join("build")
@@ -2332,7 +2464,9 @@ impl SetupOrchestrator<'_> {
             log_path: setup_log_path(&request.install_root),
         };
 
-        let xb3 = options.game == crate::game::GameKind::Xc3;
+        let game = options.game;
+        let xb3 = game == crate::game::GameKind::Xc3;
+        let xb1 = game == crate::game::GameKind::Xc1;
         // The resolved script is re-read from the capability below; only the probe matters here.
         let (_script, capability) = if xb3 {
             let explicit = options
@@ -2341,6 +2475,18 @@ impl SetupOrchestrator<'_> {
                 .or_else(|| std::env::var_os("XC3_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
             let script = crate::setup::xb3::resolve_xb3_build_script(explicit.as_deref(), None);
             let capability = crate::setup::xb3::probe_xb3_native_build(
+                self.native.host_is_linux,
+                &request.install_root,
+                script.as_deref(),
+            );
+            (script, capability)
+        } else if xb1 {
+            let explicit = options
+                .native_build_script
+                .clone()
+                .or_else(|| std::env::var_os("XC1_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
+            let script = crate::setup::xb1::resolve_xb1_build_script(explicit.as_deref(), None);
+            let capability = crate::setup::xb1::probe_xb1_native_build(
                 self.native.host_is_linux,
                 &request.install_root,
                 script.as_deref(),
@@ -2379,7 +2525,7 @@ impl SetupOrchestrator<'_> {
         // manifest writer would otherwise reject the brand-new executable after the build already
         // ran. XB3 lifts inside its own link script, so a missing/stale lift is not a reason to
         // refuse the step there.
-        if !xb3 && !crate::setup::native_build::native_lift_current(&request.install_root) {
+        if !xb3 && !xb1 && !crate::setup::native_build::native_lift_current(&request.install_root) {
             let stale =
                 crate::setup::native_build::native_lift_stale_modules(&request.install_root);
             let detail = if stale.is_empty() {
@@ -2408,6 +2554,8 @@ impl SetupOrchestrator<'_> {
         })?;
         let command = if xb3 {
             crate::setup::xb3::xb3_native_build_command(&script, &request.install_root)
+        } else if xb1 {
+            crate::setup::xb1::xb1_native_build_command(&script, &request.install_root)
         } else {
             crate::setup::native_build::native_build_command(&script, &request.install_root)
         };
@@ -2424,6 +2572,8 @@ impl SetupOrchestrator<'_> {
 
         let exe_name = if xb3 {
             crate::setup::xb3::XB3_EXECUTABLE
+        } else if xb1 {
+            crate::setup::xb1::XB1_EXECUTABLE
         } else {
             crate::setup::native_build::NATIVE_EXECUTABLE
         };
@@ -2440,12 +2590,20 @@ impl SetupOrchestrator<'_> {
 
         let (runtime_native, upstream) = if xb3 {
             xb3_build_roots(&script, options)
+        } else if xb1 {
+            xb1_build_roots(&script, options)
         } else {
             native_build_roots(&script, options)
         }
         .map_err(|detail| fail(SetupFailure::NativeBuild, detail))?;
         let outcome = if xb3 {
             crate::setup::xb3::write_xb3_native_manifest(
+                &request.install_root,
+                &runtime_native,
+                &upstream,
+            )
+        } else if xb1 {
+            crate::setup::xb1::write_xb1_native_manifest(
                 &request.install_root,
                 &runtime_native,
                 &upstream,
@@ -2476,11 +2634,11 @@ impl SetupOrchestrator<'_> {
             "link: verified native ELF; m3_applied promoted={} pending_rebuild cleared={}",
             finalize.promoted, finalize.pending_cleared
         );
-        // A new XB2 executable must not inherit the previous one's finished prepare marker: the
+        // A new executable must not inherit the previous one's finished prepare marker: the
         // marker's key carries GPU/driver/program data, not the ELF identity, so leaving it would
-        // let the shaders gate skip the scheme-3 prepare and push that cost onto the first Play.
-        // The build script never writes `shader_cache/`; this Rust-side invalidation is the only
-        // writer. XB3 keeps its own link/prepare contract.
+        // let the shaders gate skip the prepare and push that cost onto the first Play. The build
+        // script never writes `shader_cache/`; this Rust-side invalidation is the only writer. XB3
+        // keeps its own link/prepare contract.
         if !xb3 {
             match crate::setup::archive_shaders::invalidate_prepare_state(&request.install_root) {
                 Ok(true) => {
@@ -2503,6 +2661,830 @@ impl SetupOrchestrator<'_> {
     /// No Proton, UMU, Wine or Windows executable is involved, and no cache from another backend
     /// is required. A previously translated cache is reused and only refreshed when the archive,
     /// the harness or the scripts changed.
+    /// XB1 native shader step. The title has no `.ard` archive: the runtime names every block it
+    /// cannot translate, so a bounded headless pass is the only shader source. The pass runs once
+    /// while the cache is incomplete; afterwards a Play session's discovered blocks are drained
+    /// from the inbox without replaying the game.
+    fn run_native_xb1_shaders(
+        &self,
+        request: &SetupRequest,
+        options: &SetupRunOptions,
+        cancel: &CancelToken,
+        log: &mut dyn Write,
+        tracker: &mut ProgressTracker,
+    ) -> Result<String, SetupError> {
+        let fail = |reason: SetupFailure, detail: String| SetupError {
+            step: "shaders",
+            reason,
+            detail,
+            log_path: setup_log_path(&request.install_root),
+        };
+        let exe = request.install_root.join(crate::setup::xb1::XB1_EXECUTABLE);
+        if !crate::setup::native_link::is_elf(&exe) {
+            return Err(fail(
+                SetupFailure::ShaderHarness,
+                format!(
+                    "the native ELF executable {} is missing; finish the native link step before the shader discovery",
+                    exe.display()
+                ),
+            ));
+        }
+        if !crate::setup::xb1::xb1_native_ready(&request.install_root) {
+            return Err(fail(
+                SetupFailure::ManifestMismatch,
+                format!(
+                    "{} has no completed native `link` entry; finish the native link step first",
+                    crate::setup::xb1::XB1_NATIVE_MANIFEST_REL
+                ),
+            ));
+        }
+        if cancel.is_cancelled() {
+            return Err(interrupted(
+                "shaders",
+                &request.install_root,
+                "cancelled before the XB1 shader discovery",
+            ));
+        }
+
+        let tools = crate::setup::archive_shaders::ArchiveShaderTools::resolve(
+            &request.payload_root,
+        )
+        .ok_or_else(|| {
+            fail(
+                SetupFailure::ShaderHarness,
+                format!(
+                    "the payload {} has no tools/shader-cache/build_cache.py or tools/shader/cache/build_cache.py; the discovered blocks cannot be translated",
+                    request.payload_root.display()
+                ),
+            )
+        })?;
+
+        // Pinned ELF harness, shared with the other native titles.
+        let tools_layout = crate::toolchain::ToolchainLayout::resolve(
+            options.tools_root.clone(),
+            options
+                .data_dir
+                .clone()
+                .or_else(|| std::env::var_os("XDG_DATA_HOME").map(PathBuf::from)),
+            std::env::var_os("HOME").map(PathBuf::from),
+        );
+        let harness_inputs = crate::setup::shader::ShaderHarnessInputs {
+            install_root: &request.install_root,
+            tools_root: Some(&tools_layout.root),
+            explicit_native: options.shader_harness.as_deref(),
+            windows_exe: None,
+            umu_run: None,
+            proton_path: None,
+            custom_prefix: None,
+            allow_managed_proton: false,
+        };
+        let harness = match crate::setup::shader::resolve(&harness_inputs) {
+            Ok(resolved) => resolved.executable,
+            Err(first) => {
+                let _ = writeln!(
+                    log,
+                    "shader harness not resolved yet ({first}); provisioning the pinned ELF"
+                );
+                crate::toolchain::ensure_harness(&tools_layout).map_err(|error| {
+                    fail(
+                        SetupFailure::ShaderHarness,
+                        format!("the native shader harness is unavailable: {error}"),
+                    )
+                })?;
+                crate::setup::shader::resolve(&harness_inputs)
+                    .map_err(|error| fail(SetupFailure::ShaderHarness, error.to_string()))?
+                    .executable
+            }
+        };
+        let _ = writeln!(log, "shader harness: {}", harness.display());
+
+        // XB1 has no archive to walk: the layout still provides the shared cache, scratch and
+        // inbox paths, but the archive field stays empty.
+        let layout = crate::setup::archive_shaders::ArchiveShaderLayout::with_archive(
+            &request.install_root,
+            PathBuf::new(),
+        );
+        let jobs = request.jobs.max(1);
+        let python = request.python.clone();
+
+        let invalidated = crate::setup::archive_shaders::invalidate_orphan_spv(&layout.cache)
+            .map_err(|detail| fail(SetupFailure::Io, detail))?;
+        if invalidated > 0 {
+            let _ = writeln!(
+                log,
+                "cache: invalidated {invalidated} shader(s) with no results.tsv row; translating them again"
+            );
+        }
+        let logs = request
+            .install_root
+            .join("work")
+            .join("native")
+            .join("logs");
+        fs::create_dir_all(&logs).map_err(|error| {
+            fail(
+                SetupFailure::Io,
+                format!("could not create {}: {error}", logs.display()),
+            )
+        })?;
+        fs::create_dir_all(&layout.work).map_err(|error| {
+            fail(
+                SetupFailure::Io,
+                format!("could not create {}: {error}", layout.work.display()),
+            )
+        })?;
+        // The inbox is a queue: never clear it here, or a Play session's discovered blocks would
+        // be lost before the next run could translate them.
+        crate::setup::archive_shaders::ensure_inbox(&layout.missing)
+            .map_err(|detail| fail(SetupFailure::Io, detail))?;
+        let queued_before = crate::setup::archive_shaders::compact_missing(&layout.missing)
+            .map_err(|detail| fail(SetupFailure::Io, detail))?;
+        if queued_before > 0 {
+            let _ = writeln!(
+                log,
+                "discovery: {queued_before} previously discovered block(s) are queued for translation"
+            );
+        }
+
+        // The translator identity (stamp schema, harness source digest and scripts) decides what a
+        // translated `.spv` means. When it changed, every cached module was produced by inputs that
+        // no longer exist, including the blocks a Play session discovered; discard them and let the
+        // census and the bounded discovery rebuild the cache. The unchanged case keeps every
+        // translation the runtime wrote, so a Setup after Play is incremental.
+        let stamp = crate::setup::archive_shaders::stamp_for(&tools, &layout, &harness);
+        let previous = crate::setup::archive_shaders::read_stamp(&layout.stamp);
+        let translator_changed = previous
+            .as_ref()
+            .is_some_and(|old| old.translator_changed(&stamp));
+        if translator_changed {
+            let reset = crate::setup::archive_shaders::invalidate_translated_cache(
+                &request.install_root,
+                &layout,
+            )
+            .map_err(|detail| fail(SetupFailure::Io, detail))?;
+            let _ = writeln!(
+                log,
+                "cache: the translator inputs changed; discarded {}{} so every block is translated again",
+                reset.spv,
+                if reset.results {
+                    " shader(s) and results.tsv"
+                } else {
+                    ""
+                }
+            );
+        }
+
+        // ---- Static census: the shader data XB1 keeps outside the runtime's reach -------------
+        // XB1 has no `.ard`. Its shader blocks sit in the `.wishp` packs and in the `xbc1`-wrapped
+        // map/model payloads, so a Setup that only replays the title boot never sees the menu,
+        // field or effect shaders a Play session reaches later. Inventory those containers here,
+        // translate the ones the cache misses, and keep the runtime's inbox for blocks that exist
+        // in no file (the same split the XB3 census uses).
+        let census_sources = match crate::setup::shader_census::sources_for(
+            crate::game::GameKind::Xc1,
+            &request.install_root,
+        ) {
+            Ok(sources) => sources,
+            Err(detail) => {
+                let _ = writeln!(
+                    log,
+                    "census: could not inventory the XB1 RomFS ({detail}); the runtime discovery is the only shader source"
+                );
+                Vec::new()
+            }
+        };
+        if !census_sources.is_empty() {
+            let census_dir = layout.work.join("census");
+            match crate::setup::shader_census::ensure_census_sources(&census_sources, &census_dir) {
+                Ok(census) => {
+                    let summary = &census.summary;
+                    let _ = writeln!(
+                        log,
+                        "census: {} static block(s) from {} XB1 source file(s) and {} decoded record(s){} \
+                         (vertex {}, fragment {}, geometry {}, compute {}, {} pack container(s))",
+                        summary.blocks,
+                        census_sources.len(),
+                        summary.decoded,
+                        if census.reused {
+                            ", reused a matching census"
+                        } else {
+                            ""
+                        },
+                        summary.stages.get("vertex").copied().unwrap_or(0),
+                        summary.stages.get("fragment").copied().unwrap_or(0),
+                        summary.stages.get("geometry").copied().unwrap_or(0),
+                        summary.stages.get("compute").copied().unwrap_or(0),
+                        summary.pack_records,
+                    );
+                    if !summary.collisions.is_empty() {
+                        let _ = writeln!(
+                            log,
+                            "census: {} block(s) have a different control variant in a later source; the first source's translation wins (collisions.tsv)",
+                            summary.collisions.len()
+                        );
+                    }
+                    let pending = crate::setup::shader_census::pending(&census_dir, &layout.cache);
+                    if !pending.is_empty() {
+                        let _ = writeln!(
+                            log,
+                            "census: {} statically present block(s) are not in the cache; translating",
+                            pending.len()
+                        );
+                        let command = tools.translate_blocks_command(
+                            &python,
+                            &layout,
+                            &harness,
+                            &census_dir,
+                            jobs,
+                        );
+                        let mut finished = false;
+                        match self.run_command("shaders", &command, cancel, log, tracker) {
+                            Ok(output) => match crate::setup::archive_shaders::parse_block_translation(
+                                &output.stdout,
+                            ) {
+                                crate::setup::archive_shaders::BlockTranslationOutcome::Installed {
+                                    translated,
+                                    installed,
+                                } => {
+                                    finished = true;
+                                    let _ = writeln!(
+                                        log,
+                                        "census: translated {installed} of {translated} block(s)"
+                                    );
+                                }
+                                crate::setup::archive_shaders::BlockTranslationOutcome::NothingMissing => {
+                                    finished = true;
+                                    let _ = writeln!(
+                                        log,
+                                        "census: every static block is already in the cache"
+                                    );
+                                }
+                                crate::setup::archive_shaders::BlockTranslationOutcome::AllRejected {
+                                    translated,
+                                    rejected,
+                                } => {
+                                    finished = true;
+                                    let _ = writeln!(
+                                        log,
+                                        "census: the harness rejected {rejected} of {translated} block(s); they stay out of the cache"
+                                    );
+                                }
+                                crate::setup::archive_shaders::BlockTranslationOutcome::Failed => {
+                                    let _ = writeln!(
+                                        log,
+                                        "census: static block translation failed; the discovery will retry"
+                                    );
+                                }
+                            },
+                            Err(error) if error.reason == SetupFailure::Interrupted => {
+                                return Err(error)
+                            }
+                            Err(error) => {
+                                let _ = writeln!(
+                                    log,
+                                    "census: static block translation failed: {}",
+                                    error.detail
+                                );
+                            }
+                        }
+                        if finished {
+                            match crate::setup::shader_census::prune_unverified(
+                                &census_dir,
+                                &layout.cache,
+                            ) {
+                                Ok(moved) if !moved.is_empty() => {
+                                    let _ = writeln!(
+                                        log,
+                                        "census: {} block(s) stay unresolved (runtime translates them on demand)",
+                                        moved.len()
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(detail) => {
+                                    let _ = writeln!(
+                                        log,
+                                        "census: could not record the unresolved blocks: {detail}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(detail) => {
+                    let _ = writeln!(
+                        log,
+                        "census: could not inventory the XB1 RomFS ({detail}); the runtime discovery still ran"
+                    );
+                }
+            }
+        } else {
+            let _ = writeln!(
+                log,
+                "census: no XB1 RomFS shader source was found under {}; the runtime discovery is the only source",
+                request.install_root.join("romfs").display()
+            );
+        }
+        // Record the translator identity after the static pass. A later discovery failure leaves
+        // the stamp, but `scan_layout` still reports the cache incomplete, so the next run resumes.
+        crate::setup::archive_shaders::write_stamp(&layout.stamp, &stamp)
+            .map_err(|detail| fail(SetupFailure::Io, detail))?;
+
+        let prefill_log = logs.join("prefill.log");
+        let after_census = crate::setup::archive_shaders::scan_layout(&layout);
+        let cache_was_complete = after_census.native_complete();
+        if !cache_was_complete {
+            let command = crate::setup::xb1::xb1_native_run_command(
+                &request.install_root,
+                &exe,
+                &prefill_log,
+                true,
+                false,
+            );
+            let _ = writeln!(
+                log,
+                "discovery: running the game headless for up to 120 s to name every shader block"
+            );
+            let started = Instant::now();
+            let mut seen = 0usize;
+            let mut log_position = 0u64;
+            let mut last_activity = started;
+            let mut ds_lines = 0usize;
+            let mut settle = || {
+                let blocks = crate::setup::archive_shaders::count_missing_blocks(&layout.missing);
+                if blocks != seen {
+                    seen = blocks;
+                    last_activity = Instant::now();
+                }
+                let ds =
+                    crate::setup::archive_shaders::read_ds_debug(&prefill_log, &mut log_position);
+                if ds > 0 {
+                    ds_lines += ds;
+                    last_activity = Instant::now();
+                }
+                (seen > 0 || ds_lines > 0)
+                    && started.elapsed() >= Duration::from_secs(12)
+                    && last_activity.elapsed() >= Duration::from_secs(6)
+            };
+            let run = match self.runner.run_bounded(
+                &command,
+                cancel,
+                Duration::from_secs(120),
+                &mut settle,
+                log,
+            ) {
+                Ok(run) => run,
+                Err(_detail) if cancel.is_cancelled() => {
+                    return Err(interrupted(
+                        "shaders",
+                        &request.install_root,
+                        "cancelled while the XB1 headless discovery was running",
+                    ))
+                }
+                Err(detail) => {
+                    return Err(fail(
+                        SetupFailure::ProcessFailed,
+                        format!(
+                            "the XB1 headless discovery could not run: {detail} (log {})",
+                            prefill_log.display()
+                        ),
+                    ))
+                }
+            };
+            let blocks = crate::setup::archive_shaders::compact_missing(&layout.missing)
+                .map_err(|detail| fail(SetupFailure::Io, detail))?;
+            let _ = writeln!(
+                log,
+                "discovery: {blocks} block(s), {ds_lines} ds_debug line(s), ended {:?} (status {})",
+                run.stop, run.output.status
+            );
+            if blocks == 0 {
+                if run.stop == crate::setup::native_link::BoundedStop::Completed
+                    && run.output.status != 0
+                {
+                    let crash = crate::setup::archive_shaders::prefill_crash_note(&prefill_log)
+                        .map(|note| format!(": {note}"))
+                        .unwrap_or_default();
+                    return Err(process_error(
+                        "shaders",
+                        &request.install_root,
+                        &run.output,
+                        SetupFailure::ProcessFailed,
+                        &format!(
+                            "the XB1 headless discovery exited non-zero without naming a block{crash}; see {}",
+                            prefill_log.display()
+                        ),
+                    ));
+                }
+                if run.stop == crate::setup::native_link::BoundedStop::TimedOut {
+                    if let Some(note) =
+                        crate::setup::archive_shaders::prefill_timeout_note(&prefill_log)
+                    {
+                        return Err(fail(
+                            SetupFailure::ProcessFailed,
+                            format!(
+                                "the XB1 headless discovery ran for 120 s without naming a block: {note}; see {}",
+                                prefill_log.display()
+                            ),
+                        ));
+                    }
+                    let _ = writeln!(
+                        log,
+                        "discovery: the 120 s cap expired with no block named and no failure in the log"
+                    );
+                }
+            }
+        } else {
+            let pending =
+                crate::setup::archive_shaders::pending_blocks(&layout.missing, &layout.cache).len();
+            let _ = writeln!(
+                log,
+                "discovery: the cache already carries a complete translation; skipping the headless pass ({pending} queued block(s) needing translation)"
+            );
+        }
+
+        // ---- Optional bounded discovery script (opt-in; supplementary) ------------------------
+        // The title boot never presses Start, opens a menu or loads a save, so the blocks those
+        // paths use stay runtime-only unless a scripted pass reaches them. The pass is opt-in
+        // (`work/native/discovery.nxs` or `XC2_DISCOVERY_SCRIPT`), loads a scratch copy of the
+        // save and is bounded to 90 s; a Setup run never requires the player to visit a screen.
+        if let Some(script) = crate::setup::archive_shaders::discovery_script(&request.install_root)
+        {
+            let discovery_log = logs.join("discovery.log");
+            let signature = crate::setup::archive_shaders::discovery_signature(
+                &request.install_root,
+                &exe,
+                &script,
+            );
+            let stamp_path = crate::setup::archive_shaders::discovery_stamp(&request.install_root);
+            let previous = fs::read_to_string(&stamp_path).unwrap_or_default();
+            if previous.lines().next().map(str::trim) == Some(signature.as_str()) {
+                let _ = writeln!(
+                    log,
+                    "discovery: the save, script and build are unchanged since the last pass; skipping it"
+                );
+            } else {
+                let save_copy =
+                    crate::setup::archive_shaders::discovery_save_dir(&request.install_root);
+                let source_save = request.install_root.join("save");
+                match crate::setup::archive_shaders::refresh_discovery_save(
+                    &source_save,
+                    &save_copy,
+                ) {
+                    Ok(copied) => {
+                        if let Some(parent) = discovery_log.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let command = crate::setup::archive_shaders::discovery_run_command(
+                            &request.install_root,
+                            &exe,
+                            &discovery_log,
+                            &script,
+                            &save_copy,
+                            crate::game::GameKind::Xc1,
+                        );
+                        let _ = writeln!(
+                            log,
+                            "discovery: running the opt-in script {} headless on a {copied}-file save copy, up to 90 s",
+                            script.display()
+                        );
+                        match self.runner.run_bounded(
+                            &command,
+                            cancel,
+                            Duration::from_secs(90),
+                            &mut || false,
+                            log,
+                        ) {
+                            Ok(run) => {
+                                let _ = writeln!(
+                                    log,
+                                    "discovery: ended {:?} (status {}); the blocks it named join the translation queue",
+                                    run.stop, run.output.status
+                                );
+                                let stamp = format!(
+                                    "{signature}\nstatus={}\nstop={:?}\n",
+                                    run.output.status, run.stop
+                                );
+                                let _ = fs::write(&stamp_path, stamp);
+                            }
+                            Err(_detail) if cancel.is_cancelled() => {
+                                return Err(interrupted(
+                                    "shaders",
+                                    &request.install_root,
+                                    "cancelled during the XB1 discovery pass",
+                                ))
+                            }
+                            Err(detail) => {
+                                let _ =
+                                    writeln!(log, "discovery: could not run (non-fatal): {detail}");
+                            }
+                        }
+                    }
+                    Err(detail) => {
+                        let _ = writeln!(
+                            log,
+                            "discovery: could not prepare the save copy (non-fatal): {detail}"
+                        );
+                    }
+                }
+            }
+        }
+        let _ =
+            crate::setup::archive_shaders::compact_missing(&layout.missing).map_err(|detail| {
+                fail(
+                    SetupFailure::Io,
+                    format!("could not compact the discovery inbox: {detail}"),
+                )
+            })?;
+
+        let blocks = crate::setup::archive_shaders::pending_blocks(&layout.missing, &layout.cache);
+        if blocks.is_empty() {
+            let _ = crate::setup::archive_shaders::prune_translated(&layout.missing, &layout.cache);
+            crate::setup::archive_shaders::write_prefilled(
+                &request.install_root,
+                if cache_was_complete {
+                    "0 collected: the cache was already complete"
+                } else {
+                    "0 collected: the discovery named no new block"
+                },
+            )
+            .map_err(|detail| fail(SetupFailure::Io, detail))?;
+            let scanned = crate::setup::archive_shaders::scan_layout(&layout);
+            if !scanned.native_complete() {
+                return Err(fail(
+                    SetupFailure::ProcessFailed,
+                    format!(
+                        "the discovery finished but {}/results.tsv or a translated .spv is missing",
+                        layout.cache.display()
+                    ),
+                ));
+            }
+            let _ = writeln!(
+                log,
+                "shaders: {} shader(s) in the cache ({} results row(s)); nothing is queued",
+                scanned.spv, scanned.rows
+            );
+            self.run_xb1_pipeline_prepare(request, cancel, log, &exe)?;
+            return Ok(format!(
+                "XB1 native shaders complete ({} cached shader(s))",
+                scanned.spv
+            ));
+        }
+
+        let _ = writeln!(
+            log,
+            "shaders: translating {} discovered block(s)",
+            blocks.len()
+        );
+        let command =
+            tools.translate_blocks_command(&python, &layout, &harness, &layout.missing, jobs);
+        let output = self.run_command("shaders", &command, cancel, log, tracker)?;
+        let mut installed = 0usize;
+        match crate::setup::archive_shaders::parse_block_translation(&output.stdout) {
+            crate::setup::archive_shaders::BlockTranslationOutcome::Installed {
+                translated,
+                installed: copied,
+            } => {
+                installed = copied;
+                let _ = writeln!(
+                    log,
+                    "shaders: translated {copied} of {translated} queued block(s)"
+                );
+            }
+            crate::setup::archive_shaders::BlockTranslationOutcome::NothingMissing => {
+                let _ = writeln!(log, "shaders: every queued block is already in the cache");
+            }
+            crate::setup::archive_shaders::BlockTranslationOutcome::AllRejected {
+                translated,
+                rejected,
+            } => {
+                let rows = crate::setup::archive_shaders::rejected_block_rows(
+                    &layout.block_stage_results(),
+                );
+                let tolerated =
+                    !rows.is_empty() && rows.iter().all(|(_, status, _)| status == "unsupported");
+                for (hash, status, message) in &rows {
+                    let _ = writeln!(
+                        log,
+                        "shaders: block {hash} not translated ({status}){}{}",
+                        if message.is_empty() { "" } else { ": " },
+                        message
+                    );
+                }
+                if !tolerated {
+                    return Err(process_error(
+                        "shaders",
+                        &request.install_root,
+                        &output,
+                        SetupFailure::ProcessFailed,
+                        "the discovered shader blocks did not translate",
+                    ));
+                }
+                let _ = writeln!(
+                    log,
+                    "shaders: the harness does not implement an instruction form in {rejected} of {translated} queued block(s); they stay queued and unlinked"
+                );
+            }
+            crate::setup::archive_shaders::BlockTranslationOutcome::Failed => {
+                return Err(process_error(
+                    "shaders",
+                    &request.install_root,
+                    &output,
+                    SetupFailure::ProcessFailed,
+                    "the discovered shader blocks did not translate",
+                ));
+            }
+        }
+
+        let _ = crate::setup::archive_shaders::prune_translated(&layout.missing, &layout.cache)
+            .map_err(|detail| fail(SetupFailure::Io, detail))?;
+        crate::setup::archive_shaders::write_prefilled(
+            &request.install_root,
+            &format!("{installed} discovered block(s) translated"),
+        )
+        .map_err(|detail| fail(SetupFailure::Io, detail))?;
+        let scanned = crate::setup::archive_shaders::scan_layout(&layout);
+        if !scanned.native_complete() {
+            return Err(fail(
+                SetupFailure::ProcessFailed,
+                format!(
+                    "the block translation exited but {}/results.tsv or a translated .spv is missing",
+                    layout.cache.display()
+                ),
+            ));
+        }
+        let remaining =
+            crate::setup::archive_shaders::pending_blocks(&layout.missing, &layout.cache).len();
+        let _ = writeln!(
+            log,
+            "shaders: {} shader(s) in the cache ({} results row(s), {} orphan(s), {} queued)",
+            scanned.spv, scanned.rows, scanned.orphans, remaining
+        );
+        self.run_xb1_pipeline_prepare(request, cancel, log, &exe)?;
+        Ok(format!(
+            "XB1 native shaders complete ({installed} translated, {} cached)",
+            scanned.spv
+        ))
+    }
+
+    /// XB1's optional offline pipeline preparation. The title has no archive program list: the
+    /// `pipeline_keys.bin` a Play or discovery pass records is the only static source, so the pass
+    /// runs only when that file names records. It is non-fatal like the other titles' precompile:
+    /// a failure is recorded as `prepare.failure.json` and Play is still allowed.
+    fn run_xb1_pipeline_prepare(
+        &self,
+        request: &SetupRequest,
+        cancel: &CancelToken,
+        log: &mut dyn Write,
+        executable: &Path,
+    ) -> Result<(), SetupError> {
+        let game = crate::game::GameKind::Xc1;
+        let (keys, _) = crate::setup::prepare_signature::prepare_paths(game, &request.install_root);
+        if !crate::setup::archive_shaders::pipeline_keys_recorded(game, &request.install_root) {
+            let _ = writeln!(
+                log,
+                "pipeline: no recorded pipeline keys yet ({}); the runtime prewarms and prepares them after the first Play session",
+                keys.display()
+            );
+            return Ok(());
+        }
+        let logs = request
+            .install_root
+            .join("work")
+            .join("native")
+            .join("logs");
+        fs::create_dir_all(&logs).map_err(|error| {
+            let detail = format!("could not create {}: {error}", logs.display());
+            SetupError {
+                step: "shaders",
+                reason: SetupFailure::Io,
+                detail,
+                log_path: setup_log_path(&request.install_root),
+            }
+        })?;
+        let prepare_log = logs.join("prepare.log");
+        let mut forced =
+            crate::setup::prepare_signature::pipeline_cache_missing(game, &request.install_root);
+        if forced {
+            let _ = writeln!(
+                log,
+                "pipeline: the persisted pipeline cache is missing; forcing a prepare rebuild"
+            );
+        }
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            let command = crate::setup::xb1::xb1_prepare_command(
+                &request.install_root,
+                executable,
+                &prepare_log,
+                forced,
+            );
+            match self.runner.run_bounded(
+                &command,
+                cancel,
+                Duration::from_secs(300),
+                &mut || false,
+                log,
+            ) {
+                Ok(run) if run.output.status == 0 => {
+                    match crate::setup::prepare_signature::write_signature(
+                        game,
+                        &request.install_root,
+                        executable,
+                    ) {
+                        Ok(inputs) => {
+                            let _ = writeln!(
+                                log,
+                                "pipeline: prepared the XB1 pipeline cache from {} recorded keys (programs {}, cache {})",
+                                keys.display(),
+                                inputs.programs,
+                                inputs.pipeline_cache
+                            );
+                        }
+                        Err(detail) => {
+                            let reason = format!(
+                                "the pipeline preparation exited 0 without a finished prepare.state: {detail}"
+                            );
+                            let _ = writeln!(log, "pipeline: {reason} (non-fatal)");
+                            if let Err(write) = crate::setup::prepare_signature::write_failure(
+                                game,
+                                &request.install_root,
+                                executable,
+                                &reason,
+                            ) {
+                                let _ = writeln!(
+                                    log,
+                                    "pipeline: could not record the pending preparation: {write}"
+                                );
+                            }
+                            return Ok(());
+                        }
+                    }
+                    return Ok(());
+                }
+                Ok(run) => {
+                    let crashed = run.stop == crate::setup::native_link::BoundedStop::Completed
+                        && attempt == 1;
+                    if crashed {
+                        let _ = writeln!(
+                            log,
+                            "pipeline: preparation attempt {attempt} exited {}; retrying once with a forced prepare",
+                            run.output.status
+                        );
+                        forced = true;
+                        continue;
+                    }
+                    let reason = match run.stop {
+                        crate::setup::native_link::BoundedStop::TimedOut => {
+                            "the optional preparation exceeded its 300 s bound".to_string()
+                        }
+                        _ => format!("the optional preparation exited {}", run.output.status),
+                    };
+                    let _ = writeln!(
+                        log,
+                        "pipeline: {reason} (non-fatal; the runtime prepares on launch)"
+                    );
+                    if let Err(detail) = crate::setup::prepare_signature::write_failure(
+                        game,
+                        &request.install_root,
+                        executable,
+                        &reason,
+                    ) {
+                        let _ = writeln!(
+                            log,
+                            "pipeline: could not record the pending preparation: {detail}"
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(_detail) if cancel.is_cancelled() => {
+                    return Err(interrupted(
+                        "shaders",
+                        &request.install_root,
+                        "cancelled during the pipeline preparation",
+                    ))
+                }
+                Err(detail) => {
+                    let _ = writeln!(
+                        log,
+                        "pipeline: preparation could not run (non-fatal): {detail}"
+                    );
+                    if let Err(write) = crate::setup::prepare_signature::write_failure(
+                        game,
+                        &request.install_root,
+                        executable,
+                        &detail,
+                    ) {
+                        let _ = writeln!(
+                            log,
+                            "pipeline: could not record the pending preparation: {write}"
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     fn run_native_shaders(
         &self,
         request: &SetupRequest,
@@ -2511,6 +3493,9 @@ impl SetupOrchestrator<'_> {
         log: &mut dyn Write,
         tracker: &mut ProgressTracker,
     ) -> Result<String, SetupError> {
+        if options.game == crate::game::GameKind::Xc1 {
+            return self.run_native_xb1_shaders(request, options, cancel, log, tracker);
+        }
         let fail = |reason: SetupFailure, detail: String| SetupError {
             step: "shaders",
             reason,
@@ -3605,6 +4590,189 @@ impl SetupOrchestrator<'_> {
         ))
     }
 
+    /// XB1 DE's pipeline steps. The import itself is performed by the `.nup` importer, so
+    /// `ingest` only proves the imported payload. `lift` stages the patched ExeFS the native
+    /// build script reads (IPS before lift), `link` runs that script, and `done` proves the
+    /// executable against the native manifest. The pinned XC2 engine is never borrowed: its
+    /// `bf2.ard` ingest, XC2 lifter and Windows `launch.env` are not evidence for this title.
+    fn run_native_xb1_step(
+        &self,
+        id: &'static str,
+        request: &SetupRequest,
+        cancel: &CancelToken,
+        log: &mut dyn Write,
+        tracker: &mut ProgressTracker,
+    ) -> Result<String, SetupError> {
+        if cancel.is_cancelled() {
+            return Err(interrupted(
+                id,
+                &request.install_root,
+                "cancelled before the XB1 step",
+            ));
+        }
+        if id == "ingest" {
+            if ingest_complete(&request.install_root, crate::game::GameKind::Xc1) {
+                let _ = writeln!(
+                    log,
+                    "XB1 ingest: the install root already exposes the program ExeFS and program-0 RomFS"
+                );
+                return Ok(
+                    "XB1 DE input is present: program ExeFS modules and program-0 RomFS".into(),
+                );
+            }
+            let _ = writeln!(
+                log,
+                "XB1 ingest: resolving the program ExeFS and program-0 RomFS from the imported dump"
+            );
+            let report = crate::setup::xb1::xb1_ingest(&request.install_root, &request.input)
+                .map_err(|detail| SetupError {
+                    step: "ingest",
+                    reason: SetupFailure::DumpInvalid,
+                    detail,
+                    log_path: setup_log_path(&request.install_root),
+                })?;
+            let _ = writeln!(
+                log,
+                "XB1 ingest: exefs source {}, romfs source {}; links created: {}",
+                report.exefs_source.display(),
+                report.romfs_source.display(),
+                if report.created.is_empty() {
+                    "none (already present)".to_string()
+                } else {
+                    report.created.join(", ")
+                }
+            );
+            return Ok(format!(
+                "XB1 ingest: {} and {} exposed at the install root (no copy, no re-extraction)",
+                report.exefs_source.display(),
+                report.romfs_source.display()
+            ));
+        }
+        let fail = |reason: SetupFailure, detail: String| SetupError {
+            step: id,
+            reason,
+            detail,
+            log_path: setup_log_path(&request.install_root),
+        };
+
+        if id == "lift" {
+            // Render the runtime paths before staging: `exefs_patch.py` reads `[mods] order` from
+            // this ini, and the link reads the staged modules relative to the install root.
+            if let Some(path) = crate::setup::xb1::ensure_xb1_nxrt_ini(&request.install_root)
+                .map_err(|detail| fail(SetupFailure::Io, detail))?
+            {
+                let _ = writeln!(log, "XB1 lift: wrote {}", path.display());
+            }
+            let paths = crate::setup::xb1::Xb1Paths::new(&request.install_root);
+            let translation_enabled =
+                crate::mods::state::read_mods_state(&paths.ini).enabled("UNBURGER");
+            if crate::setup::xb1::xb1_patch_present(&paths.mods) && translation_enabled {
+                let command = crate::setup::xb1::xb1_staging_command(
+                    &request.python,
+                    &request.payload_root,
+                    &request.install_root,
+                )
+                .ok_or_else(|| {
+                    fail(
+                        SetupFailure::ManifestMismatch,
+                        format!(
+                            "ExeFS patches are staged under {} but the payload {} has no tools/mods/exefs_patch.py; the staged translation cannot be applied",
+                            paths.mods.display(),
+                            request.payload_root.display()
+                        ),
+                    )
+                })?;
+                let _ = writeln!(log, "XB1 lift: staging {}", paths.patched_exefs.display());
+                let output = self.run_command("lift", &command, cancel, log, tracker)?;
+                if output.status != 0 {
+                    return Err(process_error(
+                        "lift",
+                        &request.install_root,
+                        &output,
+                        SetupFailure::ProcessFailed,
+                        "applying the staged ExeFS patches failed",
+                    ));
+                }
+                // The patcher deletes its output when no enabled patch matched. A staged
+                // translation that silently fell back to vanilla would link the wrong bytes, so a
+                // requested patch must leave an active state.
+                let active = fs::read_to_string(paths.patched_exefs.join("m3_state.json"))
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .and_then(|value| value.get("active").and_then(serde_json::Value::as_bool))
+                    .unwrap_or(false);
+                if !active {
+                    return Err(fail(
+                        SetupFailure::ManifestMismatch,
+                        "ExeFS patches are staged under mods/ but none matched this ExeFS build; the translation cannot be applied and Setup will not link vanilla bytes silently"
+                            .into(),
+                    ));
+                }
+            } else {
+                crate::setup::xb1::stage_xb1_vanilla_exefs(&request.install_root)
+                    .map_err(|detail| fail(SetupFailure::Io, detail))?;
+                let _ = writeln!(
+                    log,
+                    "XB1 lift: {} the vanilla modules to {}",
+                    if crate::setup::xb1::xb1_patch_present(&paths.mods) {
+                        "UNBURGER is installed but disabled; copied"
+                    } else {
+                        "no ExeFS patch is staged; copied"
+                    },
+                    paths.patched_exefs.display()
+                );
+            }
+            if !crate::setup::xb1::xb1_patched_exefs_complete(&request.install_root) {
+                return Err(fail(
+                    SetupFailure::IncompleteLift,
+                    format!(
+                        "{} is missing one or more modules or m3_state.json after staging",
+                        paths.patched_exefs.display()
+                    ),
+                ));
+            }
+            let _ = writeln!(
+                log,
+                "XB1 lift: the staged ExeFS is the lift input; build_native_boot.sh lifts it during the link"
+            );
+            return Ok("XB1 lift inputs staged (build/exefs-patched)".into());
+        }
+
+        if id == "done" {
+            if let Some(path) = crate::setup::xb1::ensure_xb1_nxrt_ini(&request.install_root)
+                .map_err(|detail| fail(SetupFailure::Io, detail))?
+            {
+                let _ = writeln!(log, "XB1 done: wrote {}", path.display());
+            }
+            if !crate::setup::xb1::xb1_native_ready(&request.install_root) {
+                return Err(fail(
+                    SetupFailure::ManifestMismatch,
+                    format!(
+                        "{} is missing or does not match its native manifest; finish the native link",
+                        crate::setup::xb1::XB1_EXECUTABLE
+                    ),
+                ));
+            }
+            if !crate::setup::xb1::xb1_lift_current(&request.install_root) {
+                return Err(fail(
+                    SetupFailure::IncompleteLift,
+                    "the recorded XB1 lift no longer describes the staged ExeFS and sites; run the link again".into(),
+                ));
+            }
+            return Ok(format!(
+                "XB1 native install complete: {} verified against {}",
+                crate::setup::xb1::XB1_EXECUTABLE,
+                crate::setup::xb1::XB1_NATIVE_MANIFEST_REL
+            ));
+        }
+
+        let _ = writeln!(log, "XB1 {id}: no runtime adapter handles this step");
+        Err(fail(
+            SetupFailure::ProcessFailed,
+            format!("XB1 DE has no step implementation for `{id}`"),
+        ))
+    }
+
     /// XB3's ingest step. It proves the profile's ExeFS and `bf3.ard`, then exposes them at the
     /// install root as read-only directory links. It never runs the pinned XC2 engine, whose
     /// `step_ingest`/`find_romfs` only knows `bf2.ard`, and never copies or re-extracts the dump.
@@ -4387,6 +5555,90 @@ fn xb2_current_identity(
     ))
 }
 
+fn xb1_build_roots(script: &Path, options: &SetupRunOptions) -> Result<(PathBuf, PathBuf), String> {
+    let runtime_native = match options.native_runtime_root.clone() {
+        Some(path) => path,
+        None => script
+            .ancestors()
+            .find(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("runtime-native"))
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                format!(
+                    "could not derive the runtime-native root from the build script {}",
+                    script.display()
+                )
+            })?,
+    };
+    runtime_native.parent().ok_or_else(|| {
+        format!(
+            "{} has no parent repository root; pass native_runtime_root/native_upstream_root explicitly",
+            runtime_native.display()
+        )
+    })?;
+    // The XB1 boot compiles the shared runtime against the XC3 upstream sources it vendors: the
+    // Opus and `nn::audio` shims the retail SDK needs live there.
+    let upstream = options
+        .native_upstream_root
+        .clone()
+        .unwrap_or_else(|| runtime_native.join("vendor").join("xc3"));
+    Ok((runtime_native, upstream))
+}
+
+/// Recompute the XB1 link identity so resume can reject an `xc1_boot` whose boot sources, game
+/// identity or shared runtime archives changed after the last link. Same tri-state rule as
+/// [`xb3_current_identity`]: a source-backed install whose identity cannot be recomputed is
+/// [`LinkIdentityState::Invalid`], never silently reused.
+fn xb1_current_identity(
+    options: &SetupRunOptions,
+) -> Option<crate::setup::native_build::LinkIdentityState<crate::setup::xb1::Xb1LinkIdentity>> {
+    if options.game != crate::game::GameKind::Xc1
+        || options.build_target != crate::runtime::BuildTarget::LinuxGnu
+    {
+        return None;
+    }
+    let explicit = options
+        .native_build_script
+        .clone()
+        .or_else(|| std::env::var_os("XC1_NATIVE_BUILD_SCRIPT").map(PathBuf::from));
+    if let Some(path) = explicit.as_ref() {
+        if !path.is_file() {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                format!(
+                    "the configured XB1 native build script {} does not exist; the executable cannot be proven current",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    let Some(script) = crate::setup::xb1::resolve_xb1_build_script(explicit.as_deref(), None)
+    else {
+        return Some(crate::setup::native_build::LinkIdentityState::Unavailable(
+            "no XB1 native build script: a packaged deploy has no sources to recompute the link identity from"
+                .into(),
+        ));
+    };
+    let (runtime_native, upstream) = match xb1_build_roots(&script, options) {
+        Ok(roots) => roots,
+        Err(detail) => {
+            return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+                detail,
+            ));
+        }
+    };
+    if !runtime_native.is_dir() || !upstream.is_dir() {
+        return Some(crate::setup::native_build::LinkIdentityState::Invalid(
+            format!(
+                "the XB1 sources needed to prove the native link are missing ({} or {})",
+                runtime_native.display(),
+                upstream.display()
+            ),
+        ));
+    }
+    Some(crate::setup::native_build::LinkIdentityState::Current(
+        crate::setup::xb1::Xb1LinkIdentity::compute(&runtime_native, &upstream),
+    ))
+}
+
 fn interrupted(step: &'static str, install_root: &Path, detail: &str) -> SetupError {
     SetupError {
         step,
@@ -4793,6 +6045,125 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
     }
 
     #[test]
+    fn xb1_ingests_its_dump_and_stages_vanilla_exefs_without_invoking_the_upstream_engine() {
+        let root = TempDir::new("xb1-front-half");
+        let dump = root.0.join("nup_dump");
+        fs::create_dir_all(dump.join("exefs")).unwrap();
+        fs::create_dir_all(dump.join("romfs").join("map")).unwrap();
+        let profile = crate::game::GameKind::Xc1.profile();
+        let mut main = vec![0_u8; 0x60];
+        main[..4].copy_from_slice(b"NSO0");
+        let build_id = profile.main_build_id();
+        let raw: Vec<u8> = (0..20)
+            .map(|index| u8::from_str_radix(&build_id[index * 2..index * 2 + 2], 16).unwrap())
+            .collect();
+        main[0x40..0x54].copy_from_slice(&raw);
+        for module in profile.modules {
+            let bytes = if *module == "main" {
+                main.clone()
+            } else {
+                b"NSO0".to_vec()
+            };
+            fs::write(dump.join("exefs").join(module), bytes).unwrap();
+        }
+        fs::write(dump.join("romfs").join("map").join("ma01a.wilay"), b"map").unwrap();
+
+        let zig = root.0.join("zig");
+        elf(&zig);
+        let engine = NativeLinuxSetup {
+            zig: Some(zig),
+            host_is_linux: true,
+            search_path: false,
+        };
+        let runner = FakeRunner::ok();
+        let orchestrator = SetupOrchestrator {
+            runner: &runner,
+            native: engine,
+            translation: None,
+            observer: None,
+            bootstrap_http: None,
+        };
+        let request = SetupRequest {
+            python: PathBuf::new(),
+            payload_root: root.0.join("app"),
+            install_root: root.0.clone(),
+            input: GameInput::Dump(dump),
+            jobs: 0,
+            dry_run: false,
+            skip: Vec::new(),
+            aoc_dir: None,
+        };
+        let mut opts = options(false);
+        opts.game = crate::game::GameKind::Xc1;
+        opts.build_target = crate::runtime::BuildTarget::LinuxGnu;
+        // The front half has no payload to bootstrap and no build script to run; keep the test on
+        // the imported dump and let the link refuse the missing script.
+        opts.run_upstream_doctor = false;
+        opts.native_build_script = Some(root.0.join("missing-build_native_boot.sh"));
+        let report = orchestrator.run(&request, &opts, &CancelToken::new());
+
+        assert_eq!(report.step("ingest").unwrap().state, StepRunState::Done);
+        assert!(root.0.join("exefs").join("main").is_file());
+        assert!(root
+            .0
+            .join("romfs")
+            .join("map")
+            .join("ma01a.wilay")
+            .is_file());
+        let lift = report.step("lift").expect("lift row");
+        assert_eq!(lift.state, StepRunState::Done, "{}", lift.detail);
+        assert!(root
+            .0
+            .join("build")
+            .join("exefs-patched")
+            .join("m3_state.json")
+            .is_file());
+        assert!(report
+            .steps
+            .iter()
+            .any(|step| step.id == "ingest" && step.detail.contains("no copy")));
+        // No bootstrap or lift child was started: XB1 stages the modules and leaves the lift to
+        // its own build script.
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+        let link = report.step("link").expect("link row");
+        assert_eq!(link.state, StepRunState::Failed);
+        assert!(
+            link.detail.contains("build_native_boot.sh"),
+            "{}",
+            link.detail
+        );
+        assert_eq!(report.step("shaders").unwrap().state, StepRunState::Pending);
+        assert_eq!(report.step("done").unwrap().state, StepRunState::Pending);
+
+        // A retry reuses the install-root view: ingest and lift are skipped, nothing is extracted
+        // or staged again, and the link still fails closed because no build script exists.
+        let mut retry = options(false);
+        retry.game = crate::game::GameKind::Xc1;
+        retry.build_target = crate::runtime::BuildTarget::LinuxGnu;
+        retry.run_upstream_doctor = false;
+        retry.native_build_script = Some(root.0.join("missing-build_native_boot.sh"));
+        retry.resume = true;
+        let second = orchestrator.run(&request, &retry, &CancelToken::new());
+        let ingest = second.step("ingest").expect("ingest row");
+        assert_eq!(ingest.state, StepRunState::Skipped);
+        assert!(
+            ingest.detail.contains("already complete"),
+            "{}",
+            ingest.detail
+        );
+        assert_eq!(second.step("lift").unwrap().state, StepRunState::Skipped);
+        assert_eq!(second.step("link").unwrap().state, StepRunState::Failed);
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+        assert!(root.0.join("exefs").join("main").is_file());
+        assert!(root
+            .0
+            .join("romfs")
+            .join("map")
+            .join("ma01a.wilay")
+            .is_file());
+    }
+
+    #[test]
     fn an_install_without_an_unburger_provider_completes() {
         // UNBURGER is optional. With the Original game selected the composition root supplies
         // `translation: None`, so the package pipeline must complete every non-translation step
@@ -5169,6 +6540,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 game,
                 None,
                 None,
+                None,
             )
         };
         assert!(claimed().contains("shaders"));
@@ -5178,6 +6550,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             "shaders",
             target,
             game,
+            None,
             None,
             None
         ));
@@ -5203,6 +6576,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             "shaders",
             target,
             game,
+            None,
             None,
             None
         ));
@@ -6088,6 +7462,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             crate::game::GameKind::Xc2,
             None,
             None,
+            None,
         );
         for step in ["ingest", "lift", "link", "shaders", "done"] {
             assert!(
@@ -6419,6 +7794,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 crate::game::GameKind::Xc2,
                 None,
                 None,
+                None,
             )
         };
         assert!(lift_reusable(&request));
@@ -6497,6 +7873,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             crate::game::GameKind::Xc3,
             None,
             None,
+            None
         ));
         assert!(super::step_artifact_complete(
             &root.0,
@@ -6506,6 +7883,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             crate::game::GameKind::Xc3,
             None,
             None,
+            None
         ));
         assert!(!root.0.join("launch.env").exists());
 
@@ -6522,6 +7900,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     crate::game::GameKind::Xc3,
                     None,
                     None,
+                    None
                 ),
                 "`{id}` must reject a native link built from an older patched ExeFS"
             );
@@ -6598,6 +7977,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                         identity.clone()
                     )),
                     None,
+                    None
                 ),
                 "`{id}` must accept a link whose stub and closure match the current sources"
             );
@@ -6612,6 +7992,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                         stale_stub.clone()
                     )),
                     None,
+                    None
                 ),
                 "`{id}` must reject a link built before a play-defaults table change"
             );
@@ -6626,6 +8007,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                         stale_closure.clone()
                     )),
                     None,
+                    None
                 ),
                 "`{id}` must reject a link built before a runtime/boot-source change"
             );
@@ -6653,6 +8035,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 identity.clone()
             )),
             None,
+            None
         ));
     }
 
@@ -6696,6 +8079,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     id,
                     crate::runtime::BuildTarget::LinuxGnu,
                     game,
+                    None,
                     None,
                     None,
                 )
@@ -6797,7 +8181,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
 
     /// A failed optional prewarm is a recovery case, not a broken installation: the translated
     /// cache is complete, so the shaders step is finished and Play is allowed. The strict
-    /// preparation predicate stays false, and a changed input opens a new attempt.
+    /// preparation predicate stays false. Play growth is incremental; a deleted artifact or an
+    /// incompatible identity opens a new attempt.
     #[test]
     fn a_failed_prewarm_finishes_the_step_and_stays_playable() {
         for game in [crate::game::GameKind::Xc2, crate::game::GameKind::Xc3] {
@@ -6828,6 +8213,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     game,
                     None,
                     None,
+                    None
                 ),
                 "{game}: a complete translation must satisfy the step gate"
             );
@@ -6839,22 +8225,94 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                     game,
                     None,
                     None,
+                    None
                 ),
                 "{game}: the next Setup reuses the translation instead of looping the prewarm"
             );
 
-            // A different program list is a different attempt; the pending record no longer
-            // describes the installation, so the strict gate blocks until the new inputs are
-            // prepared.
+            // Growth after a Play session is incremental: appended programs or keys stay
+            // playable and do not open a new attempt. A deleted artifact is not growth.
             fs::write(
                 root.0.join("shader_cache/programs.bin"),
                 b"programs-changed",
             )
             .unwrap();
-            let retryable = crate::setup::archive_shaders::native_shaders_ready(game, &root.0);
-            assert!(!retryable.translation_complete(), "{game}: {retryable}");
-            assert!(!retryable.playable(), "{game}: {retryable}");
+            let grown = crate::setup::archive_shaders::native_shaders_ready(game, &root.0);
+            assert!(grown.translation_complete(), "{game}: {grown}");
+            assert!(grown.playable(), "{game}: {grown}");
+            fs::remove_file(root.0.join("shader_cache/programs.bin")).unwrap();
+            let missing = crate::setup::archive_shaders::native_shaders_ready(game, &root.0);
+            assert!(!missing.translation_complete(), "{game}: {missing}");
+            assert!(!missing.playable(), "{game}: {missing}");
         }
+    }
+
+    /// XB1 has no archive program list; once a Play or discovery pass records pipeline keys, the
+    /// shared offline preparation is the only way to build them ahead. The shaders step therefore
+    /// waits for a current preparation when keys exist, and stays playable and non-looping when
+    /// the optional pass failed.
+    #[test]
+    fn xb1_recorded_pipeline_keys_drive_the_offline_preparation_step() {
+        let game = crate::game::GameKind::Xc1;
+        let (root, exe) = shader_ready_fixture(game, "xb1-pipeline-step");
+
+        // No recorded keys: there is nothing to prepare, so the translated cache is the whole step.
+        assert!(crate::setup::archive_shaders::native_shaders_step_complete(
+            game, &root.0
+        ));
+        assert!(crate::setup::archive_shaders::native_shaders_ready(game, &root.0).is_ready());
+
+        // A Play session records keys after the previous preparation. Play stays allowed and the
+        // next Setup runs the shaders step to prepare them.
+        crate::setup::prepare_signature::invalidate(&root.0).unwrap();
+        fs::write(
+            root.0.join("pipeline_keys.bin"),
+            b"NXPKEYS2\x00\x00\x00\x00\x00\x00\x00\x00record",
+        )
+        .unwrap();
+        let readiness = crate::setup::archive_shaders::native_shaders_ready(game, &root.0);
+        assert!(readiness.playable(), "{readiness}");
+        assert!(!readiness.is_ready(), "{readiness}");
+        assert!(
+            matches!(
+                readiness,
+                crate::setup::prepare_signature::PrepareReadiness::Maintenance(_)
+            ),
+            "{readiness}"
+        );
+        assert!(!crate::setup::archive_shaders::native_shaders_step_complete(game, &root.0));
+
+        // A failed optional pass is recorded, does not loop the step, and does not block Play.
+        crate::setup::prepare_signature::write_failure(
+            game,
+            &root.0,
+            &exe,
+            "the optional preparation exited -11",
+        )
+        .unwrap();
+        let pending = crate::setup::archive_shaders::native_shaders_ready(game, &root.0);
+        assert!(pending.playable(), "{pending}");
+        assert!(!pending.is_ready(), "{pending}");
+        assert!(
+            matches!(
+                pending,
+                crate::setup::prepare_signature::PrepareReadiness::PrecompilePending(_)
+            ),
+            "{pending}"
+        );
+        assert!(crate::setup::archive_shaders::native_shaders_step_complete(
+            game, &root.0
+        ));
+        assert!(super::step_artifact_complete(
+            &root.0,
+            &root.0,
+            "shaders",
+            crate::runtime::BuildTarget::LinuxGnu,
+            game,
+            None,
+            None,
+            None
+        ));
     }
 
     /// A stale signature must be reported as a stale preparation, not as a missing artifact; a

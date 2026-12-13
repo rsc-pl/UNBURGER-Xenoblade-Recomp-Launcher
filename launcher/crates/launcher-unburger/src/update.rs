@@ -45,6 +45,9 @@ pub enum UpdatePolicy {
 pub enum UpdateTitle {
     Xc2,
     Xc3,
+    /// Xenoblade 1 Definitive Edition. The shared planner reads its facts so an installed record
+    /// is compared by content like the other titles.
+    Xc1,
 }
 
 impl UpdateTitle {
@@ -52,6 +55,7 @@ impl UpdateTitle {
         match self {
             UpdateTitle::Xc2 => crate::profile::classify_asset(name).is_switch2_translation(),
             UpdateTitle::Xc3 => crate::xb3::is_switch2_translation(name),
+            UpdateTitle::Xc1 => crate::xb1::is_switch2_translation(name),
         }
     }
 }

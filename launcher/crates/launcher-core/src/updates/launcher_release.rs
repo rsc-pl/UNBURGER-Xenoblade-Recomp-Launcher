@@ -2040,6 +2040,11 @@ mod tests {
         fs::write(&executable, image("old")).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
         let paths = LauncherPaths::new(&executable, root.0.join("data"));
+        // The installed version is recorded explicitly, as in every other install fixture. A
+        // missing state file reports the current product version, so when the fixture release
+        // matches it the install would return "no update" before the writability check runs.
+        fs::create_dir_all(&paths.state_root).unwrap();
+        fs::write(paths.state_file(), br#"{"schema":1,"version":"0.3.6"}"#).unwrap();
         let installer = LauncherInstaller::with_parts(
             paths,
             Box::new(FakeHttp::new(image("new"))),

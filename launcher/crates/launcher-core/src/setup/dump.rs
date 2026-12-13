@@ -716,7 +716,7 @@ pub fn identify_nup(nup_path: &Path) -> Result<NupIdentity, String> {
         });
     }
     let base_index = choose_base(&nup);
-    let data_index = base_index.and_then(|base| choose_data_title(&nup, base));
+    let mut data_index = base_index.and_then(|base| choose_data_title(&nup, base));
     let mut main_build_id = None;
     if let Some(base) = base_index {
         let package = &nup.packages[base];
@@ -734,6 +734,17 @@ pub fn identify_nup(nup_path: &Path) -> Result<NupIdentity, String> {
         [profile] => Some(profile.kind),
         _ => None,
     };
+    // The XB1 Switch 2 shape keeps the game RomFS in program index 0, which also ships an ExeFS.
+    // The size-based rule deliberately skips ExeFS titles, so the recorded program-zero title id
+    // decides the data index once the profile is known.
+    if let Some(profile) = detected.map(|kind| kind.profile()) {
+        if let Some(id) = profile.romfs_program_title_id {
+            data_index = titles
+                .iter()
+                .find(|title| title.title_id == id && title.has_romfs)
+                .map(|title| title.index);
+        }
+    }
     Ok(NupIdentity {
         titles,
         base_index,
@@ -1160,10 +1171,20 @@ pub fn extract_nup_for_game(
 ) -> Result<PathBuf, String> {
     let profile = game.profile();
     check_independent_root(out, game)?;
-    let extracted = extract_nup_with_layout(nup_path, out, profile.nup_layout, cancel, progress)?;
+    let extracted = extract_nup_with_layout_for(
+        nup_path,
+        out,
+        profile.nup_layout,
+        profile.program_title_id,
+        profile.romfs_program_title_id,
+        cancel,
+        progress,
+    )?;
     // The Switch 2 shape splits the game RomFS into a data title, so a missing `bf3.ard` means the
     // package did not carry the game at all. The original BaseDir flow reports the same fact
-    // through `scan_for_game`; it is left unchanged here to keep XC2 imports compatible.
+    // through `scan_for_game`; it is left unchanged here to keep XC2 imports compatible. XB1
+    // records the program-zero title id instead of an archive name, because its RomFS has no
+    // verified archive file name.
     if profile.nup_layout == NupLayout::Switch2Dlc {
         if let Some(archive) = profile.romfs_archive {
             if !extracted.join("romfs").join(archive).is_file() {
@@ -1172,6 +1193,18 @@ pub fn extract_nup_for_game(
                     profile.label
                 ));
             }
+        }
+    } else if profile.nup_layout == NupLayout::Switch2ProgramZero {
+        let romfs = extracted.join("romfs");
+        let has_content = romfs.is_dir()
+            && std::fs::read_dir(&romfs)
+                .map(|mut entries| entries.next().is_some())
+                .unwrap_or(false);
+        if !has_content {
+            return Err(format!(
+                "The extracted game files do not contain program 0's RomFS; this .nup is incomplete for {}.",
+                profile.label
+            ));
         }
     }
     write_game_marker(&extracted, game)?;
@@ -1184,6 +1217,22 @@ pub fn extract_nup_with_layout(
     nup_path: &Path,
     out: &Path,
     layout: NupLayout,
+    cancel: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(NupProgress),
+) -> Result<PathBuf, String> {
+    extract_nup_with_layout_for(nup_path, out, layout, 0, None, cancel, progress)
+}
+
+/// The extraction core with the XB1 program/index facts. `program_title_id` and
+/// `romfs_title_id` are zero/None for the other layouts; the XB1 shape uses them to select the
+/// Switch 2 program and program index 0 by recorded title id instead of guessing from size.
+#[allow(clippy::too_many_arguments)]
+fn extract_nup_with_layout_for(
+    nup_path: &Path,
+    out: &Path,
+    layout: NupLayout,
+    program_title_id: u64,
+    romfs_title_id: Option<u64>,
     cancel: &dyn Fn() -> bool,
     progress: &mut dyn FnMut(NupProgress),
 ) -> Result<PathBuf, String> {
@@ -1214,6 +1263,7 @@ pub fn extract_nup_with_layout(
     let layout_tag = match layout {
         NupLayout::BaseDir => "base",
         NupLayout::Switch2Dlc => "switch2",
+        NupLayout::Switch2ProgramZero => "switch2-p0",
     };
     let stamp = format!(
         "{}:{}{}:{}",
@@ -1315,6 +1365,68 @@ pub fn extract_nup_with_layout(
                 });
             }
             data
+        }
+        NupLayout::Switch2ProgramZero => {
+            let base_index = nup
+                .packages
+                .iter()
+                .position(|package| {
+                    package.title_id == program_title_id && package.exefs_dir != NO_DIR
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "This .nup has no XB1 Switch 2 program title {:016X}; it cannot be imported as Xenoblade 1 Definitive Edition.",
+                        program_title_id
+                    )
+                })?;
+            let base = &nup.packages[base_index];
+            jobs.push(ExtractJob {
+                package: base,
+                destination: staging.clone(),
+                exefs: true,
+                // The Switch 2 program's RomFS is a five-byte placeholder, not game data.
+                romfs: false,
+                label: "base".into(),
+            });
+            let data_index = romfs_title_id
+                .and_then(|id| {
+                    nup.packages
+                        .iter()
+                        .position(|package| package.title_id == id && package.romfs_dir != NO_DIR)
+                })
+                .ok_or_else(|| {
+                    "This .nup has no XB1 program index 0 RomFS title; the game data is missing."
+                        .to_string()
+                })?;
+            if data_index == base_index {
+                return Err(
+                    "The .nup records one title as both the Switch 2 program and the program-zero RomFS; it is not a usable XB1 package."
+                        .into(),
+                );
+            }
+            let data = &nup.packages[data_index];
+            jobs.push(ExtractJob {
+                package: data,
+                destination: staging.clone(),
+                exefs: false,
+                romfs: true,
+                label: "program 0 romfs".into(),
+            });
+            for (index, package) in nup.packages.iter().enumerate() {
+                if index == base_index || index == data_index || package.romfs_dir == NO_DIR {
+                    continue;
+                }
+                jobs.push(ExtractJob {
+                    package,
+                    destination: staging
+                        .join("dlc")
+                        .join(format!("{:016X}", package.title_id)),
+                    exefs: false,
+                    romfs: true,
+                    label: format!("dlc {:016X}", package.title_id),
+                });
+            }
+            Some(data_index)
         }
     };
     let has_game_title = jobs.iter().any(|job| job.exefs || job.romfs);

@@ -39,7 +39,8 @@ Checkout mode runs the developer launch script with `-60`, or `-30` when the pre
 The native backends use their own plans, described in [`LAUNCH_CONTRACT.md`](LAUNCH_CONTRACT.md).
 Xenoblade 2 runs `<install>/xc2_boot` from `work/native` with the literal `exefs\<module>` shims;
 Xenoblade 3 runs `<install>/xc3_boot` from the install root with an absolute
-`--exefs build/exefs-patched`.
+`--exefs build/exefs-patched`; Xenoblade 1 Definitive Edition runs `<install>/xc1_boot` the same way
+from the install root.
 
 ### Working directory and prefix
 
@@ -196,10 +197,17 @@ focus, pointer and key snapshot; the boot's Win32-shaped input calls only read t
 never pump. On POSIX, `native_hwnd()` is the SDL window as a stable non-null token, so
 `own && GetForegroundWindow() == own` reduces to "the window has input focus".
 
-Two execution backends exist and are selected explicitly: the Windows PE through Proton/UMU and
-the native ELF built by `runtime-native/targets/<title>/native/`. Both reuse the same dump, lift,
-patched ExeFS, shader cache, mods and saves; only the executable, manifest, logs and state root
-differ. A backend choice never changes the installation.
+Play mode captures the pointer in relative mode while the window is focused and no menu or
+on-screen keyboard owns it, and it releases the pointer on focus loss. A title without a
+frame-update hook is serviced by the play-mode input service, which also turns the relative
+movement into right-stick camera input. The camera normalises to the measured present period and
+keeps the same smoothing as the Xenoblade 2 boot.
+
+Two execution backends exist and are selected explicitly in the launcher: the Windows PE through
+Proton/UMU and the native ELF built by `runtime-native/targets/<title>/native/`. A fresh profile
+starts with Native Linux selected; Proton remains a manual choice for titles with a Windows target.
+Both reuse the same dump, lift, patched ExeFS, shader cache, mods and saves; only the executable,
+manifest, logs and state root differ. A backend choice never changes the installation.
 
 ## Reusable artifacts
 
@@ -243,13 +251,14 @@ Absence of DLC never blocks Play; it is informational on the Overview page.
 ### Preparation growth and maintenance
 
 The native shader preparation records its inputs in `prepare.signature.json` and its device and
-cache identity in `prepare.state`. A Play session appends shader programs and pipeline keys, and the
-runtime rewrites `prepare.state` for the same GPU, driver and pipeline cache. That growth does not
-block Play: the runtime prepares only the new entries during the next launch. A change to the
-executable, the translator salt, the key path, the GPU, the driver, the pipeline-cache UUID, the
-preparation scheme or the removal of `programs.bin`, `pipeline_keys.bin` or `pipeline_cache.bin` is
-an incompatibility: Setup prepares again, and Play waits for the preparation the current
-executable needs.
+cache identity in `prepare.state`. The key file names both graphics pipelines (parts, stream-out and
+no-fragment records) and compute pipelines; the preparation and the runtime prewarm cover both. A
+Play session appends shader programs and pipeline keys, and the runtime rewrites `prepare.state`
+for the same GPU, driver and pipeline cache. That growth does not block Play: the runtime prepares
+only the new entries during the next launch. A change to the executable, the translator salt, the
+key path, the GPU, the driver, the pipeline-cache UUID, the preparation scheme or the removal of
+`programs.bin`, `pipeline_keys.bin` or `pipeline_cache.bin` is an incompatibility: Setup prepares
+again, and Play waits for the preparation the current executable needs.
 
 The pipeline prewarm itself is optional. When it exits non-zero or exceeds its 300 s bound, the
 launcher records the attempt (`prepare.failure.json`) and reports the installation as translated

@@ -2,8 +2,8 @@
 //! Game library, profile switching and the XC3 `.nup`/Setup boundaries.
 //!
 //! These are view-model tests: no display, no process, no worker start and no socket. The
-//! `.nup` extraction itself is covered by `launcher-core/tests/nup_xc3.rs` with a synthetic
-//! archive; here we assert the decisions the shell makes around it.
+//! `.nup` extraction itself is covered by `launcher-core/tests/nup_xc3.rs` and `nup_xc1.rs`
+//! with synthetic archives; here we assert the decisions the shell makes around them.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,11 +78,13 @@ fn the_library_shows_both_games_and_marks_the_selected_profile() {
     let app = app_at(&root, &config);
 
     let library = app.game_library();
-    assert_eq!(library.len(), 2);
+    assert_eq!(library.len(), 3);
     assert_eq!(library[0].game, GameKind::Xc2);
     assert_eq!(library[1].game, GameKind::Xc3);
+    assert_eq!(library[2].game, GameKind::Xc1);
     assert!(library[0].selected);
     assert!(!library[1].selected);
+    assert!(!library[2].selected);
     assert_eq!(
         library[0].install_root.as_deref(),
         Some(root.as_path()),
@@ -92,12 +94,21 @@ fn the_library_shows_both_games_and_marks_the_selected_profile() {
         library[1].install_root.is_none(),
         "the XC3 row never inherits the XC2 root"
     );
+    assert!(
+        library[2].install_root.is_none(),
+        "the XB1 row never inherits the XC2 root"
+    );
     assert!(library[0].setup_available);
     assert!(library[1].setup_available, "XC3 extraction is available");
+    assert!(library[2].setup_available, "XB1 extraction is available");
     assert!(library[0].runtime_available);
     assert!(
         library[1].runtime_available,
         "the XB3 native runtime adapter is wired"
+    );
+    assert!(
+        library[2].runtime_available,
+        "the XB1 native runtime adapter is wired"
     );
 }
 
@@ -236,6 +247,10 @@ fn both_profiles_offer_setup_and_the_consent_rule_is_the_same() {
     let xc3 = SetupAvailability::for_game(GameKind::Xc3, true, false, true, false, false);
     assert!(xc3.enabled, "{:?}", xc3.reason);
     let xc2 = SetupAvailability::for_game(GameKind::Xc2, true, false, true, false, false);
+    // XB1 runs through its own native link, and its import/ingest/translation front half must
+    // stay usable with the same consent rule as the other titles.
+    let xb1 = SetupAvailability::for_game(GameKind::Xc1, true, false, true, false, false);
+    assert!(xb1.enabled, "{:?}", xb1.reason);
     assert!(xc2.enabled, "{:?}", xc2.reason);
 
     // The guard is consent, not the title: an unconfigured root stays disabled for both.

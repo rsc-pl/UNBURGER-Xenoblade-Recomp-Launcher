@@ -1590,7 +1590,7 @@ fn game_runtime_notice_card(app: &App, number: usize) -> Element<'_, Message> {
     col = col.push(warning_text(
         app,
         &format!(
-            "{} profile: file extraction and UNBURGER selection are available; no runtime adapter is wired.",
+            "{} profile: file extraction and local UNBURGER staging are available; no runtime adapter is wired.",
             app.selected_game
         ),
     ));
@@ -1980,6 +1980,121 @@ fn xc3_translation_card(app: &App, number: usize) -> Element<'_, Message> {
     card(
         app,
         &format!("{number}. UNBURGER Re-translation Mod (XB3)"),
+        col.into(),
+    )
+}
+
+fn xc1_translation_card(app: &App, number: usize) -> Element<'_, Message> {
+    let scale = app.prefs.scale;
+    let facts = crate::model::unburger_game_view(crate::model::GameKind::Xc1);
+    let mut col = Column::new().spacing(scale * 6.0).width(Fill);
+    col = col.push(
+        text("The official Xenoblade DE UNBURGER archive stages a RomFS override and an IPS32 for the Switch 2 main module. Setup installs the selected archive under mods/UNBURGER, applies its IPS to the staging ExeFS, then lifts and links the native xc1_boot. The archive covers the main story and Future Connected.")
+            .size(scale * 12.0)
+            .color(muted(app)),
+    );
+    col = col.push(code_line(app, "repository", facts.repo_url));
+    col = col.push(code_line(app, "release", facts.release));
+    col = col.push(code_line(app, "asset", facts.asset));
+    col = col.push(code_line(app, "main Build ID", facts.main_build_id));
+    col = col.push(code_line(
+        app,
+        "required game version",
+        facts.required_game_version,
+    ));
+    col = col.push(code_line(app, "required language", facts.required_language));
+    if let Some(bdat) = facts.bdat_files {
+        col = col.push(code_line(app, "romfs bdat files", &bdat.to_string()));
+    }
+    col = col.push(mode_button(
+        app,
+        "Original: no files, no IPS, no language change".into(),
+        matches!(&app.translation.selection, TranslationSelection::Original),
+        Some(Message::TranslationSelected(TranslationSelection::Original)),
+    ));
+    col = col.push(mode_button(
+        app,
+        format!(
+            "{}: latest compatible release",
+            crate::model::UNBURGER_MOD_NAME
+        ),
+        matches!(
+            &app.translation.selection,
+            TranslationSelection::LatestCompatible
+        ),
+        Some(Message::TranslationSelected(
+            TranslationSelection::LatestCompatible,
+        )),
+    ));
+    if let Some(tag) = facts.recorded_release_tag() {
+        col = col.push(mode_button(
+            app,
+            format!("Recorded XB1 DE release {tag}"),
+            matches!(
+                &app.translation.selection,
+                TranslationSelection::Release(selected) if selected == tag
+            ),
+            Some(Message::TranslationSelected(TranslationSelection::Release(
+                tag.to_string(),
+            ))),
+        ));
+    }
+    col = col.push(
+        row![
+            text(
+                app.translation
+                    .local_archive
+                    .as_ref()
+                    .map(|path| format!("selected archive: {}", path.display()))
+                    .unwrap_or_else(|| "no local XB1 DE archive selected".into())
+            )
+            .size(scale * 11.5)
+            .color(muted(app))
+            .width(Fill),
+            button(text("Choose XB1 DE archive…").size(scale * 12.0))
+                .padding(Padding::from([scale * 5.0, scale * 9.0]))
+                .on_press(Message::PickLocalArchive),
+        ]
+        .spacing(scale * 6.0)
+        .align_y(Alignment::Center),
+    );
+    if let Some(installed) = &app.translation.xb1_installed {
+        col = col.push(
+            text(format!(
+                "Installed: {} ({}) · enabled: {} · language: {}",
+                installed.version,
+                installed.release_tag,
+                installed.enabled,
+                installed.required_language
+            ))
+            .size(scale * 12.0)
+            .color(app.theme().palette().success),
+        );
+    }
+    col = col.push(code_line(
+        app,
+        "current game language",
+        app.request.language.as_deref().unwrap_or("auto"),
+    ));
+    if let Some(reason) = &app.translation.unavailable {
+        col = col.push(warning_text(app, reason));
+    }
+    col = col.push(
+        text(format!(
+            "Selected: {}. Setup validates the archive against the installed main Build ID, stages the RomFS override and IPS, applies the patch before the native lift, and switches the text slot to Japanese.",
+            app.translation.selection.label()
+        ))
+        .size(scale * 11.0)
+        .color(muted(app)),
+    );
+    col = col.push(
+        text("A Switch 1 archive (romfs/bdat/gb, no IPS) is rejected and is never converted. The vanilla exefs/ and romfs/ are only read.")
+            .size(scale * 11.0)
+            .color(muted(app)),
+    );
+    card(
+        app,
+        &format!("{number}. UNBURGER Re-translation Mod (XB1 DE)"),
         col.into(),
     )
 }
@@ -2454,6 +2569,9 @@ fn translation_card(app: &App, number: usize) -> Element<'_, Message> {
     if app.selected_game == crate::model::GameKind::Xc3 {
         return xc3_translation_card(app, number);
     }
+    if app.selected_game == crate::model::GameKind::Xc1 {
+        return xc1_translation_card(app, number);
+    }
     let scale = app.prefs.scale;
     let mut col = Column::new().spacing(scale * 8.0).width(Fill);
 
@@ -2686,6 +2804,80 @@ fn mode_button<'a>(
 // Config pages
 // ---------------------------------------------------------------------------------------------
 
+fn cpu_sched_card(app: &App) -> Element<'_, Message> {
+    use launcher_core::sched::{SchedPolicy, SchedState};
+    let scale = app.prefs.scale;
+    let mut col = Column::new().spacing(scale * 7.0).width(Fill);
+    let topology = &app.sched.topology;
+    col = col.push(
+        text(format!(
+            "Detected {} online CPUs in {} physical cores. L3 cache groups: {}.",
+            topology.online.len(),
+            topology.physical_cores(),
+            topology.l3_summary()
+        ))
+        .size(scale * 11.0)
+        .color(muted(app)),
+    );
+
+    let mut choices = row![].spacing(scale * 8.0);
+    for policy in SchedPolicy::ALL {
+        let supported = app.sched.supports(policy);
+        choices = choices.push(mode_button(
+            app,
+            policy.label().to_string(),
+            app.sched.policy == policy,
+            supported.then_some(Message::SchedPolicySelected(policy)),
+        ));
+    }
+    col = col.push(choices);
+
+    if let Some(reason) = app.sched.selection_reason() {
+        col = col.push(
+            text(format!(
+                "Cache-rich and standard CCD selection is unavailable: {reason}."
+            ))
+            .size(scale * 10.8)
+            .color(muted(app)),
+        );
+    }
+
+    let preview = app.sched.effective_preview();
+    let preview_line = match &preview.state {
+        SchedState::Default if app.sched.console_cores_disabled => "Default scheduling is selected. The runtime console core model is disabled, so no guest pool is applied.".into(),
+        SchedState::Default => match app.sched.override_reason() {
+            Some(reason) => format!(
+                "Default scheduling is selected. The explicit override ({reason}) remains in effect."
+            ),
+            None => "Default scheduling is selected: the runtime chooses its automatic pool and the launcher writes no mask.".into(),
+        },
+        SchedState::Mask {
+            cpus,
+            hex,
+            group_bytes,
+            ..
+        } => format!(
+            "At the next Play: host_cpus {hex} limits the guest scheduling pool to CPUs [{}] ({} logical CPUs, {} L3). The runtime's own affinity setting is unchanged.",
+            cpus.to_list(),
+            cpus.len(),
+            launcher_core::sched::format_cache_size(*group_bytes)
+        ),
+        SchedState::Unsupported { reason } => format!(
+            "Unavailable on this CPU: {reason}. Default scheduling will be used and Play reports the reason."
+        ),
+        SchedState::Overridden { reason } => {
+            format!("The stored selection is not applied because {reason}.")
+        }
+    };
+    col = col.push(text(preview_line).size(scale * 11.0).color(muted(app)));
+    col = col.push(
+        text("This changes only the pool applied to guest threads. The launcher, renderer and auxiliary workers keep their existing CPU access. It applies at the next Play; Setup, relinking and shader caches are not touched.")
+            .size(scale * 10.8)
+            .color(muted(app)),
+    );
+    col.into()
+}
+
 fn settings_page<'a>(
     app: &'a App,
     title: &str,
@@ -2717,6 +2909,9 @@ fn settings_page<'a>(
         .spacing(scale * 8.0)
         .align_y(Alignment::Center),
     );
+    if title == "Graphics" {
+        col = col.push(card(app, "CPU scheduling", cpu_sched_card(app)));
+    }
     let mut body = Column::new().spacing(scale * 8.0).width(Fill);
     for id in &filtered {
         body = body.push(setting_row(app, id));

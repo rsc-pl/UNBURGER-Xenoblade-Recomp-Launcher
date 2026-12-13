@@ -4,6 +4,7 @@
 // Design follows smo-recomp (record on game threads, replay on one render thread) and SuperMarioWonderRecomp docs/nvn (a submit
 // is replayed under one lock and never overlaps the next); the code is new.
 #include "nxrt/nvn_backend.h"
+#include "nxrt/screenshot.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -1572,6 +1573,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
         NXLOG_I(kTag, "submit_batch %s (%s)", gp->frame_batch ? "frame" : std::to_string(gp->batch_max).c_str(), how.c_str());
     }
     g = gp;
+    nxrt::screenshot::init();   // the PNG worker belongs to the graphics backend, windowed or headless
     if (!dev.features().timeline_semaphore) {
         NXLOG_E(kTag, "the GPU has no timeline semaphores: the NVN back end cannot run");
         g = nullptr;
@@ -1609,8 +1611,7 @@ bool bring_up(gfx::Device& dev, gfx::Renderer* rend, FrameLimiter* limiter, bool
         if (vkCreateQueryPool(dev.device(), &qi, nullptr, &gp->qpool) != VK_SUCCESS) gp->qpool = VK_NULL_HANDLE;
         else vk_gauge_query_pools().add(1);
     }
-    // [prof] gpu_passes alone is enough: without the frame trace the intervals are summarised per second instead of
-    // going into ft::event (2026-11-16: the open plain is GPU-bound, so the pass times are what we need to see).
+    // Without frame tracing, GPU pass timings are summarised once per second.
     if (config_get_bool("prof", "gpu_passes", false)) {
         VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -1706,6 +1707,7 @@ void tear_down() {
     }
     gp->qcv.notify_all();
     if (gp->th.joinable()) gp->th.join();
+    nxrt::screenshot::shutdown();   // joins the PNG worker before the read-back buffers' device is destroyed
     gfx::Device& d = *gp->dev;
     vkDeviceWaitIdle(d.device());
     for (Slot& s : gp->slots) {
@@ -1835,14 +1837,10 @@ GameViewportInfo scaled_game_viewport_info() {
     const GameViewportInfo gvi = game_viewport_info();
     if (!be::gpu::active()) return gvi;
     static const int out_min = static_cast<int>(nxrt::config_get_int("gfx", "output_min_width", 1920));
-    // Call render_scale() first to ensure lazy init of scales, then read out_scale and quality_out_h.
+    // Initialise the scales, then read the independent scene and output factors.
     (void)be::gpu::render_scale();
-    // Use direct render/output scale via compute_attachment_scale behavior:
-    // Note: when scene == 1.0f, be::gpu::render_scale() returns output_scale_live(), so expose exact render_scale_live too or query via config:
-    // Better: compute_attachment_scale uses exact scene & out; let's check both.
     const float out_sc = be::gpu::output_scale_live();
     const uint32_t q_h = be::gpu::quality_output_height_live();
-    // Wait: if scene != out, be::gpu::render_scale_now() != render_scale() when scene==1.0f! Let's read scene via render_scale_live().
     return scale_viewport_info(gvi, be::gpu::render_scale_live(), out_sc, q_h, out_min);
 }
 

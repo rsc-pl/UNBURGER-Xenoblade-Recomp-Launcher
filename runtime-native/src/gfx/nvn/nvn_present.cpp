@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nvnQueuePresentTexture: the window texture is drawn into the Renderer's frame (swapchain or headless image) and presented.
 // The shell's FrameLimiter, when given, paces the frame (begin_frame before the image is acquired).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "nxrt/cheats.h"
@@ -26,6 +29,7 @@
 #include "nxrt/ftrace.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn_backend.h"
+#include "nxrt/screenshot.h"
 #include "nvn_gpu_internal.h"
 
 namespace nxrt::nvn::be::gpu {
@@ -164,6 +168,10 @@ void present_on_render_thread(Window* w, int index, bool again) {
             std::snprintf(name, sizeof name, "/%06lld.png", static_cast<long long>(n));
             rend->request_screenshot(g_shot_dir + name);
         }
+        // [screenshot] frame = N (NXRT_SCREENSHOT_FRAME): a test aid that takes the same composed-picture capture the
+        // screenshot hotkey takes, on presented frame N.
+        static const int64_t screenshot_frame = nxrt::config_get_int("screenshot", "frame", -1);
+        if (screenshot_frame > 0 && n == screenshot_frame) nxrt::screenshot::request("frame trigger");
     }
     gfx::FrameInfo fi;
     { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi)) return; }
@@ -210,6 +218,42 @@ void present_on_render_thread(Window* w, int index, bool again) {
         }
     }
     pp->set_flip_y(window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT);   // the game runs with the lower-left origin (mode 0)
+    // A requested screenshot copies the game's finished picture at its own resolution, before the present pass scales it
+    // to the window and before the launcher overlay is drawn. HDR output keeps the renderer's swapchain capture, which
+    // already decodes the encoded picture.
+    nxrt::screenshot::Job* shot_job = nullptr;
+    int32_t shot_crop[4] = {0, 0, 0, 0};
+    if (rend->output_kind() == extras::OutputKind::Sdr8) {
+        if (nxrt::screenshot::pending()) {
+            int32_t sc[4] = {crop[0], crop[1], crop[2], crop[3]};
+            uint32_t cw = e.width, ch = e.height;
+            if (sc[2] > 0 && sc[3] > 0) {
+                const int32_t x0 = std::clamp(sc[0], 0, static_cast<int32_t>(e.width) - 1);
+                const int32_t y0 = std::clamp(sc[1], 0, static_cast<int32_t>(e.height) - 1);
+                const int32_t x1 = std::clamp(sc[0] + sc[2], x0 + 1, static_cast<int32_t>(e.width));
+                const int32_t y1 = std::clamp(sc[1] + sc[3], y0 + 1, static_cast<int32_t>(e.height));
+                sc[0] = x0;
+                sc[1] = y0;
+                sc[2] = x1 - x0;
+                sc[3] = y1 - y0;
+                cw = static_cast<uint32_t>(sc[2]);
+                ch = static_cast<uint32_t>(sc[3]);
+            } else {
+                sc[0] = sc[1] = 0;
+            }
+            shot_job = nxrt::screenshot::begin(device(), {cw, ch}, rend->format());
+            if (shot_job) {
+                std::memcpy(shot_crop, sc, sizeof shot_crop);
+                NXLOG_I("screenshot", "capturing %ux%u from a %ux%u picture", cw, ch, e.width, e.height);
+            }
+        }
+    } else {
+        std::string hdr_path;
+        if (nxrt::screenshot::take(&hdr_path)) {
+            rend->request_screenshot(hdr_path);
+            NXLOG_I("screenshot", "HDR output: the picture is captured through the swapchain at window resolution");
+        }
+    }
     // HDR scene / HDR swapchain / FSR 1 or NIS / picture controls go through the output pass (S14); everything else is the plain present pass of the SDR path
     const extras::PictureLive pic = extras::picture_live();
     extras::OutputPass* op = output_pass();
@@ -252,6 +296,31 @@ void present_on_render_thread(Window* w, int index, bool again) {
         }
     };
     draw_picture(src, fi.view);
+    if (shot_job) {
+        nxrt::screenshot::record_attachment(fi.cmd, *shot_job);
+        const VkImageView cap_view = nxrt::screenshot::view(*shot_job);
+        const VkExtent2D cap_extent = nxrt::screenshot::extent(*shot_job);
+        if (op && pic.active) {
+            // The display path applies the picture controls in the output pass; the screenshot carries the same
+            // processed picture, still at its own resolution.
+            extras::OutputParams prm;
+            prm.src = src;
+            prm.src_extent = VkExtent2D{e.width, e.height};
+            for (int i = 0; i < 4; ++i) prm.crop[i] = shot_crop[i];
+            prm.keep_aspect = false;
+            prm.flip_y = window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+            prm.out = extras::OutputKind::Sdr8;
+            prm.picture = true;
+            prm.pic[0] = pic.contrast;
+            prm.pic[1] = pic.saturation;
+            prm.pic[2] = pic.black;
+            prm.pic[3] = pic.gamma;
+            op->record(fi.cmd, cap_view, rend->format(), cap_extent, prm);
+        } else {
+            pp->record(fi.cmd, cap_view, cap_extent, src, VkExtent2D{e.width, e.height}, shot_crop, false);
+        }
+        nxrt::screenshot::record_copy(fi.cmd, *shot_job);
+    }
     fg_hudless_present(t, f, fi.extent, rend->format(), again, draw_picture);
     hudless_end_present(w, again);
     // the frame's own submissions go first: in the present's submission ([nvn] submit_batch = frame), or on their own before it
@@ -282,6 +351,16 @@ void present_on_render_thread(Window* w, int index, bool again) {
     { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(&pre); }
     extras::framegen_present_end();
     present_batch_done(pre, merged);
+    if (shot_job) {
+        if (pre.submitted && pre.extra_signal != VK_NULL_HANDLE) {
+            nxrt::screenshot::commit(shot_job, pre.extra_signal, pre.extra_signal_value);
+            NXLOG_I("screenshot", "copy committed on present timeline value %llu", static_cast<unsigned long long>(pre.extra_signal_value));
+        } else {
+            nxrt::screenshot::abort(shot_job);
+            NXLOG_E("screenshot", "the frame was not submitted (submitted=%d, signal=%p): capture dropped",
+                    pre.submitted ? 1 : 0, reinterpret_cast<void*>(pre.extra_signal));
+        }
+    }
     apply_pending_render_quality();
     if (!again) frame_csv_line(static_cast<int64_t>(counters().presents.load()), frame_start, FrameLimiter::now_ns(), frame_wait, frame_rate);
 }

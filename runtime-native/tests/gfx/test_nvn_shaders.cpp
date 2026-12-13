@@ -338,6 +338,7 @@ NXTEST(ondemand_is_inert_without_a_harness) {
         CHECK(elapsed < 1000);   // no harness means no first-use delay
         CHECK_EQ(c.ondemand_translated(), size_t(0));
         CHECK_EQ(c.ondemand_failed(), size_t(0));
+        CHECK_EQ(c.ondemand_queued(), size_t(0));
         CHECK(!fs::exists(dir / ".ondemand"));
     }
     fs::remove_all(dir.parent_path(), ec);

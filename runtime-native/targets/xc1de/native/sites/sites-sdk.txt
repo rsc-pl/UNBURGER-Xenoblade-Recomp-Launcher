@@ -1,0 +1,9 @@
+# Xenoblade 1 Definitive Edition (Switch 2 Edition) sdk: the two boot hooks shared with XC2 3.0.1.
+#
+# sdk is byte-identical to the XC2 3.0.1 image (same Build ID), so the same two entry sites apply.
+# Both are required by the retail launch path: the thread-manager constructor reads the adopted
+# main thread handle from the boot parameter block, and VammManager::InitializeIfEnabled must run
+# before the first AllocateAddressRegion or the game writes a null region. The native boot installs
+# the handlers; the site lines are what make the lifted callouts reach them.
+entryhook 7500170030
+entryhook 750016dcc0

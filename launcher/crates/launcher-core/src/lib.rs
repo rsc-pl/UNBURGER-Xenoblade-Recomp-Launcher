@@ -28,6 +28,7 @@ pub mod locale;
 pub mod mods;
 pub mod proton_manager;
 pub mod runtime;
+pub mod sched;
 pub mod setup;
 pub mod shell;
 pub mod storage;

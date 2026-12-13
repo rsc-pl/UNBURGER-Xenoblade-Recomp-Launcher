@@ -470,17 +470,25 @@ main() {
   "$PY" "$HERE/lift_native.py" --install "$GAME" --jobs "${LIFT_JOBS:-8}"
 
   # ---- stage 1: boot + adapter objects -----------------------------------------------------
-  # The XC3 boot is compiled from a generated copy: the maintained patch replaces its hardcoded
-  # WASD/IJKL map with the shared play binding engine (F1-rebindable, d-pad, mouse camera), the same
-  # shape Xenoblade 2 has. The vendored copy stays byte-identical; a copy that no longer matches the
-  # patch is a hard error (apply_upstream_patch.py, the same step as the XC2 target).
+  # The XC3 boot is compiled from a generated copy built by two maintained patches. The first
+  # removes the boot's own F12 screenshot capture, which the shared screenshot module now handles
+  # for every title; keeping both would capture through the old swapchain as well and handle F12
+  # twice. The second replaces the hardcoded WASD/IJKL map with the shared play binding engine
+  # (F1-rebindable, d-pad, mouse camera), the same shape Xenoblade 2 has. The vendored copy stays
+  # byte-identical; a copy that no longer matches either patch is a hard error
+  # (apply_upstream_patch.py, the same step as the XC2 target).
+  BOOT_SHOT_PATCH="$HERE/patches/xc3_boot-shared-screenshot.diff"
   BOOT_PATCH="$HERE/patches/xc3_boot-binding-engine-mouse.diff"
+  BOOT_PATCHED="$WORK/src/xc3_boot.screenshot.cpp"
   BOOT_SRC="$WORK/src/xc3_boot.cpp"
+  need "$BOOT_SHOT_PATCH"
   need "$BOOT_PATCH"
   need "$UP/src/xc3_boot.cpp"
   mkdir -p "$WORK/src"
+  echo "-- upstream patch: xc3_boot shared screenshot capture"
+  python3 "$HERE/apply_upstream_patch.py" --source "$UP/src/xc3_boot.cpp" --patch "$BOOT_SHOT_PATCH" --output "$BOOT_PATCHED"
   echo "-- upstream patch: xc3_boot binding engine + mouse camera"
-  python3 "$HERE/apply_upstream_patch.py" --source "$UP/src/xc3_boot.cpp" --patch "$BOOT_PATCH" --output "$BOOT_SRC"
+  python3 "$HERE/apply_upstream_patch.py" --source "$BOOT_PATCHED" --patch "$BOOT_PATCH" --output "$BOOT_SRC"
 
   BOOT_OBJS=()
   while IFS= read -r src; do

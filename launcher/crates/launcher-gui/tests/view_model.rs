@@ -29,11 +29,11 @@ use launcher_gui::model::{
     action_groups, backend_view, diagnostics_view, diagnostics_view_with_sources,
     existing_install_view, format_size, native_link_view, page_actions, page_actions_with,
     page_actions_with_downloads, page_actions_with_setup, play_card_order, setting_matches_query,
-    setup_checklist, ConfigView, DiagnosticsSources, GameKind, ImportAvailability,
-    LauncherReleasePage, LogLevelChoice, PlayAvailability, PlayCard, ProtonDownloadAvailability,
-    ProtonManagerView, SetupAvailability, SetupEvidence, StatusLevel, StepState,
-    TranslationSelection, TranslationView, UnburgerDownloadAvailability, VoicePage, LAUNCH_REASON,
-    PLAY_CONSENT_REASON,
+    setup_checklist, unburger_game_view, ConfigView, DiagnosticsSources, GameKind,
+    ImportAvailability, LauncherReleasePage, LogLevelChoice, PlayAvailability, PlayCard,
+    ProtonDownloadAvailability, ProtonManagerView, SetupAvailability, SetupEvidence, StatusLevel,
+    StepState, TranslationSelection, TranslationView, UnburgerDownloadAvailability, VoicePage,
+    Xb1InstalledView, LAUNCH_REASON, PLAY_CONSENT_REASON,
 };
 use launcher_gui::nav::Tab;
 use launcher_gui::services::{GuiServices, UnburgerSetupHook};
@@ -1796,6 +1796,19 @@ fn restart_is_unavailable_when_no_restart_service_was_composed() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The next launcher revision after the running product version. The page only offers an update
+/// that is newer than the installed one, so a fixture that must be offered cannot name the current
+/// version as a literal.
+fn next_product_release() -> String {
+    let current = launcher_core::version::LAUNCHER_PRODUCT_VERSION;
+    let mut parts: Vec<u32> = current
+        .split('.')
+        .map(|part| part.parse().expect("the product version is numeric"))
+        .collect();
+    parts[3] += 1;
+    format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
+}
+
 fn test_launcher_release(version: &str) -> LauncherRelease {
     LauncherRelease {
         version: version.into(),
@@ -1989,7 +2002,8 @@ fn launcher_release_actions_report_an_unconfigured_index_without_a_session() {
 fn launcher_release_check_wires_the_core_session_into_the_page() {
     let root = setup_fixture("launcher-release-check");
     let index = root.join("index.json");
-    write_test_launcher_index(&index, vec![test_launcher_release("0.4.0.2")]);
+    let available = next_product_release();
+    write_test_launcher_index(&index, vec![test_launcher_release(&available)]);
     let session = test_launcher_session(&root, "data", Box::new(FileReleaseSource::new(&index)));
     let mut app = App::new(GuiServices::headless(root.clone()));
     let snapshot = session.snapshot();
@@ -2009,13 +2023,16 @@ fn launcher_release_check_wires_the_core_session_into_the_page() {
         app.launcher_release.installed_version(),
         launcher_core::version::LAUNCHER_PRODUCT_VERSION
     );
-    assert_eq!(app.launcher_release.available_label(), "0.4.0.2");
-    assert_eq!(app.launcher_release.selected_version(), Some("0.4.0.2"));
+    assert_eq!(app.launcher_release.available_label(), available.as_str());
+    assert_eq!(
+        app.launcher_release.selected_version(),
+        Some(available.as_str())
+    );
     assert!(app.launcher_release.can_install(false, false));
     assert!(app
         .status
         .as_ref()
-        .is_some_and(|status| status.text.contains("0.4.0.2")));
+        .is_some_and(|status| status.text.contains(&available)));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -2044,4 +2061,47 @@ fn a_running_launcher_release_blocks_restart_and_install() {
     assert!(!finished.running);
     assert!(!app.launcher_release_running());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn xb1_translation_view_reads_its_own_manifest() {
+    let installed = Xb1InstalledView {
+        version: "0.2.0".into(),
+        release_tag: "V0.2.0".into(),
+        enabled: true,
+        required_language: "Japanese".into(),
+    };
+    let mut view = TranslationView::for_xb1(Some(installed), true);
+    assert_eq!(view.selection, TranslationSelection::LatestCompatible);
+    assert!(view.uses_translation());
+    assert_eq!(view.installed_version(), Some("0.2.0"));
+    assert!(view.effective_translation_active());
+    assert!(view.model.is_none());
+    assert!(view.unavailable.is_none());
+    assert_eq!(
+        view.selection.to_xb1_choice(),
+        launcher_unburger::Xb1TranslationChoice::LatestCompatible
+    );
+    view.select(TranslationSelection::Original);
+    assert!(!view.uses_translation());
+    assert!(GameKind::Xc1.runtime_available());
+
+    let unwired = TranslationView::for_xb1(None, false);
+    assert!(!unwired.uses_translation());
+    assert!(unwired.unavailable.is_some());
+
+    // The recorded release tag is a real selectable choice for both recorded titles. XB1's tag
+    // uses an upper-case V, so a lower-case-only parser would hide its recorded release.
+    assert_eq!(
+        unburger_game_view(GameKind::Xc1).recorded_release_tag(),
+        Some("V0.2.0")
+    );
+    assert_eq!(
+        unburger_game_view(GameKind::Xc3).recorded_release_tag(),
+        Some("v0.5.0")
+    );
+    assert_eq!(
+        unburger_game_view(GameKind::Xc2).recorded_release_tag(),
+        None
+    );
 }

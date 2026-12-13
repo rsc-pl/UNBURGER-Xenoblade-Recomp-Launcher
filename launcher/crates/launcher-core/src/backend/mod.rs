@@ -13,6 +13,7 @@
 pub mod native_linux;
 pub mod proton;
 pub mod selection;
+pub mod xb1_native;
 pub mod xb3_native;
 
 use std::collections::BTreeMap;
@@ -196,6 +197,9 @@ pub struct LaunchRequest {
     pub session_stamp: Option<u64>,
     /// Windowed (default) or headless presentation. Both backends consume it.
     pub gfx: GfxMode,
+    /// Per-game CPU scheduling policy from the launcher document. The plan service resolves it
+    /// against the live topology and the runtime's own advanced override before spawn.
+    pub sched: crate::sched::SchedPolicy,
 }
 
 /// A fully resolved process invocation. `program` is never a shell string; `args` are separate.
@@ -275,8 +279,8 @@ pub trait ExecutionBackend: Send + Sync {
         request: &LaunchRequest,
     ) -> Result<LaunchPlan, BackendError>;
 
-    /// Prepare per-install state (today: the prefix tree and the one-time legacy migration)
-    /// before the first process is spawned. The default backend has no such state.
+    /// Prepare per-install state, such as a compatibility prefix, before spawning the first
+    /// process. Backends without preparation requirements use the default implementation.
     ///
     /// This is a service-layer side effect, not planning: `plan` stays pure.
     fn prepare(
@@ -289,10 +293,8 @@ pub trait ExecutionBackend: Send + Sync {
 
 /// Ask each supplied backend in priority order and return the first available one.
 ///
-/// The function is deliberately backend-agnostic: it takes trait objects, not a concrete
-/// `ProtonBackend`. Today the caller passes only the Proton backend, so the native slot is absent
-/// rather than faked. Adding a real `NativeLinuxBackend` later means adding it to the slice; no
-/// call site or GUI conditional changes. When none is available, every reason is reported.
+/// Backend priority is determined by the order of the supplied slice. When none is available,
+/// the error includes the capability report for each backend.
 pub fn select_backend<'a>(
     target: &LaunchTarget,
     backends: &[&'a dyn ExecutionBackend],

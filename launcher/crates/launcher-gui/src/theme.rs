@@ -112,6 +112,8 @@ impl GameTheme {
         match game {
             GameKind::Xc2 => GameTheme::Xb2,
             GameKind::Xc3 => GameTheme::Xb3,
+            // XB1 uses the neutral shell: no XB1 brand palette is part of this build.
+            GameKind::Xc1 => GameTheme::Neutral,
         }
     }
 

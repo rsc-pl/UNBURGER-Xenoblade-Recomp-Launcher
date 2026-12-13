@@ -529,6 +529,13 @@ struct Overlay::Impl {
     int note_peak = 0;
     bool note_visible(double now_s);
     void draw_note(const FrameInfo& f);
+    // A short message about a background action that finished (a screenshot write). Written from any thread.
+    std::mutex toast_mu;
+    std::string toast_text;
+    double toast_until_s = 0.0;
+    bool toast_ok = true;
+    bool toast_visible(double now_s);
+    void draw_toast(const FrameInfo& f, double now_s);
     // The same progress in the window title ([nvn] compile_note_title, on by default): the bottom note is opt-in.
     bool title_note_read = false;
     bool title_note_enabled = true;
@@ -1082,6 +1089,15 @@ void Overlay::set_pointer(bool show, float x, float y, bool in_screenshots) {
     s.ptr_y.store(y, std::memory_order_relaxed);
     s.ptr_in_shots.store(in_screenshots, std::memory_order_relaxed);
     s.ptr_show.store(show, std::memory_order_relaxed);
+}
+
+void Overlay::notify(const std::string& text, bool ok) {
+    Impl& s = *impl_;
+    const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::lock_guard<std::mutex> lk(s.toast_mu);
+    s.toast_text = text;
+    s.toast_ok = ok;
+    s.toast_until_s = now_s + 2.5;
 }
 
 void Overlay::set_counter(const CounterConfig& c) {
@@ -2169,6 +2185,33 @@ void Overlay::Impl::draw_note(const FrameInfo& f) {
     dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), IM_COL32(255, 255, 255, 220), text);
 }
 
+bool Overlay::Impl::toast_visible(double now_s) {
+    std::lock_guard<std::mutex> lk(toast_mu);
+    return !toast_text.empty() && now_s < toast_until_s;
+}
+
+void Overlay::Impl::draw_toast(const FrameInfo& f, double now_s) {
+    std::string text;
+    bool ok = true;
+    {
+        std::lock_guard<std::mutex> lk(toast_mu);
+        if (toast_text.empty() || now_s >= toast_until_s) return;
+        text = toast_text;
+        ok = toast_ok;
+    }
+    ImFont* font = ImGui::GetFont();
+    const float size = std::clamp(std::round(static_cast<float>(f.extent.height) / 64.f), 12.f, 26.f);
+    const float pad = size * 0.45f;
+    const ImVec2 sz = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text.c_str());
+    const float W = static_cast<float>(f.extent.width), H = static_cast<float>(f.extent.height);
+    const float x0 = (W - sz.x) * 0.5f - pad, y0 = H - size * 2.1f - sz.y - 2.f * pad;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const ImU32 bg = ok ? IM_COL32(16, 44, 28, 200) : IM_COL32(52, 20, 20, 210);
+    const ImU32 fg = ok ? IM_COL32(190, 245, 200, 240) : IM_COL32(255, 205, 205, 240);
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + sz.x + 2.f * pad, y0 + sz.y + 2.f * pad), bg, size * 0.3f);
+    dl->AddText(font, size, ImVec2(x0 + pad, y0 + pad), fg, text.c_str());
+}
+
 void Overlay::Impl::update_title_note() {
     if (!title_note_read) {
         title_note_read = true;
@@ -2211,10 +2254,11 @@ void Overlay::draw(const FrameInfo& f) {
     const auto now = std::chrono::steady_clock::now();
     const double now_s = std::chrono::duration<double>(now.time_since_epoch()).count();
     const bool note_on = s.note_visible(now_s) && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
+    const bool toast_on = s.toast_visible(now_s) && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool ptr_on = s.ptr_show.load(std::memory_order_relaxed) && (s.ptr_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
     const bool kb_on = s.kb_poll();
     const bool hud_on = s.has_hud_cb.load(std::memory_order_relaxed);
-    if (!s.visible && !p_open && !pbr_on && !counter_on && !note_on && !ptr_on && !kb_on && !hud_on) {
+    if (!s.visible && !p_open && !pbr_on && !counter_on && !note_on && !toast_on && !ptr_on && !kb_on && !hud_on) {
         s.last_frame = now;
         s.counter_was_on = false;
         return;
@@ -2242,7 +2286,7 @@ void Overlay::draw(const FrameInfo& f) {
     }
     // a screenshot leaves the counter out unless asked for; with the menu hidden there is then nothing to draw
     const bool show_counter = counter_on && (s.counter_in_shots.load(std::memory_order_relaxed) || !s.ctx.renderer->capture_pending());
-    if (!s.visible && !p_open && !pbr_on && !show_counter && !note_on && !ptr_on && !kb_on && !hud_on) {
+    if (!s.visible && !p_open && !pbr_on && !show_counter && !note_on && !toast_on && !ptr_on && !kb_on && !hud_on) {
         s.last_frame = now;
         return;
     }
@@ -2416,6 +2460,7 @@ void Overlay::draw(const FrameInfo& f) {
     }
     if (show_counter) s.draw_counter(f, now_s);
     if (note_on) s.draw_note(f);
+    if (toast_on) s.draw_toast(f, now_s);
     if (ptr_on) {   // a plain arrow, white with a dark outline, sized with the frame height
         const float k = std::max(1.f, static_cast<float>(f.extent.height) / 720.f);
         const float x = s.ptr_x.load(std::memory_order_relaxed), y = s.ptr_y.load(std::memory_order_relaxed);

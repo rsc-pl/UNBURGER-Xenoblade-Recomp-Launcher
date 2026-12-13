@@ -67,9 +67,9 @@ use crate::model::{
     DiagnosticsSources, DiagnosticsView, ExistingInstallView, GameKind, GameLibraryEntry,
     ImportAvailability, InstallState, InstallationReadiness, LauncherReleasePage, ModsPage,
     NativeLinkView, NupImportDecision, NupImportPlan, OperationError, OverviewView,
-    PlayAvailability, ProtonDownloadAvailability, ProtonManagerView, ReadinessCheck, SettingsPage,
-    SetupAvailability, SetupDispatch, SetupEvidence, SetupStepView, StatusMessage, StepState,
-    TranslationSelection, TranslationView, UnburgerDownloadAvailability, VoicePage,
+    PlayAvailability, ProtonDownloadAvailability, ProtonManagerView, ReadinessCheck, SchedView,
+    SettingsPage, SetupAvailability, SetupDispatch, SetupEvidence, SetupStepView, StatusMessage,
+    StepState, TranslationSelection, TranslationView, UnburgerDownloadAvailability, VoicePage,
     UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME, UNBURGER_VOICE_STEM,
 };
 use crate::nav::Tab;
@@ -176,6 +176,8 @@ pub struct App {
     pub translation: TranslationView,
     pub config: ConfigView,
     pub settings: SettingsPage,
+    /// Per-game CPU scheduling policy and the detected topology shown by the Graphics card.
+    pub sched: SchedView,
     /// Settings search: filters by id, name, description and ini key.
     pub settings_query: String,
     pub diagnostics: DiagnosticsView,
@@ -481,6 +483,17 @@ impl App {
         // game from a global `install_root`: a duplicated legacy record (xb2 -> XB3 folder) would
         // select XB2 while every path below still belonged to XB3.
         let selected_game = service_game;
+        // The launcher document is the per-game source of truth for the scheduling policy. The
+        // services constructor also seeds the request; this read runs after binding repair and
+        // keeps the request and the settings card on the same value.
+        let mut request = request;
+        let sched_policy = launcher_config.sched_policy_for(selected_game.id());
+        let sched = SchedView::detect(
+            sched_policy,
+            &install_root.join("nxrt.ini"),
+            &install_root.join("launch.env"),
+        );
+        request.sched = sched.policy;
         let initial_nup_sources = launcher_config.nup_sources.clone();
         let payload_version = upstream_version.clone();
         let diagnostics = diagnostics_view_with_sources(
@@ -520,6 +533,7 @@ impl App {
             translation,
             config,
             settings,
+            sched,
             settings_query: String::new(),
             diagnostics,
             mods,
@@ -770,10 +784,10 @@ impl App {
         else {
             return;
         };
-        // XB3 has no Windows/Zig link. A record written before the wiring existed (or by hand)
-        // must not route its Setup/link through the Proton target; the native layout is the only
-        // one that can produce `xc3_boot`.
-        let id = if self.selected_game == GameKind::Xc3 && id == BackendId::Proton {
+        // XB1 and XB3 have no Windows/Zig link. A record written before the native adapter existed
+        // (or by hand) must not route their Setup/link through the Proton target; the native
+        // layout is the only one that can produce their boot executable.
+        let id = if !self.selected_game.supports_proton() && id == BackendId::Proton {
             BackendId::NativeLinux
         } else {
             id
@@ -1337,12 +1351,14 @@ impl App {
         if self.selected_backend == id {
             return;
         }
-        // XB3 has no Windows/Zig link, so Proton is not a selectable target for it. Refusing is
-        // better than persisting a backend that could never produce `xc3_boot.exe`.
-        if self.selected_game == GameKind::Xc3 && id == BackendId::Proton {
-            self.status = Some(StatusMessage::info(
-                "XB3 has no Windows/Zig link; its only execution backend is Native Linux (xc3_boot).",
-            ));
+        // XB1 and XB3 have no Windows/Zig link, so Proton is not a selectable target for them.
+        // Refusing is better than persisting a backend that could never produce their boot
+        // executable.
+        if id == BackendId::Proton && !self.selected_game.supports_proton() {
+            self.status = Some(StatusMessage::info(format!(
+                "{} has no Windows/Zig link; its only execution backend is Native Linux.",
+                self.selected_game
+            )));
             return;
         }
         if let Some(owner) = self.install_owner() {
@@ -1474,8 +1490,11 @@ impl App {
         // XB3 records its link in the launcher-owned native manifest and its lift in
         // `build/lift-state.json`; the Windows `install-manifest.json` pair never exists there.
         let xb3 = self.selected_game == GameKind::Xc3;
+        let xb1 = self.selected_game == GameKind::Xc1;
         let manifest_link = if xb3 {
             launcher_core::setup::xb3::xb3_native_ready(&self.layout.shared.root)
+        } else if xb1 {
+            launcher_core::setup::xb1::xb1_native_ready(&self.layout.shared.root)
         } else if self.selected_backend == BackendId::NativeLinux {
             // The link entry must name the executable on disk; a manifest left beside a
             // replacement ELF (a failed manifest write) is not a completed link.
@@ -1492,19 +1511,29 @@ impl App {
         // The native link consumes the lifted C++, so Play requires the recorded lift to still
         // describe the current patched ExeFS, sites and lifter. The Proton target keeps the
         // upstream manifest contract that its own engine records.
-        let lift_ok = match (xb3, native_target) {
-            (true, true) => {
-                launcher_core::setup::xb3::xb3_lift_complete(&self.layout.shared.root)
-                    && launcher_core::setup::xb3::xb3_lift_current(&self.layout.shared.root)
+        let lift_ok = if xb1 {
+            // XB1 lifts inside build_native_boot.sh; the lift artifact is the staged ExeFS the
+            // script reads, and the per-module lift records prove it was the input.
+            native_target
+                && launcher_core::setup::xb1::xb1_patched_exefs_complete(&self.layout.shared.root)
+                && launcher_core::setup::xb1::xb1_lift_current(&self.layout.shared.root)
+        } else {
+            match (xb3, native_target) {
+                (true, true) => {
+                    launcher_core::setup::xb3::xb3_lift_complete(&self.layout.shared.root)
+                        && launcher_core::setup::xb3::xb3_lift_current(&self.layout.shared.root)
+                }
+                (true, false) => {
+                    launcher_core::setup::xb3::xb3_lift_complete(&self.layout.shared.root)
+                }
+                (false, true) => {
+                    lift_is_reusable(&self.layout.shared.root)
+                        && launcher_core::setup::native_build::native_lift_current(
+                            &self.layout.shared.root,
+                        )
+                }
+                (false, false) => lift_is_reusable(&self.layout.shared.root),
             }
-            (true, false) => launcher_core::setup::xb3::xb3_lift_complete(&self.layout.shared.root),
-            (false, true) => {
-                lift_is_reusable(&self.layout.shared.root)
-                    && launcher_core::setup::native_build::native_lift_current(
-                        &self.layout.shared.root,
-                    )
-            }
-            (false, false) => lift_is_reusable(&self.layout.shared.root),
         };
         let prefill_entries = ShaderCachePolicy::for_install(&self.layout.shared.root).entries();
         // The native step is complete only when translation produced `.spv` + `results.tsv` and
@@ -1599,13 +1628,26 @@ impl App {
             label: "Lift artifacts".into(),
             ok: lift_ok,
             detail: if lift_ok {
-                self.layout
-                    .shared
-                    .root
-                    .join("build")
-                    .join("lift")
-                    .display()
-                    .to_string()
+                if xb1 {
+                    self.layout
+                        .shared
+                        .root
+                        .join("build")
+                        .join("exefs-patched")
+                        .display()
+                        .to_string()
+                } else {
+                    self.layout
+                        .shared
+                        .root
+                        .join("build")
+                        .join("lift")
+                        .display()
+                        .to_string()
+                }
+            } else if xb1 {
+                "build/exefs-patched is missing or the recorded XB1 lift records are stale; run Setup"
+                    .into()
             } else {
                 "build/lift is missing, incomplete or stale; run Setup".into()
             },
@@ -1901,12 +1943,12 @@ impl App {
                 )),
             };
         }
-        // There is no runtime adapter for a profile whose `runtime_available` is false. Even a root
-        // that happens to contain files must not enable Play, because the launch plan belongs to
-        // the other title.
+        // A profile with `runtime_available` false has no backend of its own. Even a root that
+        // happens to contain files must not enable Play, because the launch plan belongs to
+        // another title.
         if !self.selected_game.runtime_available() {
             return PlayAvailability::unavailable(format!(
-                "{} has no launcher runtime: Play is disabled. Its files can be extracted and an UNBURGER archive selected, but lift/compile/link/shaders are not implemented and no game process is built.",
+                "{} has no launcher runtime in this build; Play is disabled and no game process is built.",
                 self.selected_game
             ));
         }
@@ -2098,6 +2140,11 @@ impl App {
                 python: self.python.clone(),
                 payload_root: self.payload_root.clone(),
             },
+            // XB1 DE keeps its own repository, release index and manifest; the update worker
+            // reads the XB1 provider and never points at another title's repository.
+            GameKind::Xc1 => UpdateTarget::Xc1 {
+                paths: launcher_unburger::Xb1Paths::new(root),
+            },
         })
     }
 
@@ -2191,6 +2238,21 @@ impl App {
                     context: launcher_unburger::Xb3CompatibilityContext::new(build_id),
                 }
             }
+            GameKind::Xc1 => {
+                let main = launcher_unburger::Xb1Paths::new(self.install_root.clone())
+                    .exefs
+                    .join("main");
+                let Some(build_id) = launcher_unburger::ips::read_nso_build_id(&main) else {
+                    self.status = Some(StatusMessage::error(
+                        "The XB1 DE main module could not be read; the update cannot be validated.",
+                    ));
+                    return;
+                };
+                UpdateRequest::Xc1 {
+                    choice: launcher_unburger::Xb1TranslationChoice::Release(tag),
+                    expected_build_id: Some(build_id),
+                }
+            }
         };
         let game_running = self
             .play_session
@@ -2228,25 +2290,38 @@ impl App {
         SetupDispatch::for_game(self.selected_backend, &self.layout, self.selected_game)
     }
 
-    /// The per-run options frozen for the selected backend. This is the only place Setup turns
-    /// `selected_backend` into a build target; it never falls back to Proton when Native is
-    /// selected (or the reverse). Exposed as a pure method so tests can assert the dispatch
-    /// without starting a worker or a process.
-    /// Whether Setup runs the voice-subtitle stage for this profile. The official pack is the XB2
-    /// UNBURGER pack (`Xenoblade-2-Unburger`); installing it into an XB3 root would mix titles, so
-    /// XB3 never enables it. The Japanese language slot is recorded separately for both.
+    /// Whether Setup installs the Xenoblade 2 UNBURGER voice-subtitle pack. Other titles do not
+    /// use this pack; their text language selection is independent.
     pub fn setup_voice_enabled(&self) -> bool {
         self.selected_game == GameKind::Xc2
             && (self.voice.status.settings.subtitles
                 || (self.translation.uses_translation() && !self.voice_explicit_off))
     }
 
+    /// Freeze the selected backend's Setup options without falling back to another backend.
     pub fn setup_run_options(
         &self,
         translation: bool,
         bootstrap: BootstrapSource,
     ) -> SetupRunOptions {
         let proton_selected = self.selected_backend == BackendId::Proton;
+        // A native plan has no Proton prefix and no UMU runner. Passing either would let the
+        // engine write a Proton wrapper and probe Proton for a plan that never executes it.
+        let (umu_run, proton_path, custom_prefix) = if proton_selected {
+            (
+                self.compat
+                    .as_ref()
+                    .and_then(|selection| selection.umu_run.clone()),
+                self.compat
+                    .as_ref()
+                    .and_then(|selection| selection.proton_dir.clone()),
+                self.compat
+                    .as_ref()
+                    .and_then(|selection| selection.custom_prefix.clone()),
+            )
+        } else {
+            (None, None, None)
+        };
         SetupRunOptions {
             mode: self.setup_mode,
             // The link/shader steps are parameterised by the title; the planner never guesses.
@@ -2269,18 +2344,9 @@ impl App {
                     .as_ref()
                     .and_then(|selection| selection.proton_dir.clone())
                     .is_some(),
-            umu_run: self
-                .compat
-                .as_ref()
-                .and_then(|selection| selection.umu_run.clone()),
-            proton_path: self
-                .compat
-                .as_ref()
-                .and_then(|selection| selection.proton_dir.clone()),
-            custom_prefix: self
-                .compat
-                .as_ref()
-                .and_then(|selection| selection.custom_prefix.clone()),
+            umu_run,
+            proton_path,
+            custom_prefix,
             ..SetupRunOptions::default()
         }
     }
@@ -2321,18 +2387,21 @@ impl App {
             return vec![
                 format!("Source: {source}"),
                 format!(
-                    "Game: {} (extraction, DLC checks and UNBURGER selection only)",
+                    "Game: {} (extraction, DLC checks and UNBURGER staging only)",
                     self.selected_game.label()
                 ),
                 "Runtime: unavailable. This profile has no lift, compile, link or shader adapter, so Start is disabled."
                     .into(),
                 format!("Translation: {}", self.translation.selection.label()),
-                "No IPS is applied, no ExeFS is modified and no Setup stage is marked complete."
-                    .into(),
+                if self.translation.uses_translation() {
+                    "Setup validates and stages the selected UNBURGER archive under mods/UNBURGER and switches the text slot; the lift step then stops because no runtime exists."
+                } else {
+                    "No IPS is staged, no ExeFS is modified and the lift step stops because no runtime exists."
+                }
+                .into(),
             ];
         }
-        // The official voice pack is the XB2 UNBURGER pack. XB3 has no such pack, so its Setup
-        // never installs one and the summary must not claim it does.
+        // The UNBURGER voice-subtitle pack is specific to Xenoblade 2.
         let voice = if self.selected_game == GameKind::Xc2 && self.voice.status.settings.subtitles {
             format!("{UNBURGER_VOICE_NAME} (install + activate)")
         } else {
@@ -2363,12 +2432,19 @@ impl App {
                 .unwrap_or_else(|| "automatic (latest compatible or download)".into());
             lines.push(format!("Proton: {proton}"));
         }
-        lines.push(if self.selected_game == GameKind::Xc2 {
-            "Translation mod: installed and IPS-patched before Lift. Voice pack: installed in the same run without recompiling."
-                .into()
-        } else {
-            "Translation mod: installed and IPS-patched before the native link; the XB2 voice pack is never installed into an XB3 root."
-                .into()
+        lines.push(match self.selected_game {
+            GameKind::Xc2 => {
+                "Translation mod: installed and IPS-patched before Lift. Voice pack: installed in the same run without recompiling."
+                    .into()
+            }
+            GameKind::Xc3 => {
+                "Translation mod: installed and IPS-patched before the native link; the XB2 voice pack is never installed into an XB3 root."
+                    .into()
+            }
+            GameKind::Xc1 => {
+                "Translation mod: installed and IPS-patched before the native link; the XB2 voice pack is never installed into an XB1 root."
+                    .into()
+            }
         });
         lines
     }
@@ -2718,14 +2794,14 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 Some(path) => {
                     app.translation
                         .select(TranslationSelection::LocalArchive(path));
-                    if app.selected_game.runtime_available() {
+                    if setup_translation_wired(app) {
                         apply_unburger_defaults(app, true);
                         app.refresh_setup();
                     } else {
-                        // Selection only: this profile has no runtime adapter, so no patch is
-                        // installed and no game file is changed.
+                        // Selection only: this profile has no provider, so no patch is installed
+                        // and no game file is changed.
                         app.nup_notice = Some(format!(
-                            "{} selected for {}; this profile has no runtime adapter, so installation stays disabled. No game file was changed.",
+                            "{} selected for {}; this profile has no UNBURGER provider, so installation stays disabled. No game file was changed.",
                             app.translation.selection.label(),
                             app.selected_game
                         ));
@@ -2755,7 +2831,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 return Task::none();
             }
             app.translation.select(selection);
-            if app.selected_game.runtime_available() {
+            if setup_translation_wired(app) {
                 apply_unburger_defaults(app, true);
                 app.refresh_setup();
             }
@@ -3014,6 +3090,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                 "Editing {id}; press Save to write it."
             )));
         }
+        Message::SchedPolicySelected(policy) => select_sched_policy(app, policy),
         Message::SettingsReset => {
             app.settings.reset();
             app.status = Some(StatusMessage::info(
@@ -3031,6 +3108,57 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         }
     }
     Task::none()
+}
+
+fn select_sched_policy(app: &mut App, policy: launcher_core::sched::SchedPolicy) {
+    use launcher_core::sched::SchedPolicy;
+    if policy != SchedPolicy::Default && !app.sched.supports(policy) {
+        let reason = app
+            .sched
+            .selection_reason()
+            .unwrap_or("this CPU cannot address that cache group");
+        app.status = Some(StatusMessage::error(format!(
+            "{} is unavailable here: {reason}. The previous selection stays active.",
+            policy.label()
+        )));
+        return;
+    }
+    if app.launcher_config_path.as_os_str().is_empty() {
+        app.status = Some(StatusMessage::error(
+            "No launcher configuration path is available, so the scheduling choice cannot be saved.",
+        ));
+        return;
+    }
+    let mut config = LauncherConfig::load(&app.launcher_config_path).config;
+    config.set_sched_policy(app.selected_game.id(), policy);
+    if let Err(error) = config.save(&app.launcher_config_path) {
+        app.status = Some(StatusMessage::error(format!(
+            "The scheduling choice could not be saved: {error}"
+        )));
+        return;
+    }
+    app.request.sched = policy;
+    app.sched = SchedView::detect(
+        policy,
+        &app.install_root.join("nxrt.ini"),
+        &app.install_root.join("launch.env"),
+    );
+    let mut note = match policy {
+        SchedPolicy::Default => {
+            format!("Default scheduling selected for {}", app.selected_game)
+        }
+        _ => format!("{} selected for {}", policy.label(), app.selected_game),
+    };
+    if let Some(reason) = app.sched.override_reason() {
+        note.push_str(&format!(
+            "; the explicit override ({reason}) still decides the runtime pool"
+        ));
+    } else {
+        note.push_str(
+            "; it applies at the next Play. Setup, relinking and shader caches are not affected",
+        );
+    }
+    app.status = Some(StatusMessage::info(note + "."));
 }
 
 fn save_settings(app: &mut App) {
@@ -3076,7 +3204,10 @@ fn save_settings(app: &mut App) {
                 app.config = ConfigView::from_text(app.layout.shared.config.clone(), &text);
             }
             match launcher_core::config::launch::request_from_files(&paths) {
-                Ok(request) => app.request = request,
+                Ok(mut request) => {
+                    request.sched = app.sched.policy;
+                    app.request = request;
+                }
                 Err(error) => {
                     app.settings.error = Some(error.to_string());
                 }
@@ -3994,6 +4125,7 @@ fn poll_unburger_update(app: &mut App) -> Task<Message> {
     match snapshot.state {
         launcher_unburger::UnburgerRunState::Done => {
             refresh_mods(app);
+            refresh_translation_manifest(app);
             app.status = Some(StatusMessage::info(snapshot.message));
             app.check_unburger_update(false)
         }
@@ -5458,9 +5590,65 @@ fn mods_set_enabled(app: &mut App, name: &str, enabled: bool) {
     if !mods_consent(app) {
         return;
     }
+    // The UNBURGER provider owns the manifest's enabled flag and, for XB2/XB3, the applied patch
+    // state. Use its enable/disable path so a later report cannot disagree with the folder.
+    if name == launcher_unburger::MOD_DIR_NAME {
+        match set_translation_enabled(app, enabled) {
+            Ok(()) => {
+                refresh_mods(app);
+                refresh_translation_manifest(app);
+                app.status = Some(StatusMessage::info(if enabled {
+                    "Enabled UNBURGER; run Setup to apply the translated ExeFS."
+                } else {
+                    "Disabled UNBURGER; run Setup to relink the vanilla ExeFS."
+                }));
+            }
+            Err(error) => {
+                app.status = Some(StatusMessage::error(format!(
+                    "The UNBURGER change failed: {error}"
+                )));
+            }
+        }
+        return;
+    }
     let manager = ModsManager::from_layout(&app.layout);
     let result = manager.set_enabled(name, enabled);
     store_mods_result(app, result, if enabled { "Enabled" } else { "Disabled" });
+}
+
+/// Enable or disable the installed UNBURGER translation through the provider that owns it. The
+/// provider applies or removes the code patches as required by its own format.
+fn set_translation_enabled(app: &App, enabled: bool) -> Result<(), String> {
+    let root = app.layout.shared.root.clone();
+    match app.selected_game {
+        GameKind::Xc2 => {
+            let provider = launcher_unburger::UnburgerProvider::new(
+                launcher_unburger::UnburgerPaths::new(root, app.payload_root.clone()),
+                app.python.clone(),
+            );
+            if enabled {
+                provider.enable().map(|_| ())
+            } else {
+                provider.disable().map(|_| ())
+            }
+        }
+        GameKind::Xc3 => {
+            let provider = launcher_unburger::Xb3Provider::new(
+                launcher_unburger::Xb3Paths::new(root),
+                app.python.clone(),
+                app.payload_root.clone(),
+            );
+            if enabled {
+                provider.enable().map(|_| ())
+            } else {
+                provider.disable().map(|_| ())
+            }
+        }
+        GameKind::Xc1 => {
+            launcher_unburger::set_xb1_enabled(&launcher_unburger::Xb1Paths::new(root), enabled)
+                .map(|_| ())
+        }
+    }
 }
 
 fn mods_move(app: &mut App, name: &str, up: bool) {
@@ -5481,12 +5669,58 @@ fn mods_delete(app: &mut App, name: &str) {
     if !mods_consent(app) {
         return;
     }
+    // The UNBURGER provider owns its folder and the language slot it changed. Deleting the
+    // folder alone would leave the manifest claiming an installation and the Japanese language
+    // selected, so removal goes through the provider's own uninstall instead.
+    if name == launcher_unburger::MOD_DIR_NAME {
+        match uninstall_translation(app) {
+            Ok(()) => {
+                app.mods.pending_delete = None;
+                refresh_mods(app);
+                refresh_translation_manifest(app);
+                app.status = Some(StatusMessage::info(
+                    "Removed the UNBURGER Re-translation Mod and restored the previous game language.",
+                ));
+            }
+            Err(error) => {
+                app.status = Some(StatusMessage::error(format!(
+                    "The UNBURGER uninstall failed: {error}"
+                )));
+            }
+        }
+        return;
+    }
     let manager = ModsManager::from_layout(&app.layout);
     let result = manager.delete(name).map(|result| result.snapshot);
     let succeeded = result.is_ok();
     store_mods_result(app, result, "Deleted");
     if succeeded {
         app.mods.pending_delete = None;
+    }
+}
+
+/// Remove the installed UNBURGER translation through the provider that owns it. The provider
+/// restores the language only when it was the one that changed it, and keeps every other mod's
+/// order and state untouched.
+fn uninstall_translation(app: &App) -> Result<(), String> {
+    let root = app.layout.shared.root.clone();
+    match app.selected_game {
+        GameKind::Xc2 => launcher_unburger::UnburgerProvider::new(
+            launcher_unburger::UnburgerPaths::new(root, app.payload_root.clone()),
+            app.python.clone(),
+        )
+        .uninstall(true)
+        .map(|_| ()),
+        GameKind::Xc3 => launcher_unburger::Xb3Provider::new(
+            launcher_unburger::Xb3Paths::new(root),
+            app.python.clone(),
+            app.payload_root.clone(),
+        )
+        .uninstall(true)
+        .map(|_| ()),
+        GameKind::Xc1 => {
+            launcher_unburger::uninstall_xb1(&launcher_unburger::Xb1Paths::new(root), true)
+        }
     }
 }
 
@@ -5515,6 +5749,53 @@ fn refresh_mods(app: &mut App) {
     let message = format!("Rescanned mods; {}.", app.mods.summary());
     app.mods.notice = Some(message.clone());
     app.status = Some(StatusMessage::info(message));
+}
+
+/// Re-read the installed provider manifest after an update or uninstall, so the translation card
+/// never shows the previous version or an installation that no longer exists.
+fn refresh_translation_manifest(app: &mut App) {
+    let root = app.layout.shared.root.clone();
+    match app.selected_game {
+        GameKind::Xc2 => {
+            let paths = launcher_unburger::UnburgerPaths::new(root, app.payload_root.clone());
+            let manifest = launcher_unburger::manifest::read_unburger(&paths.manifest);
+            app.translation.installed_on_disk = manifest
+                .installed
+                .as_ref()
+                .map(|installed| installed.version.clone());
+            if let Some(model) = app.translation.model.as_mut() {
+                model.installed = manifest.installed;
+            }
+        }
+        GameKind::Xc3 => {
+            let manifest = launcher_unburger::xb3::read_manifest(
+                &launcher_unburger::Xb3Paths::new(&root).manifest,
+            );
+            app.translation.xb3_installed =
+                manifest
+                    .installed
+                    .map(|installed| crate::model::Xb3InstalledView {
+                        version: installed.version,
+                        release_tag: installed.release_tag,
+                        enabled: installed.enabled,
+                        required_language: installed.required_language,
+                    });
+        }
+        GameKind::Xc1 => {
+            let manifest = launcher_unburger::xb1::read_manifest(
+                &launcher_unburger::Xb1Paths::new(&root).manifest,
+            );
+            app.translation.xb1_installed =
+                manifest
+                    .installed
+                    .map(|installed| crate::model::Xb1InstalledView {
+                        version: installed.version,
+                        release_tag: installed.release_tag,
+                        enabled: installed.enabled,
+                        required_language: installed.required_language,
+                    });
+        }
+    }
 }
 
 fn mods_rebuild(app: &mut App) {
@@ -5771,6 +6052,12 @@ fn refresh_voice(app: &mut App) {
     app.status = Some(StatusMessage::info(message));
 }
 
+/// Whether Setup can install the selected translation for this profile. Each supported title has
+/// a provider and a native runtime, so a translation selection is applied in the same Setup run.
+fn setup_translation_wired(app: &App) -> bool {
+    app.selected_game.runtime_available() || app.selected_game == GameKind::Xc1
+}
+
 /// Selecting the UNBURGER Re-translation Mod is one decision that implies the English
 /// voice-subtitle pack and the Japanese game language. Both stay reversible; the voice pack is
 /// also installable with the original game.
@@ -5877,7 +6164,8 @@ fn persist_game_language(app: &mut App, language: &str) -> Result<(), String> {
     if let Ok(text) = std::fs::read_to_string(&app.layout.shared.config) {
         app.config = ConfigView::from_text(app.layout.shared.config.clone(), &text);
     }
-    if let Ok(request) = launcher_core::config::launch::request_from_files(&paths) {
+    if let Ok(mut request) = launcher_core::config::launch::request_from_files(&paths) {
+        request.sched = app.sched.policy;
         app.request = request;
     }
     app.refresh_backend();

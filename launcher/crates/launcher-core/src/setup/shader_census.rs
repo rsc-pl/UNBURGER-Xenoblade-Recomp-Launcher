@@ -54,7 +54,9 @@ use serde::{Deserialize, Serialize};
 /// v5: decode `cmp\0zlib`/`cmp\0zstd` Firehawk substreams and prefer the `+0xd8` code distance.
 /// v6: inventory the base archive plus the served DLC archives into one manifest and append the
 /// `sources` provenance column.
-pub const CENSUS_VERSION: u32 = 6;
+/// v7: inventory the XB1 RomFS shader sources and scan a raw `HCPS`/`NDSR` file at offset 0
+/// (XB1 keeps its `.wishp` packs and map payloads outside a single `.ard`).
+pub const CENSUS_VERSION: u32 = 7;
 
 const XBC1: &[u8; 4] = b"xbc1";
 const XBC1_HEADER: usize = 0x30;
@@ -63,6 +65,19 @@ const CONTROL_ID: u32 = 201;
 const CONTROL_SIZE: usize = 0xd8;
 const NDSR_MAGIC: &[u8; 4] = b"NDSR";
 const PACK_MAGIC: &[u8; 4] = b"HCPS";
+/// Standalone selector table: an `HCPS` container's two tables without the header (XB1 `main`).
+const SLCT_MAGIC: &[u8; 4] = b"SLCT";
+/// XB1 Maxwell code blocks open with one of these two words; graphics code keeps its SPH at +0x30.
+const CODE_MAGIC_GRAPHICS: [u8; 4] = [0x78, 0x56, 0x34, 0x12];
+const CODE_MAGIC_COMPUTE: [u8; 4] = [0x79, 0x56, 0x34, 0x12];
+/// The NVN1 control section is 0x880 bytes; shorter sections are padded for the translator.
+const NVN1_CONTROL_SIZE: usize = 0x880;
+/// Byte offset of an NVN1 control's own length (padded to 8 bytes in the container).
+const NVN1_CONTROL_LENGTH: usize = 0x20;
+/// Byte offset of the NVN1 code length inside its control section.
+const NVN1_CODE_SIZE: usize = 0x704;
+/// Byte offset of the SPH word in a Maxwell graphics code block.
+const NVN1_SPH: usize = 0x30;
 /// Firehawk compressed substream (`cmp\0` + 4-byte codec + two `u32` sizes + payload).
 const CMP_MAGIC: &[u8; 4] = b"cmp\0";
 /// `cmp\0` magic (4), codec name (4), compressed size (4), decoded size (4).
@@ -206,6 +221,28 @@ pub fn scan_archive(archive: &Path) -> Result<(Vec<Block>, ScanSummary), String>
         .len();
     let mut summary = ScanSummary::default();
     let mut blocks: BTreeMap<String, Block> = BTreeMap::new();
+
+    // A raw `HCPS` pack (`.wishp`) or an `NDSR` payload is its own container, not an `xbc1`
+    // record. XB1 keeps both outside an archive, so scan the file in full before the streaming
+    // `xbc1` pass; the full read is bounded by those small containers, never a multi-GB archive.
+    let mut header = [0_u8; 4];
+    let header_len = file.read(&mut header).unwrap_or(0);
+    file.seek(SeekFrom::Start(0))
+        .map_err(|error| format!("cannot rewind {}: {error}", archive.display()))?;
+    if header_len == 4 && (&header == PACK_MAGIC || &header == NDSR_MAGIC || &header == SLCT_MAGIC)
+    {
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)
+            .map_err(|error| format!("cannot read {}: {error}", archive.display()))?;
+        summary.decoded += 1;
+        if data.starts_with(PACK_MAGIC) {
+            summary.pack_records += 1;
+            summary.wishp_blocks += pack_blocks(&data).len();
+        }
+        for block in scan_buffer(&data, 0) {
+            blocks.entry(block.hash.clone()).or_insert(block);
+        }
+    }
 
     for offset in scan_offsets(&mut file)? {
         summary.xbc1_records += 1;
@@ -434,7 +471,11 @@ fn inflate_cmp(data: &[u8], at: usize) -> Option<Vec<u8>> {
 
 /// A block and every nested `xbc1`/`cmp\0` stream inside it, three levels down.
 fn scan_buffer(data: &[u8], depth: usize) -> Vec<Block> {
-    let mut out = payload_blocks(data);
+    // HCPS/SLCT containers occur both at offset 0 (`.wishp` packs) and embedded in a decoded
+    // map/model payload. Both layouts are walked here; the generic NVN2 record scan below only
+    // sees controls whose id is 201, so an NVN1 container is not double-counted.
+    let mut out = container_blocks(data);
+    out.extend(payload_blocks(data));
     if depth < MAX_DEPTH {
         let mut cursor = 0;
         while let Some(relative) = find(&data[cursor..], XBC1) {
@@ -457,6 +498,201 @@ fn scan_buffer(data: &[u8], depth: usize) -> Vec<Block> {
         }
     }
     out
+}
+
+/// Every shader block in an `HCPS` pack or `SLCT` selector table, wherever the container sits in
+/// the payload. XB1 stores its Maxwell shader packs this way; XB3 embeds the same `HCPS` layout in
+/// its archives.
+fn container_blocks(data: &[u8]) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    while let Some(relative) = find(&data[cursor..], PACK_MAGIC) {
+        let at = cursor + relative;
+        hcps_blocks(data, at, &mut out);
+        cursor = at + 4;
+    }
+    let mut cursor = 0;
+    while let Some(relative) = find(&data[cursor..], SLCT_MAGIC) {
+        let at = cursor + relative;
+        slct_blocks(data, at, &mut out);
+        cursor = at + 4;
+    }
+    out
+}
+
+/// `HCPS`: word 8 names the code offset, 9 the code size, 10 the control offset and 11 the control
+/// size, all from the container start. A first control id of 201 selects the NVN2 pack layout; the
+/// XB1 Maxwell packs use the NVN1 control sections.
+fn hcps_blocks(data: &[u8], at: usize, out: &mut Vec<Block>) {
+    if at + 48 > data.len() {
+        return;
+    }
+    let word = |index: usize| read_u32(data, at + 4 * index) as usize;
+    let code_at = at.saturating_add(word(8));
+    let code_size = word(9);
+    let control_at = at.saturating_add(word(10));
+    let control_size = word(11);
+    if code_size == 0
+        || control_size == 0
+        || code_at.saturating_add(code_size) > data.len()
+        || control_at.saturating_add(control_size) > data.len()
+    {
+        return;
+    }
+    let control_end = control_at + control_size;
+    let code_end = code_at + code_size;
+    let Ok(controls) = controls_in(data, control_at, control_end) else {
+        return;
+    };
+    let nvn2 = controls
+        .first()
+        .is_some_and(|&control| read_u32(data, control + 4) == CONTROL_ID);
+    if nvn2 {
+        let mut position = code_at;
+        for control in controls {
+            let size = read_u32(data, control + 0x44) as usize;
+            if size == 0 || size > MAX_CODE || position + size > code_end {
+                break;
+            }
+            push_candidate(data, position, size, control, out);
+            position += (size + 0xff) & !0xff;
+        }
+    } else {
+        nvn1_walk(data, control_at, control_end, code_at, code_end, out);
+    }
+}
+
+/// `SLCT`: words 10/11 are the control offset/size and 12/13 the code offset/size, from the
+/// selector start. The selector carries the same NVN1 sections as an `HCPS` pack.
+fn slct_blocks(data: &[u8], at: usize, out: &mut Vec<Block>) {
+    if at + 72 > data.len() {
+        return;
+    }
+    let control_at = read_u32(data, at + 40) as usize;
+    let control_size = read_u32(data, at + 44) as usize;
+    let code_at = read_u32(data, at + 48) as usize;
+    let code_size = read_u32(data, at + 52) as usize;
+    if control_at < 72
+        || code_at < 72
+        || control_size == 0
+        || code_size == 0
+        || at.saturating_add(control_at + control_size) > data.len()
+        || at.saturating_add(code_at + code_size) > data.len()
+    {
+        return;
+    }
+    nvn1_walk(
+        data,
+        at + control_at,
+        at + control_at + control_size,
+        at + code_at,
+        at + code_at + code_size,
+        out,
+    );
+}
+
+/// Every control section in a range whose magic and id match. Used for the NVN2 pack layout.
+fn controls_in(data: &[u8], start: usize, end: usize) -> Result<Vec<usize>, ()> {
+    if start >= end || end > data.len() {
+        return Err(());
+    }
+    let mut controls = Vec::new();
+    let mut cursor = start;
+    while let Some(relative) = find(&data[cursor..end], &CONTROL_MAGIC) {
+        let at = cursor + relative;
+        if at + CONTROL_SIZE <= end
+            && u32::from_le_bytes([data[at + 4], data[at + 5], data[at + 6], data[at + 7]])
+                == CONTROL_ID
+        {
+            controls.push(at);
+        }
+        cursor = at + 4;
+    }
+    Ok(controls)
+}
+
+/// Walk the NVN1 (Maxwell) control/code pair of an `HCPS` or `SLCT` table.
+///
+/// Each control carries its own padded length at +0x20; the code region holds that section's code
+/// in the same order. The code is a code-magic word plus, for graphics stages, an SPH at +0x30.
+/// The section length at +0x704 is the code length and +0x700 is the constant offset, which must
+/// stay inside it. A blob that does not open with a code magic ends the walk instead of being
+/// guessed at.
+fn nvn1_walk(
+    data: &[u8],
+    control_at: usize,
+    control_end: usize,
+    code_at: usize,
+    code_end: usize,
+    out: &mut Vec<Block>,
+) {
+    let mut control = control_at;
+    let mut position = code_at;
+    while control < control_end {
+        if control + NVN1_CODE_SIZE + 8 > control_end {
+            return;
+        }
+        let length = read_u32(data, control + NVN1_CONTROL_LENGTH) as usize;
+        let const_offset = read_u32(data, control + NVN1_CODE_SIZE - 4) as usize;
+        let code_length = read_u32(data, control + NVN1_CODE_SIZE) as usize;
+        if data[control..control + 4] != CONTROL_MAGIC
+            || !(0x760..=NVN1_CONTROL_SIZE).contains(&length)
+            || control + length > control_end
+            || code_length == 0
+            || const_offset > code_length
+            || position + code_length > code_end
+            || !is_nvn1_code(&data[position..])
+        {
+            return;
+        }
+        let code = &data[position..position + code_length];
+        let Some(bytes) = data.get(control..control + length) else {
+            return;
+        };
+        let mut control_bytes = vec![0_u8; NVN1_CONTROL_SIZE];
+        let copied = bytes.len().min(NVN1_CONTROL_SIZE);
+        control_bytes[..copied].copy_from_slice(&bytes[..copied]);
+        if let Some(stage) = nvn1_stage(code) {
+            out.push(Block {
+                hash: sha1_16(code),
+                stage,
+                code: code.to_vec(),
+                ctrl: control_bytes,
+                sources: Vec::new(),
+            });
+        }
+        control += (length + 7) & !7;
+        let next = position + code_length;
+        position += if is_nvn1_code(data.get(next..).unwrap_or_default()) {
+            code_length
+        } else {
+            (code_length + 0xff) & !0xff
+        };
+    }
+}
+
+fn is_nvn1_code(data: &[u8]) -> bool {
+    data.starts_with(&CODE_MAGIC_GRAPHICS) || data.starts_with(&CODE_MAGIC_COMPUTE)
+}
+
+/// `vs`, `gs`, `ps` or `cs` from a Maxwell code block. Maxwell graphics code has a 0x30-byte
+/// header before its SPH word; compute code has no SPH.
+fn nvn1_stage(code: &[u8]) -> Option<Stage> {
+    if code.len() < 4 {
+        return None;
+    }
+    if code.starts_with(&CODE_MAGIC_COMPUTE) {
+        return Some(Stage::Compute);
+    }
+    if !code.starts_with(&CODE_MAGIC_GRAPHICS) || code.len() < NVN1_SPH + 4 {
+        return None;
+    }
+    match (read_u32(code, NVN1_SPH) >> 10) & 0xf {
+        1 => Some(Stage::Vertex),
+        4 => Some(Stage::Geometry),
+        5 => Some(Stage::Fragment),
+        _ => None,
+    }
 }
 
 /// Every plausible block in one decoded payload.
@@ -917,11 +1153,112 @@ pub fn sources_for_base_archive(base: &Path) -> Vec<CensusSource> {
     sources
 }
 
+/// Resolve the XB1 RomFS shader sources.
+///
+/// XB1 DE has no single `.ard` archive: the static shader data lives in the `HCPS` `.wishp`
+/// packs, in `xbc1`-wrapped map/model payloads (`.wismt`, `.wimdo`, `.wismda`, `.wismhd`,
+/// `.wilay`) and in an `NDSR` `.pck` when the dump carries one. Every file is read in place;
+/// nothing is copied, extracted or written beside the RomFS.
+pub fn sources_for_xb1(romfs: &Path) -> Result<Vec<CensusSource>, String> {
+    if !romfs.is_dir() {
+        return Err(format!(
+            "the XB1 RomFS root {} does not exist",
+            romfs.display()
+        ));
+    }
+    let mut sources = Vec::new();
+    let mut stack = vec![romfs.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !file_type.is_file() || !is_xb1_shader_source(&path) {
+                continue;
+            }
+            let label = path
+                .strip_prefix(romfs)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            sources.push(CensusSource { label, path });
+        }
+    }
+    sources.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(sources)
+}
+
+/// Whether an XB1 RomFS file is a container this scanner can inventory. `.pck` is normally the
+/// audio bank (`AKPKX`); only an `NDSR` shader pack or the literal `ndsr.pck` qualifies.
+fn is_xb1_shader_source(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match extension.as_str() {
+        "wishp" | "wismt" | "wimdo" | "wismda" | "wismhd" | "wilay" => true,
+        "pck" => {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("ndsr.pck"))
+                || file_starts_with(path, NDSR_MAGIC)
+                || file_starts_with(path, XBC1)
+        }
+        _ => false,
+    }
+}
+
+/// Read the first four bytes without keeping the file open.
+fn file_starts_with(path: &Path, magic: &[u8; 4]) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0_u8; 4];
+    file.read_exact(&mut header).is_ok() && &header == magic
+}
+
+/// Opt-in switch for the full XB1 RomFS inventory. The default Setup pass reads the global
+/// `.wishp` packs and an `NDSR` pack only: the per-model/map carriers duplicate the same blocks
+/// (thousands of control collisions) and cost a ten-minute first scan on the retail image.
+pub const XB1_FULL_CENSUS_ENV: &str = "XC2_XB1_FULL_SHADER_CENSUS";
+
+/// The XB1 source set the Setup pass and its resume gate use. `XC2_XB1_FULL_SHADER_CENSUS=1`
+/// switches from the global packs to every named carrier ([`sources_for_xb1`]).
+pub fn sources_for_xb1_setup(romfs: &Path) -> Result<Vec<CensusSource>, String> {
+    let mut sources = sources_for_xb1(romfs)?;
+    if std::env::var_os(XB1_FULL_CENSUS_ENV).is_none() {
+        sources.retain(|source| is_global_pack(&source.path));
+    }
+    Ok(sources)
+}
+
+/// A global shader pack: the `.wishp` set or an `NDSR` pack. Per-model and per-map carriers are
+/// opened only by the full inventory.
+fn is_global_pack(path: &Path) -> bool {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    extension == "wishp" || (extension == "pck" && is_xb1_shader_source(path))
+}
+
 /// Resolve the base profile archive for `game` and inventory its served DLC archives.
 pub fn sources_for(
     game: crate::game::GameKind,
     install_root: &Path,
 ) -> Result<Vec<CensusSource>, String> {
+    if game == crate::game::GameKind::Xc1 {
+        return sources_for_xb1_setup(&install_root.join("romfs"));
+    }
     let layout = super::archive_shaders::ArchiveShaderLayout::resolve_for(game, install_root)?;
     Ok(sources_for_base_archive(&layout.archive))
 }
@@ -1450,6 +1787,146 @@ mod tests {
             .any(|block| block.stage == Stage::Geometry));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_a_raw_wishp_pack_that_is_not_wrapped_in_xbc1() {
+        let dir = std::env::temp_dir().join(format!("xc2-census-raw-pack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join("shd_menu.wishp");
+
+        let code = graphic(1, 5);
+        let mut payload = vec![0_u8; 0x400];
+        payload[..4].copy_from_slice(PACK_MAGIC);
+        payload[PACK_CODE_BASE..PACK_CODE_BASE + 4].copy_from_slice(&0x400u32.to_le_bytes());
+        payload[PACK_CONTROL_BASE..PACK_CONTROL_BASE + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        payload[0x100..0x100 + CONTROL_SIZE].copy_from_slice(&control(1, code.len() as u32));
+        if payload.len() < 0x400 + code.len() {
+            payload.resize(0x400 + code.len(), 0);
+        }
+        payload[0x400..0x400 + code.len()].copy_from_slice(&code);
+        fs::write(&pack, &payload).unwrap();
+
+        let (blocks, summary) = scan_archive(&pack).unwrap();
+        assert_eq!(summary.pack_records, 1);
+        assert_eq!(summary.wishp_blocks, 1);
+        assert_eq!(summary.blocks, 1);
+        assert_eq!(blocks[0].stage, Stage::Fragment);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_nvn1_hcps_and_slct_containers() {
+        let dir = std::env::temp_dir().join(format!("xc2-census-nvn1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // A Maxwell graphics block: code magic, then the SPH at +0x30 (vertex).
+        let mut code = vec![0_u8; 0x80];
+        code[..4].copy_from_slice(&[0x78, 0x56, 0x34, 0x12]);
+        let sph: u32 = 1 | (4 << 5) | (1 << 10);
+        code[0x30..0x34].copy_from_slice(&sph.to_le_bytes());
+
+        // HCPS: code at 0x900, control at 0x100, each control 0x760 bytes with its own length at
+        // +0x20 and the code length at +0x704.
+        let code_at = 0x900usize;
+        let mut pack = vec![0_u8; code_at + code.len()];
+        pack[..4].copy_from_slice(PACK_MAGIC);
+        pack[0x20..0x24].copy_from_slice(&(code_at as u32).to_le_bytes());
+        pack[0x24..0x28].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        pack[0x28..0x2c].copy_from_slice(&0x100u32.to_le_bytes());
+        pack[0x2c..0x30].copy_from_slice(&0x760u32.to_le_bytes());
+        pack[0x100..0x104].copy_from_slice(&CONTROL_MAGIC);
+        pack[0x104..0x108].copy_from_slice(&1u32.to_le_bytes());
+        pack[0x120..0x124].copy_from_slice(&0x760u32.to_le_bytes());
+        pack[0x804..0x808].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        pack[code_at..code_at + code.len()].copy_from_slice(&code);
+        let hcps = dir.join("shd_nvn1.wishp");
+        fs::write(&hcps, &pack).unwrap();
+        let (blocks, summary) = scan_archive(&hcps).unwrap();
+        assert_eq!(summary.blocks, 1, "{summary:?}");
+        assert_eq!(blocks[0].stage, Stage::Vertex);
+        assert_eq!(blocks[0].ctrl.len(), NVN1_CONTROL_SIZE);
+        assert_eq!(blocks[0].hash, sha1_16(&code));
+
+        // SLCT: the same two tables without the HCPS header, offsets at +40..+56.
+        let control_at = 0x48usize;
+        let control_size = 0x760usize;
+        let code_at = control_at + control_size;
+        let mut slct = vec![0_u8; code_at + code.len()];
+        slct[..4].copy_from_slice(SLCT_MAGIC);
+        slct[40..44].copy_from_slice(&(control_at as u32).to_le_bytes());
+        slct[44..48].copy_from_slice(&(control_size as u32).to_le_bytes());
+        slct[48..52].copy_from_slice(&(code_at as u32).to_le_bytes());
+        slct[52..56].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        let c = control_at;
+        slct[c..c + 4].copy_from_slice(&CONTROL_MAGIC);
+        slct[c + 4..c + 8].copy_from_slice(&1u32.to_le_bytes());
+        slct[c + 0x20..c + 0x24].copy_from_slice(&(control_size as u32).to_le_bytes());
+        slct[c + 0x704..c + 0x708].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        slct[code_at..code_at + code.len()].copy_from_slice(&code);
+        let selector = dir.join("main");
+        fs::write(&selector, &slct).unwrap();
+        let (blocks, summary) = scan_archive(&selector).unwrap();
+        assert_eq!(summary.blocks, 1, "{summary:?}");
+        assert_eq!(blocks[0].stage, Stage::Vertex);
+
+        // The default Setup pass reads the global packs; the full inventory also opens models.
+        assert!(is_global_pack(&hcps));
+        assert!(!is_global_pack(Path::new("/romfs/chr/en/en010101.wismt")));
+        assert!(is_global_pack(Path::new("/romfs/sound/ndsr.pck")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inventories_the_xb1_romfs_sources_and_ignores_the_audio_bank() {
+        let root = std::env::temp_dir().join(format!("xc2-census-xb1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let romfs = root.join("romfs");
+        for dir in ["monolib/shader", "map", "chr", "menu", "sound", "eff"] {
+            fs::create_dir_all(romfs.join(dir)).unwrap();
+        }
+        let pack = romfs.join("monolib/shader/shd_menu.wishp");
+        let code = graphic(1, 5);
+        let mut payload = vec![0_u8; 0x400];
+        payload[..4].copy_from_slice(PACK_MAGIC);
+        payload[PACK_CODE_BASE..PACK_CODE_BASE + 4].copy_from_slice(&0x400u32.to_le_bytes());
+        payload[PACK_CONTROL_BASE..PACK_CONTROL_BASE + 4].copy_from_slice(&0x100u32.to_le_bytes());
+        payload[0x100..0x100 + CONTROL_SIZE].copy_from_slice(&control(1, code.len() as u32));
+        payload.resize(0x400 + code.len(), 0);
+        payload[0x400..0x400 + code.len()].copy_from_slice(&code);
+        fs::write(&pack, &payload).unwrap();
+
+        let map_code = graphic(0, 8);
+        let map_payload = inline_payload(&[(0, map_code)]);
+        fs::write(romfs.join("map/ma0101.wismda"), xbc1(&map_payload, false)).unwrap();
+        fs::write(romfs.join("chr/en010101.wismt"), xbc1(&map_payload, true)).unwrap();
+        fs::write(romfs.join("chr/en010101.wimdo"), b"DMXM").unwrap();
+        fs::write(romfs.join("menu/menu.wilay"), b"LAHD").unwrap();
+        fs::write(romfs.join("map/ma0101.wismhd"), b"DMSM").unwrap();
+        fs::write(romfs.join("sound/en.pck"), b"AKPKX").unwrap();
+        fs::write(romfs.join("eff/unrelated.bin"), b"\0\0\0\0").unwrap();
+
+        let sources = sources_for_xb1(&romfs).unwrap();
+        let labels: Vec<&str> = sources.iter().map(|source| source.label.as_str()).collect();
+        assert!(labels.contains(&"monolib/shader/shd_menu.wishp"));
+        assert!(labels.contains(&"map/ma0101.wismda"));
+        assert!(labels.contains(&"chr/en010101.wismt"));
+        assert!(labels.contains(&"chr/en010101.wimdo"));
+        assert!(labels.contains(&"menu/menu.wilay"));
+        assert!(labels.contains(&"map/ma0101.wismhd"));
+        assert!(!labels.contains(&"sound/en.pck"));
+        assert!(!labels.contains(&"eff/unrelated.bin"));
+
+        let (blocks, summary) = scan_sources(&sources).unwrap();
+        assert_eq!(summary.pack_records, 1);
+        assert!(summary.blocks >= 2, "{summary:?}");
+        assert!(blocks.iter().any(|block| block.stage == Stage::Fragment));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2401,7 +2878,10 @@ mod tests {
         }
         fs::create_dir_all(&out).unwrap();
 
-        let sources = if let Ok(install) = std::env::var("XC2_SHADER_CENSUS_INSTALL") {
+        let sources = if let Ok(install) = std::env::var("XC2_SHADER_CENSUS_XB1_INSTALL") {
+            sources_for(crate::game::GameKind::Xc1, Path::new(&install))
+                .unwrap_or_else(|error| panic!("cannot resolve the XB1 census sources: {error}"))
+        } else if let Ok(install) = std::env::var("XC2_SHADER_CENSUS_INSTALL") {
             sources_for(crate::game::GameKind::Xc3, Path::new(&install))
                 .unwrap_or_else(|error| panic!("cannot resolve the XC3 census sources: {error}"))
         } else if std::env::var_os("XC2_SHADER_CENSUS_DLC").is_some() {

@@ -7,13 +7,13 @@ against synthetic fixtures or controlled processes is described that way.
 
 - Play is implemented. A retail game run on a fresh native build needs the player's own dump, a
   display and the recomp runtime. The argument, working-directory and environment contract is
-  covered by tests on controlled processes. Retail runs have been performed on owner builds, but
-  they are not part of the automated suite and do not establish that every build is tested; exit
-  codes, crash detection and in-game log content for a fresh build remain manual checks.
+  covered by tests on controlled processes. Retail gameplay is not part of the automated suite;
+  exit codes, crash detection and in-game log content for a fresh build remain manual checks.
 - The launcher enables Play only when an explicit install root, an available backend, the title
   executable and every readiness check pass. The checks include the link evidence, a current lift,
-  the shader preparation and a clean mod state, so an unfinished Setup keeps Play disabled until
-  Setup finishes the missing step, and a failed check names that step. A pending launcher update
+  compatible shader data and a clean mod state. An unfinished required step keeps Play disabled;
+  compatible caches with optional pipeline prewarm or maintenance pending remain playable.
+  A failed required check names the missing step. A pending launcher update
   does not block a run. The download and install services do refuse to run while a game is
   considered active.
 - The GUI has no live "game is running" detector; the services' own session state is the gate.
@@ -35,15 +35,26 @@ against synthetic fixtures or controlled processes is described that way.
 
 ## Native runtime and rendering
 
-- The native Linux target is implemented for Xenoblade 2 and Xenoblade 3. Both targets share the
-  runtime; a windowed retail run is the remaining visual check for each title.
+- The native Linux target is implemented for Xenoblade 2, Xenoblade 3 and Xenoblade 1 Definitive
+  Edition. All three share the runtime; a windowed retail run is the remaining visual check for
+  each title.
+- Xenoblade 1 Definitive Edition has no `.ard` shader archive. Setup inventories the `.wishp`
+  shader packs (and an `NDSR` `.pck` when present), translates the blocks the cache misses, and
+  runs the bounded headless discovery for blocks that exist only at runtime. The per-model and
+  per-map carriers can be added with `XC2_XB1_FULL_SHADER_CENSUS=1`, but they repeat the global
+  set and make the first scan take minutes. A new scene can still compile shaders on demand. Its
+  `main` image is the only module that differs from the Xenoblade 2 3.0.1 dump, and it installs no
+  title-specific scene hooks yet.
 - The native executable is a monolithic ELF built by `runtime-native/targets/<title>/native/` from
   the player's lifted C++. The build scripts and the `runtime-native` source closure they need are
   bundled in the AppImage, so a package install can link without a source checkout (see below).
 - Shader coverage depends on the selected title's shader cache. Runtime-generated blocks are
   translated on demand; the static census does not contain every block a retail run can produce.
-- `[nvn] front_face_mode` has a runtime default of `1`. Both title launch plans and the shader
+- `[nvn] front_face_mode` has a runtime default of `1`. Every title launch plan and the shader
   prefill explicitly export `NXRT_NVN_FRONT_FACE_MODE=2` (no flip). Do not confuse the two values.
+- Xenoblade 3 caps its fixed internal scene at 1920x1080. Higher render-quality presets may
+  therefore share the same internal resolution, even at a higher output resolution. The cap
+  preserves the title's reconstruction pipeline.
 - Rendering behaviour can differ by GPU and driver; no universal rendering claim is made.
 - Native on-demand shader translation is verified for the native ELF path. Under Proton the game is
   a Windows PE and the installed harness is a Linux ELF, so the Proton plan disables on-demand
@@ -88,8 +99,8 @@ against synthetic fixtures or controlled processes is described that way.
   refused while a game is running. Downloads can be cancelled between stages; cancellation may
   wait for the current download to finish because the HTTP client has no per-byte callback.
 - The in-game effect of the UNBURGER translation requires a retail run. Archive structure, IPS
-  compatibility, Build ID matching and transactional installation are covered for Xenoblade 2 and
-  Xenoblade 3.
+  compatibility, Build ID matching and transactional installation are covered for Xenoblade 2,
+  Xenoblade 3 and Xenoblade 1 Definitive Edition.
 
 ## Diagnostics, configuration and packaging
 

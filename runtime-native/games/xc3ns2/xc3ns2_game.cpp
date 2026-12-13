@@ -308,6 +308,21 @@ void install_render_hooks(uint64_t base, const play::DisplaySettings&, int, int)
     if (quality->share < 0.5)
         NXLOG_W(kTag, "render_quality=%s (%.0f%%) clamped to 50%% (%ux%u) because XC3's DLSS network requires >= 0.5x input",
                 quality->key, quality->share * 100.0, scene.width, scene.height);
+    // The title's scene and reconstruction stop at 1920x1080. A share above that is not
+    // silently rescaled into a larger buffer: report the selection the title cannot honour so
+    // the setting is not mistaken for a higher-resolution render.
+    {
+        const double share = std::max(quality->share, 0.5);
+        const int requested_w = fixed_render_dimension(static_cast<int>(out.width), share);
+        const int requested_h = fixed_render_dimension(static_cast<int>(out.height), share);
+        if (requested_w > 0 && requested_h > 0 &&
+            (requested_w != static_cast<int>(scene.width) || requested_h != static_cast<int>(scene.height))) {
+            NXLOG_W(kTag, "render_quality=%s requests %dx%d at a %ux%u output, but XC3's scene tops out at %dx%d; "
+                          "rendering %ux%u. The fixed presets above the title's limit therefore share this scene size.",
+                    quality->key, requested_w, requested_h, out.width, out.height,
+                    kXc3SceneMaxWidth, kXc3SceneMaxHeight, scene.width, scene.height);
+        }
+    }
     if (!install_scene_hooks(base, scene)) return;
     // The shared renderer reads this once, before the first scene texture: leave a scene target of
     // exactly this size at 1x and do not derive the size from the share a second time.

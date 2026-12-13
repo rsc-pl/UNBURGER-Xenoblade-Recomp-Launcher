@@ -31,6 +31,7 @@ pub mod patch;
 pub mod profile;
 pub mod session;
 pub mod update;
+pub mod xb1;
 pub mod xb3;
 pub mod xb3_nso;
 
@@ -54,6 +55,20 @@ pub use session::{
 pub use update::{
     compare_versions, plan_maintenance, ContentDiff, InstalledUpdateFacts, IpsIdentity,
     MaintenanceNeeds, UpdateAvailability, UpdateCheck, UpdatePlan, UpdatePolicy, UpdateTitle,
+};
+pub use xb1::{
+    classify_asset as classify_xb1_asset, default_manifest as xb1_default_manifest,
+    inspect_archive as inspect_xb1_archive, install_archive as install_xb1_archive,
+    is_switch2_translation as is_xb1_switch2_translation, read_manifest as read_xb1_manifest,
+    select_compatible_release as select_xb1_release, set_enabled as set_xb1_enabled,
+    uninstall as uninstall_xb1, validate as validate_xb1, write_manifest as write_xb1_manifest,
+    xb1_build_id_matches, Xb1CandidateProbe, Xb1InstallOutcome, Xb1Paths, Xb1Provider,
+    Xb1SelectedPackage, Xb1SelectedRelease, Xb1SelectionError, Xb1TranslationChoice,
+    Xb1ValidatedPackage, Xb1ValidationReport, MOD_DIR_NAME as XB1_MOD_DIR_NAME,
+    RELEASES_API as XB1_RELEASES_API, RELEASE_020_ASSET, RELEASE_020_BDAT_FILES, RELEASE_020_BYTES,
+    RELEASE_020_SHA256, RELEASE_020_TAG, RELEASE_020_VERSION, REPO as XB1_REPO,
+    REPO_URL as XB1_REPO_URL, REQUIRED_LANGUAGE as XB1_REQUIRED_LANGUAGE,
+    TARGET_BUILD_ID_40 as XB1_TARGET_BUILD_ID_40, TARGET_GAME_VERSION as XB1_TARGET_GAME_VERSION,
 };
 pub use xb3::{
     classify_asset as classify_xb3_asset, inspect_archive as inspect_xb3_archive,

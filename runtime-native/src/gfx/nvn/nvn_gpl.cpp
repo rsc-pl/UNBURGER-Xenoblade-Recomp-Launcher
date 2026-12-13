@@ -1150,7 +1150,9 @@ std::string hex16(uint64_t h) {
 // ---- the pipeline key file (nvn_prewarm.cpp's record format, codec in nvn_keyfile.h) ------------------------------------------
 // Setup never draws, so the only static source of the raster states and program pairs the game has actually used is the key file
 // Play appends to. Shader preparation builds the shader parts of those exact program/flag combinations; it never cross-products
-// every program with every raster state, which would be thousands of parts no draw asked for.
+// every program with every raster state, which would be thousands of parts no draw asked for. A title without an archive program
+// list (Xenoblade 1 Definitive Edition translates blocks on demand) has no `programs.bin`; there the key file's recorded pairs are
+// the whole program list, which is why this file is read before the list is opened.
 constexpr size_t kKeyRestBytes = keyfile::kRestBytes;
 constexpr size_t kKeyPolyOff = keyfile::kPolyOff;
 constexpr size_t kKeyClampOff = keyfile::kClampOff;
@@ -1170,6 +1172,7 @@ struct KeyFileParts {
     std::vector<RasterKey> rasters;                             // every raster state a recorded draw used
     std::map<ProgKey, std::vector<RasterKey>> by_program;       // the states each recorded program was drawn with
     std::vector<KeyRec> whole;                                  // xfb or no fragment stage: the part scheme cannot express these
+    std::vector<KeyRec> compute;                                // compute records: one pipeline per record
 };
 
 bool same_raster(const RasterKey& a, const RasterKey& b) { return a.poly == b.poly && a.clamp == b.clamp && a.neg == b.neg; }
@@ -1199,6 +1202,10 @@ void read_key_file_parts(const std::string& path, KeyFileParts* out) {
     while (out->records < kKeyMaxRecords && f.read(reinterpret_cast<char*>(&rec), sizeof rec)) {
         ++out->records;
         if (!rec.h[0]) continue;                                   // nothing to build
+        if (keyfile::is_compute_record(rec)) {
+            out->compute.push_back(rec);
+            continue;
+        }
         keyfile::normalise_xfb(rec);                                // the key the draw asks for, not the record's bound fragment shader
         if (rec.rest[kKeyXfbOff] || rec.rest[kKeyPatchOff] || !rec.h[1]) {
             // Stream-out and no-fragment keys cannot be linked from parts (the part scheme needs a vertex and a fragment
@@ -1222,6 +1229,16 @@ void read_key_file_parts(const std::string& path, KeyFileParts* out) {
     // same normalised record), so sort and dedupe the whole-only set before it is counted or hashed.
     std::sort(out->whole.begin(), out->whole.end(), keyfile::record_less);
     out->whole.erase(std::unique(out->whole.begin(), out->whole.end(), keyfile::record_equal), out->whole.end());
+    // Compute records keep their first-use order: a cap then prepares the earliest dispatched pipelines, and the order is
+    // already deterministic in the file. Dedupe without sorting.
+    {
+        std::set<uint64_t> seen;
+        std::vector<KeyRec> unique;
+        unique.reserve(out->compute.size());
+        for (const KeyRec& k : out->compute)
+            if (seen.insert(keyfile::digest(k)).second) unique.push_back(k);
+        out->compute.swap(unique);
+    }
     // The digest names the exact build set, not the file bytes: Play appending a key whose program and flags are already covered
     // must not invalidate a finished preparation (which would cost another full pass for nothing).
     uint64_t& d = out->digest;
@@ -1243,8 +1260,14 @@ void read_key_file_parts(const std::string& path, KeyFileParts* out) {
         key_digest_mix(&d, k.uint_samplers);
         for (size_t i = 0; i < kKeyRestBytes; ++i) key_digest_mix(&d, k.rest[i]);
     }
-    NXLOG_I(kTag, "key file %s: %zu record(s), %zu program(s), %zu raster state(s), %zu whole-only record(s) (stream-out or no fragment stage)",
-            path.c_str(), out->records, out->by_program.size(), out->rasters.size(), out->whole.size());
+    // A compute record is its own build unit; a new one must invalidate the marker too.
+    for (const KeyRec& k : out->compute) {
+        for (uint64_t h : k.h) key_digest_mix(&d, h);
+        key_digest_mix(&d, k.uint_samplers);
+        for (size_t i = 0; i < kKeyRestBytes; ++i) key_digest_mix(&d, k.rest[i]);
+    }
+    NXLOG_I(kTag, "key file %s: %zu record(s), %zu program(s), %zu raster state(s), %zu whole-only record(s) (stream-out or no fragment stage), %zu compute record(s)",
+            path.c_str(), out->records, out->by_program.size(), out->rasters.size(), out->whole.size(), out->compute.size());
 }
 
 // Boot-time seeding of the live raster set from the same file. Play runs from the key file's own directory, so the configured relative
@@ -1265,17 +1288,17 @@ void seed_key_file_rasters(std::vector<RasterKey>* out) {
 
 // The state file next to the program list: which GPU and driver the preparation ran on, which key-file build set it covered, and whether it
 // finished. The key changes with the GPU, the driver version, the pipeline cache UUID (a driver update changes it), the version of the build
-// scheme in this file, and the key file's build set (a new area's program/state pair, or a whole-only record, invalidates a finished
-// preparation). Scheme 4 added the whole-only pass (stream-out and no-fragment records, below).
-constexpr int kPrepareScheme = 4;
+// scheme in this file, and the key file's build set (a new area's program/state pair, a whole-only record or a compute record invalidates a
+// finished preparation). Scheme 5 added the compute pass (the menu and post-process compute pipelines, below).
+constexpr int kPrepareScheme = 5;
 std::string prepare_key(uint64_t programs, const KeyFileParts& keys, size_t rasters) {
     const VkPhysicalDeviceProperties& p = device().properties();
     char uuid[40];
     for (int i = 0; i < 16; ++i) std::snprintf(uuid + 2 * i, 3, "%02x", p.pipelineCacheUUID[i]);
     char b[640];
-    std::snprintf(b, sizeof b, "scheme=%d programs=%llu rasters=%zu keys=%016llx keyrecords=%zu whole=%zu gpu=%s driver=%u api=%u cache=%s salt=%s", kPrepareScheme,
-                  static_cast<unsigned long long>(programs), rasters, static_cast<unsigned long long>(keys.digest), keys.records, keys.whole.size(), p.deviceName,
-                  p.driverVersion, p.apiVersion, uuid, config_get_str("nvn", "spirv_salt", "").c_str());
+    std::snprintf(b, sizeof b, "scheme=%d programs=%llu rasters=%zu keys=%016llx keyrecords=%zu whole=%zu compute=%zu gpu=%s driver=%u api=%u cache=%s salt=%s", kPrepareScheme,
+                  static_cast<unsigned long long>(programs), rasters, static_cast<unsigned long long>(keys.digest), keys.records, keys.whole.size(),
+                  keys.compute.size(), p.deviceName, p.driverVersion, p.apiVersion, uuid, config_get_str("nvn", "spirv_salt", "").c_str());
     return b;
 }
 
@@ -1300,7 +1323,14 @@ struct WholePass {
     uint64_t total = 0, prepared = 0, missing = 0, failed = 0;
 };
 
-void write_prepare_state(const std::string& path, const std::string& key, const PrepareResult& r, const WholePass& w) {
+// The compute pass: one whole pipeline per record (there is no part split). `missing` covers records with no translated
+// compute shader and records `prepare_compute_max` left unbuilt, so the marker never claims more than it attempted.
+struct ComputePass {
+    bool active = false;
+    uint64_t total = 0, prepared = 0, missing = 0, failed = 0;
+};
+
+void write_prepare_state(const std::string& path, const std::string& key, const PrepareResult& r, const WholePass& w, const ComputePass& c) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return;
     const char nl = 10;
@@ -1309,6 +1339,10 @@ void write_prepare_state(const std::string& path, const std::string& key, const 
     if (w.active) {
         f << "whole: " << w.total << nl << "whole_prepared: " << w.prepared << nl << "whole_missing: " << w.missing << nl
           << "whole_failed: " << w.failed << nl;
+    }
+    if (c.active) {
+        f << "compute: " << c.total << nl << "compute_prepared: " << c.prepared << nl << "compute_missing: " << c.missing << nl
+          << "compute_failed: " << c.failed << nl;
     }
 }
 
@@ -1320,11 +1354,10 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
     if (!shader_cache().is_open()) { r.error = "no shader cache is open"; return false; }
     std::string file = o.programs_file;
     if (file.empty()) file = (std::filesystem::path(shader_cache().dir()).parent_path() / "programs.bin").string();
-    std::vector<ProgHashes> progs;
-    if (!read_programs_file(file, &progs, &r.error)) return false;
     const std::string state_path = (std::filesystem::path(file).parent_path() / "prepare.state").string();
     // The key file Play appends to names the raster states and the runtime-only programs the static list cannot know. It is optional:
-    // a fresh install has none, and preparation then keeps the plain one-raster-state set (`programs.bin` x two parts).
+    // a fresh install has none, and preparation then keeps the plain one-raster-state set (`programs.bin` x two parts). It is read
+    // first because a title without a static program list uses its recorded pairs as the whole list.
     KeyFileParts keys;
     {
         const std::string configured = config_get_str("nvn", "pipeline_keys", "pipeline_keys.bin");
@@ -1339,6 +1372,15 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
             read_key_file_parts(kpath.string(), &keys);
         }
     }
+    std::vector<ProgHashes> progs;
+    std::error_code program_ec;
+    if (std::filesystem::is_regular_file(file, program_ec)) {
+        if (!read_programs_file(file, &progs, &r.error)) return false;
+    } else {
+        // No static program list: the recorded pipeline keys are the list (Xenoblade 1 Definitive Edition). An install that has
+        // never played has no keys either, and then there is nothing to prepare.
+        NXLOG_I(kTag, "prepare: no program list at %s; the recorded pipeline keys name the programs", file.c_str());
+    }
     // The programs of the key file join the static list. Only a pair with a vertex and a fragment stage is useful (the pre part needs
     // both), and a program already present is not added twice. No cross product: the states are looked up per program below.
     {
@@ -1350,6 +1392,10 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
             if (!known.insert(prog).second) continue;
             progs.push_back(ProgHashes{prog[0], prog[1], prog[2]});
         }
+    }
+    if (progs.empty() && keys.whole.empty() && keys.compute.empty()) {
+        r.error = "neither the program list nor the pipeline key file names anything to prepare";
+        return false;
     }
     r.programs = progs.size();
     g_prep_fast.store(0);
@@ -1379,13 +1425,20 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
     const int64_t whole_cap = std::clamp<int64_t>(config_get_int("nvn", "prepare_whole_max", 1024), 0, 400000);
     whole.active = keys.read && !keys.whole.empty() && g_prepare_cache.load() && whole_cap > 0;
     const size_t whole_planned = whole.active ? std::min(whole.total, static_cast<size_t>(whole_cap)) : 0;
+    // The compute pass, same persistence rule. Its records are the menu and post-process compute shaders a Play session
+    // dispatched; one whole pipeline each. The cap keeps a first preparation bounded; the rest stays for Play's prewarm.
+    ComputePass compute;
+    compute.total = keys.compute.size();
+    const int64_t compute_cap = std::clamp<int64_t>(config_get_int("nvn", "prepare_compute_max", 32), 0, 400000);
+    compute.active = keys.read && !keys.compute.empty() && g_prepare_cache.load() && compute_cap > 0;
+    const size_t compute_planned = compute.active ? std::min(compute.total, static_cast<size_t>(compute_cap)) : 0;
     // The on-screen preparation indicator counts prepared build units, not VkPipeline objects: one
     // per program in the parts pass (its whole part set: pre parts at each recorded raster plus its
-    // fragment part) plus one per whole-only record. It is not a count of translated shaders (the
-    // harness `scan:` progress), of linked libraries (Setup's `native compile`), or of Play's
-    // background optimisations (`gpl_upgrade`), and it makes no claim that a handle survives: every
-    // object here is created and destroyed, only the driver's cache blob remains.
-    const uint64_t progress_total = r.programs + whole_planned;
+    // fragment part), one per whole-only record and one per compute record. It is not a count of
+    // translated shaders (the harness `scan:` progress), of linked libraries (Setup's `native
+    // compile`), or of Play's background optimisations (`gpl_upgrade`), and it makes no claim that a
+    // handle survives: every object here is created and destroyed, only the driver's cache blob remains.
+    const uint64_t progress_total = r.programs + whole_planned + compute_planned;
     const std::string key = prepare_key(r.programs, keys, keys.rasters.empty() ? 1 : keys.rasters.size() + 1);
     if (o.only_if_needed && !o.force && prepare_state_ready(state_path, key)) {
         r.already_ready = true;
@@ -1561,15 +1614,74 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
                 static_cast<unsigned long long>(whole.prepared), total, static_cast<unsigned long long>(whole.failed),
                 static_cast<unsigned long long>(no_stub.load()), whole.total - total, ms_since(tw));
     }
+    // ---- compute records -----------------------------------------------------------------------
+    // A compute pipeline is one whole create from one shader, with no part split. Building it here puts the compiled blob
+    // in the persisted pipeline cache, so the first dispatch of the next Play does not compile it on the render thread.
+    uint64_t compute_attempted = 0;
+    if (compute.active && !cancel.load()) {
+        const auto tc = Clock::now();
+        const size_t total = compute_planned;
+        std::atomic<uint64_t> ok{0}, bad{0}, no_stub{0}, attempted{0};
+        constexpr size_t kC = 8;                      // large SPIR-V modules: keep peak module and driver memory bounded
+        for (size_t base = 0; base < total && !cancel.load(); base += kC) {
+            const size_t end = std::min(total, base + kC);
+            std::atomic<size_t> next{base};
+            std::vector<const ShaderInfo*> used;
+            std::mutex used_mu;
+            auto work = [&] {
+                set_compile_thread_priority(false);
+                std::vector<const ShaderInfo*> mine;
+                for (;;) {
+                    if (cancel.load()) break;
+                    const size_t i = next.fetch_add(1);
+                    if (i >= end) break;
+                    attempted.fetch_add(1);
+                    const ShaderInfo* cs = nullptr;
+                    const ProgLayout* pl = nullptr;
+                    if (!keyfile::compute_stub(keys.compute[i], cs, pl)) {
+                        no_stub.fetch_add(1);          // no translated compute shader for this record: an unknown pipeline
+                        continue;
+                    }
+                    mine.push_back(cs);
+                    const VkPipeline p = build_compute_pipeline(cs, *pl);
+                    if (!p) {
+                        bad.fetch_add(1);
+                        continue;
+                    }
+                    ok.fetch_add(1);
+                    vkDestroyPipeline(vkdev(), p, nullptr);
+                }
+                std::lock_guard<std::mutex> lk(used_mu);
+                used.insert(used.end(), mine.begin(), mine.end());
+            };
+            std::vector<std::thread> pool;
+            const int cthreads = std::min<int>(threads, 4);
+            for (int t = 1; t < cthreads; ++t) pool.emplace_back(work);
+            work();
+            for (auto& t : pool) t.join();
+            module_cache_clear();
+            for (const ShaderInfo* si : used) shader_cache().release_stub_spirv(si);
+            report(static_cast<uint64_t>(std::min(attempted.load(), static_cast<uint64_t>(total))));
+        }
+        compute.prepared = ok.load();
+        compute.failed = bad.load();
+        compute_attempted = std::min<uint64_t>(attempted.load(), total);
+        compute.missing = compute.total - compute.prepared - compute.failed;
+        failed.fetch_add(compute.failed);
+        NXLOG_I(kTag, "prepare: compute pipelines %llu/%zu built, %llu failed, %llu without a translated shader, %zu left to Play (prepare_compute_max) (%.0f ms)",
+                static_cast<unsigned long long>(compute.prepared), total, static_cast<unsigned long long>(compute.failed),
+                static_cast<unsigned long long>(no_stub.load()), compute.total - total, ms_since(tc));
+    }
     g_discard.store(false);
     if (g_prepare_cache.load() && !cancel.load()) pipeline_cache_save();
-    if (o.progress) o.progress(done.load() + whole_attempted, progress_total);
+    if (o.progress) o.progress(done.load() + whole_attempted + compute_attempted, progress_total);
     r.fast_parts = g_prep_fast.load();
     r.prepared = prepared.load(); r.missing_shaders = missing.load(); r.failed = failed.load(); r.parts = parts.load();
+    r.compute = compute.total; r.compute_prepared = compute.prepared; r.compute_missing = compute.missing; r.compute_failed = compute.failed;
     r.cancelled = cancel.load();
     r.seconds = ms_since(t0) / 1000.0;
-    if (!r.cancelled && r.failed == 0) write_prepare_state(state_path, key, r, whole);
-    else if (r.cancelled) write_prepare_state(state_path, key, r, whole);
+    if (!r.cancelled && r.failed == 0) write_prepare_state(state_path, key, r, whole, compute);
+    else if (r.cancelled) write_prepare_state(state_path, key, r, whole, compute);
     return true;
 }
 

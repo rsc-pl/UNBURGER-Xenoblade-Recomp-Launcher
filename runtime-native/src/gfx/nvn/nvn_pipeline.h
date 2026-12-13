@@ -157,7 +157,12 @@ void pipeline_cache_flush();
 struct PipeUpgrade;
 void prewarm_init();                                                      // loads the key file, queues its keys, starts the cache saver (idempotent)
 void prewarm_record(const GraphicsKey& key);                              // a draw used this key (built, linked or waiting for its parts)
+void prewarm_record_compute(const ShaderInfo* cs);                        // a dispatch used this compute shader: record it for the next run
+void prewarm_compute_program(const ShaderInfo* cs);                       // a compute shader was set: build its pipeline ahead of the first dispatch
 size_t prewarm_program(const ShaderInfo* const stages[6]);                // a program got its shaders: its recorded pipelines go first in line (how many)
+// True with *out: the compute pipeline was built ahead and uses `live_layout`. False: build it here (no record, a build in progress was
+// claimed, or the ahead build used another layout). A build already under way is waited for, so the first dispatch never races it.
+bool prewarm_take_compute(const ShaderInfo* cs, VkPipelineLayout live_layout, VkPipeline* out);
 // True with *out: the pipeline was built ahead. False: build it here, except that when a background build of it is under way and can_link()
 // says the draw can link it from parts now, *later gets the whole pipeline that will replace the linked one (link with no upgrade of its own).
 bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<bool()>& can_link, std::shared_ptr<PipeUpgrade>* later);
@@ -171,10 +176,16 @@ struct PrewarmStats {
     // names a shader the translated cache has no .spv for (an unknown pipeline the draw discovers at first use), which
     // is not a failed build.
     uint64_t built_warm = 0, built_compiled = 0, missing = 0;
+    // Compute pipelines share the queue and workers; these split them out for the log and the tests.
+    uint64_t compute_recorded = 0, compute_queued = 0, compute_built = 0, compute_taken = 0, compute_waited = 0, compute_claimed = 0;
+    uint64_t compute_failed = 0, compute_missing = 0;
+    double compute_wait_ms = 0;
     double wait_ms = 0;
 };
 PrewarmStats prewarm_stats();
 VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout);
+// The creation alone: no lookup, no bookkeeping; the compute prewarm workers, the shader preparation and the dispatch all use it.
+VkPipeline build_compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout);
 VkShaderModule shader_module(const ShaderInfo* s);
 // [nvn] spv_hot (ShaderCache::hot_poll): the shader's SPIR-V words were replaced in place. Drops the modules made from the old words and every
 // pipeline that used it, so the next draw builds them from the new ones; the program layouts stay (the interface did not change). Waits for the
@@ -256,8 +267,9 @@ GplStats gpl_stats();
 void set_compile_thread_priority(bool background = true);                                  // [nvn] compile_priority for the threads that build pipelines in the background
 
 // ---- shader preparation (nvn_gpl.cpp, S24) ---------------------------------------------------------------------------------
-// Compiles the shader parts of every program in a list (setup writes it from the player's own game files: <shader cache>/../programs.bin)
-// before the game runs, so the driver has them in its cache and the game's own requests are fast. The parts are thrown away as soon as they exist.
+// Compiles the shader parts of every program in a list before the game runs, so the driver has them in its cache and the game's own requests are fast.
+// The list is the setup tool's `programs.bin`; a title that translates blocks on demand has none, and its recorded pipeline keys are the list
+// (nvn_gpl.cpp reads the key file first). The parts are thrown away as soon as they exist.
 using PrepareOptions = nxrt::nvn::ShaderPrepareOptions;
 using PrepareResult = nxrt::nvn::ShaderPrepareResult;
 bool gpl_prepare(const PrepareOptions& o, PrepareResult* r);       // false: nothing could be done (see r->error)

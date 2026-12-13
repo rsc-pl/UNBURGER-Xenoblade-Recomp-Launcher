@@ -1,0 +1,7 @@
+# Xenoblade 1 Definitive Edition (Switch 2 Edition) main: intentionally empty.
+#
+# The title's own main image is the only module that differs from the XC2 3.0.1 set. No address in
+# it has been verified as an entry, a frame boundary or a scene site, so the lift of main is a pure
+# translation with no host callout. No scene hook is required for the baseline boot; an optional
+# one may be added only after a trace confirms the address in this Build ID. An address copied from
+# another title's main points at unrelated code and is never transplanted.

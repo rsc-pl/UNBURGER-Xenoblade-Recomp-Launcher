@@ -12,6 +12,11 @@
 //    A draw finds its pipeline by content (shader hashes and key bytes): it takes the finished one, links one from the parts while the whole
 //    one is still being built (the whole one then replaces it), or builds it itself.
 //
+//  * Compute. A compute dispatch is one whole pipeline from one shader and has no parts. A compute record names that shader; the same workers
+//    build it whole, ahead of the graphics keys at boot (a menu dispatch cannot run without it), and a compute shader set during the run is
+//    promoted to the front immediately. The first dispatch takes the finished pipeline, or waits for the one being built; it never dispatches
+//    without one and never drops the dispatch. Every compute pipeline a dispatch creates is recorded for the next run.
+//
 // The VkPipelineCache is also written to disk here: a background thread saves it while new pipelines appear, because a window that is
 // closed ends the process without running the shutdown path. The same thread logs a summary line every 30 s.
 #include <algorithm>
@@ -62,9 +67,12 @@ inline bool rec_of(const GraphicsKey& key, Rec* r) { return keyfile::record_of(k
 struct Job {
     Rec rec;
     uint64_t digest = 0;
+    uint64_t code_hash = 0;                 // compute records: the compute shader's code hash (the session map's key)
+    bool compute = false;                   // a compute pipeline, not a graphics key
     int state = 0;                          // 0 queued, 1 building, 2 done, 3 taken over by a draw (the worker skips it)
     bool in_queue = false, promoted = false;
     VkPipeline pipe = VK_NULL_HANDLE;
+    VkPipelineLayout compute_layout = VK_NULL_HANDLE;   // the layout the ahead build used (a dispatch takes it only when it matches)
     std::shared_ptr<PipeUpgrade> up;        // a draw linked the key from parts meanwhile: the whole pipeline goes here and replaces that one
 };
 
@@ -76,6 +84,8 @@ std::vector<Rec> g_recs;
 std::vector<std::shared_ptr<Job>> g_rec_jobs;                // by index in g_recs (null: recorded this session, built at its draw)
 // Programs of one stage each (Pokopia binds a vertex program and a fragment program separately): a record is found by any of its stages.
 std::unordered_multimap<uint64_t, size_t> g_by_any;          // any stage's hash -> index in g_recs
+std::unordered_multimap<uint64_t, size_t> g_by_compute;      // compute code hash -> index in g_recs
+std::unordered_map<uint64_t, std::shared_ptr<Job>> g_compute_session;   // compute shaders set this run, not yet recorded in the file
 std::unordered_set<uint64_t> g_digests;                      // recorded keys
 std::deque<std::shared_ptr<Job>> g_queue;                    // a job can sit in it twice (moved ahead): the second visit skips it
 std::unordered_map<uint64_t, std::vector<std::shared_ptr<Job>>> g_jobs;   // by digest; a job leaves when a draw takes it or takes it over
@@ -89,6 +99,7 @@ uint64_t parse_hash(const std::string& hex) {
 
 // The parts of a record, for the pipeline-library threads.
 void queue_parts(const Rec& r, bool front) {
+    if (keyfile::is_compute_record(r)) return;   // a compute pipeline has no graphics parts
     gpl_prebuild([r](GraphicsKey& k, const ProgLayout*& pl) { return stub_key(r, k, pl); }, front);
 }
 
@@ -98,6 +109,12 @@ void erase_job_locked(const std::shared_ptr<Job>& j) {
     auto& vec = it->second;
     vec.erase(std::remove(vec.begin(), vec.end(), j), vec.end());
     if (vec.empty()) g_jobs.erase(it);
+}
+
+void erase_compute_locked(const std::shared_ptr<Job>& j) {
+    auto it = g_compute_session.find(j->code_hash);
+    if (it != g_compute_session.end() && it->second == j) g_compute_session.erase(it);
+    erase_job_locked(j);
 }
 
 void load_file() {
@@ -117,6 +134,12 @@ void load_file() {
     }
     Rec r;
     while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
+        if (keyfile::is_compute_record(r)) {
+            if (!g_digests.insert(digest_of(r)).second) continue;
+            g_by_compute.emplace(r.h[0], g_recs.size());
+            g_recs.push_back(r);
+            continue;
+        }
         normalise_xfb(r);
         if (!g_digests.insert(digest_of(r)).second) continue;
         for (uint64_t h : r.h)
@@ -162,11 +185,21 @@ void worker_main() {
         double build_ms = 0;
         {
             NXFT("prewarm.build");
-            GraphicsKey k;
-            const ProgLayout* pl = nullptr;
             const auto t0 = std::chrono::steady_clock::now();
-            have_stub = stub_key(j->rec, k, pl);
-            if (have_stub) p = build_graphics_pipeline(k, *pl);
+            if (j->compute) {
+                const ShaderInfo* cs = nullptr;
+                const ProgLayout* pl = nullptr;
+                have_stub = keyfile::compute_stub(j->rec, cs, pl);
+                if (have_stub) {
+                    j->compute_layout = pl->layout;
+                    p = build_compute_pipeline(cs, *pl);
+                }
+            } else {
+                GraphicsKey k;
+                const ProgLayout* pl = nullptr;
+                have_stub = stub_key(j->rec, k, pl);
+                if (have_stub) p = build_graphics_pipeline(k, *pl);
+            }
             build_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         }
         {
@@ -174,6 +207,7 @@ void worker_main() {
             j->state = 2;
             if (p) {
                 ++g_stats.built;
+                if (j->compute) ++g_stats.compute_built;
                 // A create this fast did not compile anything: the driver already had the blob from its on-disk
                 // VkPipelineCache. A slow one is the shader compile the prewarm exists to move off the frame.
                 if (build_ms < keyfile::kDriverCacheHitMs) ++g_stats.built_warm;
@@ -182,8 +216,10 @@ void worker_main() {
                 // The record names a shader the translated cache has no .spv for: an unknown pipeline, not a build
                 // failure. The draw discovers it at first use (and Play appends the record it actually asks for).
                 ++g_stats.missing;
+                if (j->compute) ++g_stats.compute_missing;
             } else {
                 ++g_stats.failed;
+                if (j->compute) ++g_stats.compute_failed;
             }
             if (j->up) {                       // a draw linked it meanwhile: this one replaces the linked one (gpl_take_upgrade)
                 j->up->pipe = p;
@@ -285,25 +321,34 @@ void prewarm_init() {
         // [nvn] prewarm_boot = false: a key waits until the game sets one of its shaders (the old behaviour)
         const bool boot = config_get_bool("nvn", "prewarm_boot", true);
         g_rec_jobs.resize(g_recs.size());
+        size_t compute_recs = 0;
         for (size_t i = 0; i < g_recs.size(); ++i) {
             auto j = std::make_shared<Job>();
             j->rec = g_recs[i];
             j->digest = digest_of(j->rec);
+            j->compute = keyfile::is_compute_record(j->rec);
+            j->code_hash = j->compute ? j->rec.h[0] : 0;
+            if (j->compute) ++compute_recs;
             g_rec_jobs[i] = j;
             g_jobs[j->digest].push_back(j);
             if (boot) {
                 j->in_queue = true;
                 g_queue.push_back(j);
-                parts.push_back(j->rec);
+                if (j->compute) ++g_stats.compute_queued;
+                else parts.push_back(j->rec);
             }
         }
         g_stats.queued = boot ? g_recs.size() : 0;
+        // Compute pipelines are the expensive ones (one shader, one whole create) and a menu dispatch cannot proceed without
+        // one, so the recorded compute keys go before the graphics keys at boot. Their file order is otherwise first use.
+        if (boot)
+            std::stable_partition(g_queue.begin(), g_queue.end(), [](const std::shared_ptr<Job>& j) { return j->compute; });
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
         const int64_t want = config_get_int("nvn", "prewarm_threads", std::clamp<int64_t>(hw / 6, 1, 4));
         for (int64_t i = 0; i < want; ++i) g_workers.emplace_back(worker_main);
         g_saver = std::thread(saver_main);
-        NXLOG_I(kTag, "prewarm: %zu recorded pipelines from %s, %zu worker threads; %s", g_recs.size(), g_path.c_str(), g_workers.size(),
-                boot ? "all queued from boot, in the order they were first used" : "each queued when the game sets one of its shaders ([nvn] prewarm_boot is false)");
+        NXLOG_I(kTag, "prewarm: %zu recorded pipelines from %s (%zu compute), %zu worker threads; %s", g_recs.size(), g_path.c_str(), compute_recs,
+                g_workers.size(), boot ? "all queued from boot, the recorded compute keys first, the rest in the order they were first used" : "each queued when the game sets one of its shaders ([nvn] prewarm_boot is false)");
     }
     for (const Rec& r : parts) queue_parts(r, false);           // outside g_mu: the pipeline-library side takes its own lock
 }
@@ -318,6 +363,125 @@ void prewarm_record(const GraphicsKey& key) {
     g_rec_jobs.push_back(nullptr);                              // built or linked at its draw this session
     ++g_stats.recorded;
     append_record(r);
+}
+
+void prewarm_record_compute(const ShaderInfo* cs) {
+    Rec r;
+    if (!keyfile::record_of_compute(cs, &r)) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_enabled) return;
+    if (g_recs.size() >= kMaxRecords || !g_digests.insert(digest_of(r)).second) return;
+    g_recs.push_back(r);
+    g_rec_jobs.push_back(nullptr);                              // built at its first dispatch this session
+    ++g_stats.recorded;
+    ++g_stats.compute_recorded;
+    append_record(r);
+    NXLOG_I(kTag, "compute %s: recorded for the next run", cs->hash.c_str());
+}
+
+// A compute shader was set (nvnProgramSetShaders): build its pipeline on a worker now, ahead of the first dispatch. A recorded
+// compute key that is still queued is moved to the front instead. The dispatch takes the finished pipeline; nothing is dropped.
+void prewarm_compute_program(const ShaderInfo* cs) {
+    if (!cs || cs->stage != ShaderStage::Compute) return;
+    Rec r;
+    if (!keyfile::record_of_compute(cs, &r)) return;
+    prewarm_init();
+    std::unique_lock<std::mutex> lk(g_mu);
+    if (!g_enabled || g_stop) return;
+    bool promoted = false;
+    auto range = g_by_compute.equal_range(r.h[0]);
+    for (auto it = range.first; it != range.second; ++it) {
+        const std::shared_ptr<Job>& j = g_rec_jobs[it->second];
+        if (!j || j->state != 0 || j->promoted) continue;
+        j->promoted = true;
+        if (!j->in_queue) {
+            j->in_queue = true;
+            ++g_stats.queued;
+        }
+        g_queue.push_front(j);
+        ++g_stats.promoted;
+        ++g_stats.compute_queued;
+        promoted = true;
+    }
+    if (promoted) {
+        g_cv.notify_all();
+        return;
+    }
+    const uint64_t digest = digest_of(r);
+    if (g_jobs.find(digest) != g_jobs.end()) return;   // a recorded job is queued, building or finished: the dispatch takes it
+    if (g_digests.count(digest)) return;               // recorded at a dispatch this session and already built then
+    auto it = g_compute_session.find(r.h[0]);
+    if (it != g_compute_session.end()) {
+        const std::shared_ptr<Job>& j = it->second;
+        if (j->state == 0 && !j->promoted) {
+            j->promoted = true;
+            g_queue.push_front(j);
+            g_cv.notify_all();
+        }
+        return;
+    }
+    auto j = std::make_shared<Job>();
+    j->rec = r;
+    j->digest = digest_of(r);
+    j->code_hash = r.h[0];
+    j->compute = true;
+    j->in_queue = true;
+    g_compute_session[r.h[0]] = j;
+    g_queue.push_front(j);
+    ++g_stats.queued;
+    ++g_stats.compute_queued;
+    g_cv.notify_all();
+    NXLOG_I(kTag, "compute %s: pipeline queued ahead of its first dispatch", cs->hash.c_str());
+}
+
+bool prewarm_take_compute(const ShaderInfo* cs, VkPipelineLayout live_layout, VkPipeline* out) {
+    Rec want;
+    if (!keyfile::record_of_compute(cs, &want)) return false;
+    std::unique_lock<std::mutex> lk(g_mu);
+    if (!g_enabled) return false;
+    std::shared_ptr<Job> j;
+    auto sit = g_compute_session.find(want.h[0]);
+    if (sit != g_compute_session.end()) j = sit->second;
+    if (!j) {
+        auto it = g_jobs.find(digest_of(want));
+        if (it == g_jobs.end()) return false;
+        for (const auto& e : it->second)
+            if (std::memcmp(&e->rec, &want, sizeof want) == 0) { j = e; break; }
+    }
+    if (!j) return false;
+    for (;;) {
+        if (j->state == 2) {
+            erase_compute_locked(j);
+            if (!j->pipe || j->compute_layout != live_layout) {
+                if (j->pipe) vkDestroyPipeline(vkdev(), j->pipe, nullptr);   // never handed out: another layout than this dispatch needs
+                return false;
+            }
+            *out = j->pipe;
+            j->pipe = VK_NULL_HANDLE;
+            ++g_stats.taken;
+            ++g_stats.compute_taken;
+            return true;
+        }
+        if (j->state == 3) return false;
+        if (j->state == 0) {                                     // still queued: build it here instead of waiting behind others
+            j->state = 3;
+            erase_compute_locked(j);
+            ++g_stats.claimed;
+            ++g_stats.compute_claimed;
+            return false;
+        }
+        const auto t0 = std::chrono::steady_clock::now();        // being built: wait for it (never dispatch before the pipeline exists)
+        {
+            NXFT("prewarm.wait.compute");
+            g_cv.wait(lk, [&] { return j->state == 2 || g_stop; });
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        g_stats.wait_ms += ms;
+        g_stats.compute_wait_ms += ms;
+        ++g_stats.waited;
+        ++g_stats.compute_waited;
+        if (j->state != 2) return false;
+    }
 }
 
 size_t prewarm_program(const ShaderInfo* const stages[6]) {
@@ -433,20 +597,26 @@ void prewarm_shutdown() {
     for (auto& [h, vec] : g_jobs)
         for (auto& j : vec)
             if (j->state == 2 && j->pipe) vkDestroyPipeline(vkdev(), j->pipe, nullptr);     // built and never used
+    for (auto& [hash, j] : g_compute_session)
+        if (j->state == 2 && j->pipe) vkDestroyPipeline(vkdev(), j->pipe, nullptr);
     g_jobs.clear();
-    NXLOG_I(kTag, "prewarm: %llu recorded, %llu loaded, %llu queued, %llu built ahead (%llu warm from the driver cache, %llu compiled, %llu failed, %llu without a translated shader), "
-                  "%llu taken (%llu waited %.1f ms), %llu linked from parts while building, %llu taken over by a draw",
-            static_cast<unsigned long long>(g_stats.recorded), static_cast<unsigned long long>(g_stats.loaded), static_cast<unsigned long long>(g_stats.queued),
+    g_compute_session.clear();
+    NXLOG_I(kTag, "prewarm: %llu recorded (%llu compute), %llu loaded, %llu queued, %llu built ahead (%llu warm from the driver cache, %llu compiled, %llu failed, %llu without a translated shader), "
+                  "%llu taken (%llu waited %.1f ms), %llu compute taken (%llu waited %.1f ms), %llu linked from parts while building, %llu taken over by a draw",
+            static_cast<unsigned long long>(g_stats.recorded), static_cast<unsigned long long>(g_stats.compute_recorded),
+            static_cast<unsigned long long>(g_stats.loaded), static_cast<unsigned long long>(g_stats.queued),
             static_cast<unsigned long long>(g_stats.built), static_cast<unsigned long long>(g_stats.built_warm),
             static_cast<unsigned long long>(g_stats.built_compiled), static_cast<unsigned long long>(g_stats.failed),
             static_cast<unsigned long long>(g_stats.missing), static_cast<unsigned long long>(g_stats.taken),
-            static_cast<unsigned long long>(g_stats.waited), g_stats.wait_ms, static_cast<unsigned long long>(g_stats.linked_meanwhile),
-            static_cast<unsigned long long>(g_stats.claimed));
+            static_cast<unsigned long long>(g_stats.waited), g_stats.wait_ms,
+            static_cast<unsigned long long>(g_stats.compute_taken), static_cast<unsigned long long>(g_stats.compute_waited), g_stats.compute_wait_ms,
+            static_cast<unsigned long long>(g_stats.linked_meanwhile), static_cast<unsigned long long>(g_stats.claimed));
     g_inited = false;
     g_stats = PrewarmStats{};
     g_recs.clear();
     g_rec_jobs.clear();
     g_by_any.clear();
+    g_by_compute.clear();
     g_digests.clear();
 }
 
@@ -462,23 +632,29 @@ static std::string prewarm_report() {
     const PrewarmStats s = prewarm_stats();
     const uint64_t done = s.built + s.claimed;
     const uint64_t outstanding = s.queued > done ? s.queued - done : 0;
-    char buf[320];
+    char buf[420];
     std::snprintf(buf, sizeof buf,
-                  "pipeline prewarm: %llu queued, %llu built ahead (%llu warm, %llu compiled, %llu failed, %llu without a translated shader), %llu taken by draws, %llu built by the draw,"
+                  "pipeline prewarm: %llu queued, %llu built ahead (%llu compute; %llu warm, %llu compiled, %llu failed, %llu without a translated shader), %llu taken (%llu compute), %llu built by the draw,"
                   " %llu still outstanding%s\n",
                   static_cast<unsigned long long>(s.queued), static_cast<unsigned long long>(s.built),
-                  static_cast<unsigned long long>(s.built_warm), static_cast<unsigned long long>(s.built_compiled),
-                  static_cast<unsigned long long>(s.failed), static_cast<unsigned long long>(s.missing),
-                  static_cast<unsigned long long>(s.taken),
-                  static_cast<unsigned long long>(s.claimed), static_cast<unsigned long long>(outstanding),
+                  static_cast<unsigned long long>(s.compute_built), static_cast<unsigned long long>(s.built_warm),
+                  static_cast<unsigned long long>(s.built_compiled), static_cast<unsigned long long>(s.failed),
+                  static_cast<unsigned long long>(s.missing), static_cast<unsigned long long>(s.taken),
+                  static_cast<unsigned long long>(s.compute_taken), static_cast<unsigned long long>(s.claimed),
+                  static_cast<unsigned long long>(outstanding),
                   outstanding ? " (the workers were still building when this was written)" : "");
     return buf;
 }
 const bool prewarm_report_registered = (diag_add_report(prewarm_report), true);
 
 // The game set a program's shaders: its recorded pipelines go first in line. Programs with both a vertex and a fragment shader also get
-// their shader parts queued by the pipeline-library side when the key file has nothing for them.
+// their shader parts queued by the pipeline-library side when the key file has nothing for them. A compute program queues its one
+// pipeline so the first dispatch does not have to compile it on the render thread.
 void prewarm_program_shaders(const ShaderInfo* const stages[6]) {
+    if (stages && stages[5]) {
+        prewarm_compute_program(stages[5]);
+        return;
+    }
     gpl_program(stages, prewarm_program(stages) != 0);
 }
 

@@ -7,7 +7,8 @@
 # same tree the freshness contract and the Rust launcher resolve.
 #
 # The caller sets RT to the runtime-native directory. The caller may set NXRT_GFX_BUILD to an
-# explicit build directory; otherwise the managed per-user cache is used.
+# explicit build directory; otherwise the managed per-user cache is used. A value that names the
+# managed directory itself is still managed, so an invalid cache there can be replaced.
 #
 # The preparation is serialised by an advisory lock in the build directory. A second Setup waits
 # for the first to finish instead of racing it. The lock is released before the caller takes the
@@ -126,13 +127,22 @@ runtime_prereqs() {
 }
 
 # Remove a managed tree whose cache names a different source or generator. An explicit developer
-# directory is never deleted: report it and let the user decide.
+# directory is never deleted: report it and let the user decide. The managed directory stays
+# managed even when `NXRT_GFX_BUILD` names it: a caller that pins the default must not turn a
+# recoverable cache mismatch into a hard failure.
 runtime_reset_invalid_tree() {
-  local build="$1"
+  local build="$1" managed="" managed_abs="" build_abs=""
+  managed="$(managed_runtime_build_dir)" || managed=""
   if [[ -n "${NXRT_GFX_BUILD:-}" ]]; then
-    echo "ERROR: $build is not a usable CMake tree for $RT (wrong source directory, generator or options)" >&2
-    echo "ERROR: remove or reconfigure that explicit NXRT_GFX_BUILD directory, or unset it to use the managed cache" >&2
-    return 2
+    if [[ -n "$managed" ]]; then
+      managed_abs="$(cd "$managed" 2>/dev/null && pwd -P)" || managed_abs=""
+      build_abs="$(cd "$build" 2>/dev/null && pwd -P)" || build_abs=""
+    fi
+    if [[ -z "$managed_abs" || "$build_abs" != "$managed_abs" ]]; then
+      echo "ERROR: $build is not a usable CMake tree for $RT (wrong source directory, generator or options)" >&2
+      echo "ERROR: remove or reconfigure that explicit NXRT_GFX_BUILD directory, or unset it to use the managed cache" >&2
+      return 2
+    fi
   fi
   echo "-- runtime: replacing the managed build tree (its CMake cache no longer matches $RT)"
   # Keep the lock file so a waiting Setup still waits on the same inode.

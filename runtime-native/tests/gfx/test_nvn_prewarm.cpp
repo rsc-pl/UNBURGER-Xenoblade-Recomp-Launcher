@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -80,6 +81,15 @@ gpu::PrewarmStats since(const gpu::PrewarmStats& from) {
     d.failed -= from.failed;
     d.missing -= from.missing;
     d.wait_ms -= from.wait_ms;
+    d.compute_recorded -= from.compute_recorded;
+    d.compute_queued -= from.compute_queued;
+    d.compute_built -= from.compute_built;
+    d.compute_taken -= from.compute_taken;
+    d.compute_waited -= from.compute_waited;
+    d.compute_claimed -= from.compute_claimed;
+    d.compute_failed -= from.compute_failed;
+    d.compute_missing -= from.compute_missing;
+    d.compute_wait_ms -= from.compute_wait_ms;
     return d;
 }
 
@@ -434,6 +444,57 @@ void write_key_record(std::ofstream& f, uint64_t h0, uint64_t h1, uint64_t h2, u
     r.rest[offsetof(gpu::GraphicsKey, sdr_tone_map) - 3 * sizeof(void*)] = sdr_tone_map;
     f.write(reinterpret_cast<const char*>(&r), sizeof r);
 }
+
+// A key file with one compute record: h[0] is the compute code hash, h[2] the compute marker.
+bool write_compute_key_file(const fs::path& p, uint64_t hash) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    constexpr size_t rest_bytes = offsetof(gpu::GraphicsKey, tess) - 3 * sizeof(void*);
+    const char magic[8] = {'N', 'X', 'P', 'K', 'E', 'Y', 'S', '2'};
+    const uint32_t size = static_cast<uint32_t>(rest_bytes);
+    f.write(magic, 8);
+    const char sz[4] = {static_cast<char>(size), static_cast<char>(size >> 8), static_cast<char>(size >> 16), static_cast<char>(size >> 24)};
+    f.write(sz, 4);
+    const char zero[4] = {0, 0, 0, 0};
+    f.write(zero, 4);   // padding
+    struct Rec { uint64_t h[3]; uint64_t uint_samplers; uint8_t rest[rest_bytes]; };
+    Rec r{};
+    r.h[0] = hash;
+    r.h[2] = gpu::keyfile::kComputeKind;
+    f.write(reinterpret_cast<const char*>(&r), sizeof r);
+    return static_cast<bool>(f);
+}
+
+std::string hex16(uint64_t h) {
+    char b[20];
+    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(h));
+    return b;
+}
+
+// The smallest compute shader with a .spv in the cache: one pipeline build, not a 24 s menu shader.
+bool small_compute_hash(uint64_t* hash) {
+    std::ifstream f(shader_cache_dir() + "/results.tsv");
+    if (!f) return false;
+    std::string line;
+    std::getline(f, line);
+    bool found = false;
+    uintmax_t best = ~uintmax_t(0);
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::vector<std::string> cols;
+        std::string c;
+        std::stringstream ss(line);
+        while (std::getline(ss, c, '\t')) cols.push_back(c);
+        if (cols.size() < 3 || cols[0].size() != 16 || cols[2] != "compute") continue;
+        std::error_code ec;
+        const uintmax_t size = fs::file_size(fs::path(shader_cache_dir()) / (cols[0] + ".spv"), ec);
+        if (ec || size >= best || size > 256 * 1024) continue;
+        best = size;
+        *hash = std::strtoull(cols[0].c_str(), nullptr, 16);
+        found = true;
+    }
+    return found;
+}
 }  // namespace
 
 // A stream-out key no longer names a fragment shader (nvn_replay.cpp leaves it out of the key). Records written before that still
@@ -501,6 +562,89 @@ bool find_cached_stage_pair(uint64_t* vertex, uint64_t* fragment) {
     return *vertex && *fragment;
 }
 }  // namespace
+
+// A recorded compute key is built by a worker from boot, and the first dispatch takes that finished pipeline instead of creating
+// it on the render thread. The record is not appended again.
+NXTEST(compute_key_is_prewarmed_and_taken) {
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    uint64_t hash = 0;
+    if (!small_compute_hash(&hash)) { nxtest::skip("the shader cache holds no small compute shader"); return; }
+    REQUIRE(write_compute_key_file(keys, hash));
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    App app;
+    REQUIRE(app.init(o));
+    const gpu::PrewarmStats before = gpu::prewarm_stats();
+    gpu::prewarm_init();
+    wait_until_settled(before);
+    const be::ShaderInfo* cs = be::shader_cache().load_stub(hex16(hash));
+    REQUIRE(cs != nullptr);
+    CHECK(cs->stage == be::ShaderStage::Compute);
+    const be::ShaderInfo* stages[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, cs};
+    const gpu::ProgLayout* pl = gpu::prog_layout(stages);
+    REQUIRE(pl != nullptr);
+    const VkPipeline p = gpu::compute_pipeline(cs, *pl);
+    CHECK(p != VK_NULL_HANDLE);
+    const gpu::PrewarmStats d = since(before);
+    std::printf("    compute %016llx: queued %llu, built %llu, taken %llu, failed %llu, claimed %llu\n",
+                static_cast<unsigned long long>(hash), static_cast<unsigned long long>(d.compute_queued),
+                static_cast<unsigned long long>(d.compute_built), static_cast<unsigned long long>(d.compute_taken),
+                static_cast<unsigned long long>(d.compute_failed), static_cast<unsigned long long>(d.compute_claimed));
+    CHECK_EQ(d.compute_queued, 1ull);
+    CHECK_EQ(d.compute_built, 1ull);
+    CHECK_EQ(d.compute_taken, 1ull);
+    CHECK_EQ(d.compute_claimed, 0ull);
+    CHECK_EQ(d.compute_failed, 0ull);
+    CHECK_EQ(d.recorded, 0ull);              // the record was already in the file
+    gpu::prewarm_shutdown();
+    app.shutdown();
+}
+
+// A compute program set through nvnProgramSetShaders (no key file yet) is built by a worker ahead of its first dispatch; the
+// dispatch takes it, and the shader is recorded for the next run.
+NXTEST(compute_program_set_is_built_ahead) {
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    uint64_t hash = 0;
+    if (!small_compute_hash(&hash)) { nxtest::skip("the shader cache holds no small compute shader"); return; }
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    App app;
+    REQUIRE(app.init(o));
+    const be::ShaderInfo* cs = be::shader_cache().load_stub(hex16(hash));
+    REQUIRE(cs != nullptr);
+    CHECK(cs->stage == be::ShaderStage::Compute);
+    const be::ShaderInfo* stages[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, cs};
+    const gpu::ProgLayout* pl = gpu::prog_layout(stages);
+    REQUIRE(pl != nullptr);
+    const gpu::PrewarmStats before = gpu::prewarm_stats();
+    gpu::prewarm_compute_program(cs);
+    wait_until_settled(before);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    CHECK(gpu::prewarm_take_compute(cs, pl->layout, &pipe));
+    CHECK(pipe != VK_NULL_HANDLE);
+    gpu::prewarm_record_compute(cs);
+    const gpu::PrewarmStats d = since(before);
+    std::printf("    program set: queued %llu, built %llu, taken %llu, recorded %llu\n",
+                static_cast<unsigned long long>(d.compute_queued), static_cast<unsigned long long>(d.compute_built),
+                static_cast<unsigned long long>(d.compute_taken), static_cast<unsigned long long>(d.compute_recorded));
+    CHECK_EQ(d.compute_queued, 1ull);
+    CHECK_EQ(d.compute_built, 1ull);
+    CHECK_EQ(d.compute_taken, 1ull);
+    CHECK_EQ(d.compute_recorded, 1ull);
+    bool exists = false;
+    CHECK(file_bytes(keys, &exists) > 16);
+    CHECK(exists);
+    // The compute build forces a cache write even when the loaded cache is large enough for the throttle to skip small growth.
+    CHECK(gpu::pipeline_cache_dirty());
+    gpu::prewarm_shutdown();
+    app.shutdown();
+}
 
 // The key record's slots are stages (vertex, fragment, geometry), but its hashes name code blocks. A record written
 // while the cache held a translation of the other stage, which is the shape a mis-paired control record leaves behind,

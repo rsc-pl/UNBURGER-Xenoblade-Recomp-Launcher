@@ -321,6 +321,98 @@ NXTEST(layout_3d_block_depth_fits_the_slices) {
 }
 
 // ================================================================================================================================
+// GOB byte order: the bit layout of one 64 x 8 GOB (the Switch 1 Maxwell order and the Switch 2 T239 order)
+// ================================================================================================================================
+
+namespace {
+
+// Byte offset of the 16-byte piece `piece` (x / 16) of row `y` (0..7) in one GOB, written from the documented bit
+// assignments (tegra_tiling.h): Maxwell puts bits 4..8 in the order y0, x4, y1, y2, x5; the Switch 2 order is y0,
+// y1, x4, y2, x5. This is deliberately independent of tegra::gob_piece_offset.
+uint32_t ref_piece_offset(uint32_t piece, uint32_t y, bool switch2) {
+    const uint32_t x4 = piece & 1, x5 = piece >> 1;
+    const uint32_t y0 = y & 1, y1 = (y >> 1) & 1, y2 = (y >> 2) & 1;
+    if (switch2) return x5 * 256 + y2 * 128 + x4 * 64 + y1 * 32 + y0 * 16;
+    return x5 * 256 + y2 * 128 + y1 * 64 + x4 * 32 + y0 * 16;
+}
+
+// A texture whose level 0 is exactly one GOB wide and one GOB high: the whole piece order is visible in the first
+// 512 bytes, so every byte can be checked against the bit layout above.
+void check_one_gob(const char* name, TextureBuilderInfo b, uint32_t height) {
+    const TexLayout L = be::compute_texture_layout(b);
+    REQUIRE(L.valid);
+    REQUIRE(L.levels == 1);
+    REQUIRE(L.layers == 1);
+    REQUIRE(L.layout.levels.size() == 1);
+    const tegra::LevelLayout& lv = L.layout.levels[0];
+    REQUIRE(lv.gob_blocks_y == 1);
+    REQUIRE(lv.gob_blocks_z == 1);
+    REQUIRE(lv.blocks_x * L.desc.bytes_per_block == 64);
+    REQUIRE(lv.blocks_y == height);
+    std::vector<uint8_t> linear(static_cast<size_t>(L.layout.linear_size));
+    fill(linear, 37);
+
+    std::vector<uint8_t> tiled_order[2];
+    for (int s = 0; s < 2; ++s) {
+        tegra::TextureDesc d = L.desc;
+        d.gob_switch2 = s != 0;
+        std::vector<uint8_t>& tiled = tiled_order[s];
+        tiled.assign(static_cast<size_t>(L.layout.tiled_size), 0);
+        CHECK_MSG(tegra::tile(d, L.layout, linear.data(), tiled.data()), name);
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t p = 0; p < 4; ++p) {
+                const uint32_t offset = (y / 8) * 512 + ref_piece_offset(p, y % 8, s != 0);
+                CHECK_MSG(std::memcmp(&tiled[offset], &linear[y * 64 + p * 16], 16) == 0, name);
+            }
+        }
+    }
+    // The two orders are different permutations: a texture with more than one row must show it.
+    CHECK_MSG(std::memcmp(tiled_order[0].data(), tiled_order[1].data(), tiled_order[0].size()) != 0, name);
+}
+
+}  // namespace
+
+NXTEST(gob_order_follows_the_documented_bit_layouts) {
+    // One GOB row each: R8 (one byte per texel) and A8B8G8R8 (four). Both reach the same 64-byte row, so both exercise
+    // the piece permutation; the formats cover an 8-bit UI mask/font texture and a 32-bit colour texture.
+    check_one_gob("R8 64x8", mk(NVN_TEXTURE_TARGET_2D, 64, 8, 1, 1, NVN_FORMAT_R8), 8);
+    check_one_gob("A8B8G8R8 16x8", mk(NVN_TEXTURE_TARGET_2D, 16, 8, 1, 1, NVN_FORMAT_RGBA8), 8);
+    check_one_gob("RGBA8_SRGB 16x8", mk(NVN_TEXTURE_TARGET_2D, 16, 8, 1, 1, NVN_FORMAT_RGBA8_SRGB), 8);
+}
+
+NXTEST(gob_order_round_trips_for_formats_mips_and_layers) {
+    struct Shape {
+        const char* name;
+        TextureBuilderInfo b;
+    };
+    Shape shapes[] = {
+        {"R8 64x8", mk(NVN_TEXTURE_TARGET_2D, 64, 8, 1, 1, NVN_FORMAT_R8)},
+        {"A8B8G8R8 72x17", mk(NVN_TEXTURE_TARGET_2D, 72, 17, 1, 3, NVN_FORMAT_RGBA8)},
+        {"BC1 64x64 L5", mk(NVN_TEXTURE_TARGET_2D, 64, 64, 1, 5, NVN_FORMAT_RGBA_DXT1)},
+        {"BC7 36x36 L4 x2 layers", mk(NVN_TEXTURE_TARGET_2D_ARRAY, 36, 36, 2, 4, NVN_FORMAT_BPTC_UNORM)},
+        {"3D RGBA8 16x16x4 L3", mk(NVN_TEXTURE_TARGET_3D, 16, 16, 4, 3, NVN_FORMAT_RGBA8)},
+    };
+    for (const Shape& shape : shapes) {
+        const TexLayout L = be::compute_texture_layout(shape.b);
+        REQUIRE(L.valid);
+        std::vector<uint8_t> linear(static_cast<size_t>(L.layout.linear_size));
+        fill(linear, 11);
+        std::vector<uint8_t> order[2];
+        for (int s = 0; s < 2; ++s) {
+            tegra::TextureDesc d = L.desc;
+            d.gob_switch2 = s != 0;
+            order[s].assign(static_cast<size_t>(L.layout.tiled_size), 0);
+            CHECK_MSG(tegra::tile(d, L.layout, linear.data(), order[s].data()), shape.name);
+            std::vector<uint8_t> round_trip(linear.size(), 0);
+            CHECK_MSG(tegra::untile(d, L.layout, order[s].data(), round_trip.data()), shape.name);
+            CHECK_MSG(std::memcmp(round_trip.data(), linear.data(), linear.size()) == 0, shape.name);
+        }
+        // Every shape has more than one row in a GOB, so the two byte orders cannot coincide.
+        CHECK_MSG(std::memcmp(order[0].data(), order[1].data(), order[0].size()) != 0, shape.name);
+    }
+}
+
+// ================================================================================================================================
 // Layout: an independent GOB formula, the tegra library, and the survey's GPU buffer sizes
 // ================================================================================================================================
 

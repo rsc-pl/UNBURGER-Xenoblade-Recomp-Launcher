@@ -2,22 +2,26 @@
 // Shader preparation end to end (src/gfx/nvn/nvn_gpl.cpp, section "shader preparation"; the public nxrt::nvn::prepare_shaders of
 // include/nxrt/nvn_backend.h; the stub lookups ShaderCache::load_stub / release_stub_spirv of src/gfx/nvn/nvn_shaders.cpp): a program list
 // ("MPRPRG01") is read, the pipeline-library parts of each program are built and dropped, and prepare.state is written next to the list.
-// The programs are real: the first six records of work/shader_cache/programs.bin, or, when that file is not on this machine, six vertex
-// and six fragment shaders of work/shader_cache/spirv/results.tsv. Skipped when work/shader_cache is not on this machine, like test_nvn_gpl.
+// A title with no program list is prepared from its recorded pipeline keys instead. The programs are real: the first six records of
+// work/shader_cache/programs.bin, or, when that file is not on this machine, six vertex and six fragment shaders of
+// work/shader_cache/spirv/results.tsv. Skipped when work/shader_cache is not on this machine, like test_nvn_gpl.
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <system_error>
 #include <vector>
 
 #include "nvn_app.h"
+#include "nvn_keyfile.h"
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
 #include "nxrt/config.h"
@@ -170,6 +174,77 @@ bool real_programs(std::vector<Prog>* out) {
     out->clear();
     for (size_t i = 0; i < 6; ++i) out->push_back({vs[i], fsh[i], 0});
     return true;
+}
+
+// One fixed-size pipeline_keys.bin record: the three stage code hashes, the fragment usampler mask
+// and the key bytes after the stage pointers. The rest stays zero (the default raster state), which
+// is what a recorded prebuild key carries.
+void write_key_record(std::ofstream& f, const Prog& prog) {
+    constexpr size_t rest_bytes = offsetof(gpu::GraphicsKey, tess) - 3 * sizeof(void*);
+    struct Rec { uint64_t h[3]; uint64_t uint_samplers; uint8_t rest[rest_bytes]; };
+    Rec r{};
+    r.h[0] = prog.vs;
+    r.h[1] = prog.fs;
+    r.h[2] = prog.gs;
+    f.write(reinterpret_cast<const char*>(&r), sizeof r);
+}
+
+// A key file in the format nvn_prewarm.cpp writes, with one record per program.
+bool write_key_file(const fs::path& p, const std::vector<Prog>& progs) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    constexpr size_t rest_bytes = offsetof(gpu::GraphicsKey, tess) - 3 * sizeof(void*);
+    const char magic[8] = {'N', 'X', 'P', 'K', 'E', 'Y', 'S', '2'};
+    const uint32_t size = static_cast<uint32_t>(rest_bytes), pad = 0;
+    f.write(magic, 8);
+    put_u32(f, size);
+    put_u32(f, pad);
+    for (const Prog& prog : progs) write_key_record(f, prog);
+    return static_cast<bool>(f);
+}
+
+// The smallest compute shader with a .spv in the cache, so one pipeline build stays cheap in this test.
+bool small_compute_shader(const fs::path& dir, uint64_t* hash) {
+    std::ifstream f(dir / "results.tsv");
+    if (!f) return false;
+    std::string line;
+    std::getline(f, line);  // header
+    bool found = false;
+    uintmax_t best = ~uintmax_t(0);
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::vector<std::string> cols;
+        std::stringstream ss(line);
+        std::string c;
+        while (std::getline(ss, c, '\t')) cols.push_back(c);
+        if (cols.size() < 3 || cols[0].size() != 16 || cols[2] != "compute") continue;
+        const fs::path spv = dir / (cols[0] + ".spv");
+        std::error_code ec;
+        const uintmax_t size = fs::file_size(spv, ec);
+        if (ec || size >= best || size > 256 * 1024) continue;
+        best = size;
+        *hash = std::strtoull(cols[0].c_str(), nullptr, 16);
+        found = true;
+    }
+    return found;
+}
+
+// A key file with one compute record (the geometry hash slot carries the compute marker).
+bool write_compute_key_file(const fs::path& p, uint64_t hash) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    constexpr size_t rest_bytes = offsetof(gpu::GraphicsKey, tess) - 3 * sizeof(void*);
+    const char magic[8] = {'N', 'X', 'P', 'K', 'E', 'Y', 'S', '2'};
+    const uint32_t size = static_cast<uint32_t>(rest_bytes), pad = 0;
+    f.write(magic, 8);
+    put_u32(f, size);
+    put_u32(f, pad);
+    struct Rec { uint64_t h[3]; uint64_t uint_samplers; uint8_t rest[rest_bytes]; };
+    Rec r{};
+    r.h[0] = hash;
+    r.h[2] = gpu::keyfile::kComputeKind;
+    f.write(reinterpret_cast<const char*>(&r), sizeof r);
+    return static_cast<bool>(f);
 }
 
 std::string read_text(const fs::path& p) {
@@ -372,6 +447,85 @@ NXTEST(bad_program_files) {
     std::printf("    missing file: %s\n", r2.error.c_str());
     CHECK(!r2.error.empty());
     app.shutdown();
+}
+
+// A title without a static program list prepares from the recorded pipeline keys: the vertex and
+// fragment hashes of each record are the program pair, the raster state is the record's, and
+// prepare.state counts that key-file set. This is the XB1 offline path (no programs.bin).
+NXTEST(prepare_from_recorded_pipeline_keys) {
+    if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
+    std::vector<Prog> progs;
+    REQUIRE(real_programs(&progs));
+    std::set<std::pair<uint64_t, uint64_t>> pairs;
+    for (const Prog& prog : progs) pairs.insert({prog.vs, prog.fs});
+    TempDir td;
+    PrepareConfig cfg(td.path);
+    const fs::path keys = td.path / "pipeline_keys.bin";
+    REQUIRE(write_key_file(keys, progs));
+    App app;
+    REQUIRE(start(app));
+    if (!gpu::gpl_active()) {
+        app.shutdown();
+        nxtest::skip("pipeline libraries not supported on this GPU");
+        return;
+    }
+    nxrt::config_set("nvn", "prepare_cache", "0");
+    nxrt::nvn::ShaderPrepareOptions o;
+    o.programs_file = (td.path / "absent_programs.bin").string();
+    o.threads = 2;
+    nxrt::nvn::ShaderPrepareResult r;
+    CHECK(nxrt::nvn::prepare_shaders(o, &r));
+    std::printf("    key-only: programs %llu, prepared %llu, missing %llu, failed %llu, parts %llu, %.2f s\n",
+                static_cast<unsigned long long>(r.programs), static_cast<unsigned long long>(r.prepared),
+                static_cast<unsigned long long>(r.missing_shaders), static_cast<unsigned long long>(r.failed),
+                static_cast<unsigned long long>(r.parts), r.seconds);
+    CHECK_EQ(r.programs, static_cast<uint64_t>(pairs.size()));
+    CHECK_EQ(r.prepared + r.missing_shaders + r.failed, r.programs);
+    CHECK(r.prepared >= 1);
+    CHECK_EQ(r.failed, 0ull);
+    app.shutdown();
+    const std::string state = read_text(td.path / "prepare.state");
+    CHECK(state.find("programs: " + std::to_string(pairs.size())) != std::string::npos);
+    CHECK(state.find("complete: 1") != std::string::npos);
+}
+
+// A compute record is one whole pipeline: the preparation builds it, drops it and keeps the compiled blob in the pipeline
+// cache. The marker accounts for it like the whole-only set.
+NXTEST(prepare_from_recorded_compute_key) {
+    if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
+    uint64_t hash = 0;
+    if (!small_compute_shader(shader_cache_dir(), &hash)) { nxtest::skip("the shader cache holds no small compute shader"); return; }
+    TempDir td;
+    PrepareConfig cfg(td.path);
+    const fs::path keys = td.path / "pipeline_keys.bin";
+    REQUIRE(write_compute_key_file(keys, hash));
+    App app;
+    REQUIRE(start(app));
+    if (!gpu::gpl_active()) {
+        app.shutdown();
+        nxtest::skip("pipeline libraries not supported on this GPU");
+        return;
+    }
+    nxrt::nvn::ShaderPrepareOptions o;
+    o.programs_file = (td.path / "absent_programs.bin").string();
+    o.threads = 1;
+    nxrt::nvn::ShaderPrepareResult r;
+    CHECK(nxrt::nvn::prepare_shaders(o, &r));
+    std::printf("    compute %016llx: records %llu, prepared %llu, missing %llu, failed %llu, %.2f s\n",
+                static_cast<unsigned long long>(hash), static_cast<unsigned long long>(r.compute),
+                static_cast<unsigned long long>(r.compute_prepared), static_cast<unsigned long long>(r.compute_missing),
+                static_cast<unsigned long long>(r.compute_failed), r.seconds);
+    CHECK_EQ(r.programs, 0ull);                 // no part programs
+    CHECK_EQ(r.compute, 1ull);
+    CHECK_EQ(r.compute_prepared, 1ull);
+    CHECK_EQ(r.compute_missing, 0ull);
+    CHECK_EQ(r.compute_failed, 0ull);
+    CHECK_EQ(r.failed, 0ull);
+    app.shutdown();
+    const std::string state = read_text(td.path / "prepare.state");
+    CHECK(state.find("compute: 1") != std::string::npos);
+    CHECK(state.find("compute_prepared: 1") != std::string::npos);
+    CHECK(state.find("complete: 1") != std::string::npos);
 }
 
 // A progress callback that says stop at its first call cancels the run: with one thread at most one program is done, and prepare.state

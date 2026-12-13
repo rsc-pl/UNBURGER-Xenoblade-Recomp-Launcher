@@ -57,6 +57,7 @@ std::unordered_map<VkShaderModule, SubgroupShader> g_module_subgroups;
 std::unordered_map<VkShaderModule, uint64_t> g_module_ids;   // every module create_module made: the hash of its words (module_content_id)
 std::atomic<uint64_t> g_built_at_draw{0};                    // whole pipelines built by the render thread at a draw
 std::atomic<bool> g_cache_dirty{false};
+std::atomic<bool> g_cache_force_save{false};   // a compute pipeline was built: its compile is expensive enough to write the cache even when the file is large
 std::atomic<uint32_t> g_new_since_save{0};      // pipelines and parts created since the cache file was last written
 std::atomic<bool> g_cache_big{false};         // the file loaded at start was large (a shader preparation made it): rewritten rarely, see pipeline_cache_dirty
 // Producer modules with extra outputs (nvn_spirv_patch.h): (shader, slots as location * 4 + scalar type).
@@ -204,6 +205,7 @@ void save_cache() {
         std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu);
         if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed)) return;
         g_cache_dirty.store(false);
+        g_cache_force_save.store(false);
         g_new_since_save.store(0);
         if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return;
         data.resize(n);
@@ -241,13 +243,14 @@ bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id) {
 // the write takes seconds. The ordinary small cache is marked dirty when anything new appeared (background saver throttles writes).
 bool pipeline_cache_dirty() {
     if (!g_cache_save_on.load(std::memory_order_relaxed)) return false;
+    if (g_cache_force_save.load(std::memory_order_relaxed)) return true;
     if (!g_cache_dirty.load(std::memory_order_relaxed)) return false;
     return !g_cache_big.load(std::memory_order_relaxed) || g_new_since_save.load(std::memory_order_relaxed) >= 3000;
 }
 void pipeline_cache_save() { save_cache(); }
 // The write at the end of a session: skipped when the cache is the big one of a preparation and little was added.
 void pipeline_cache_flush() {
-    if (!g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
+    if (g_cache_force_save.load(std::memory_order_relaxed) || !g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
 }
 
 bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
@@ -1345,11 +1348,8 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     return pipe;
 }
 
-VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
-    ensure_cache();
-    const auto k = std::make_pair(cs, layout.layout);
-    auto it = g_compute.find(k);
-    if (it != g_compute.end()) return it->second;
+VkPipeline build_compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
+    if (!cs) return VK_NULL_HANDLE;
     VkShaderModule m = shader_module(cs);
     VkPipeline pipe = VK_NULL_HANDLE;
     if (m) {
@@ -1370,9 +1370,29 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
             ++g_pipeline_count;
             g_pipes_created.add(1);
             g_cache_dirty.store(true, std::memory_order_relaxed);
-    g_new_since_save.fetch_add(1, std::memory_order_relaxed);
+            g_cache_force_save.store(true, std::memory_order_relaxed);
+            g_new_since_save.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    return pipe;
+}
+
+VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
+    ensure_cache();
+    const auto k = std::make_pair(cs, layout.layout);
+    auto it = g_compute.find(k);
+    if (it != g_compute.end()) return it->second;
+    prewarm_init();
+    // Record before creating: if the dispatch's compile is interrupted (a window closed, a driver fault), the key is already
+    // in the file and the next launch prewarms it instead of compiling it on the render thread again.
+    prewarm_record_compute(cs);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (prewarm_take_compute(cs, layout.layout, &pipe)) {
+        g_compute[k] = pipe;
+        g_compute_keys.add(1);
+        return pipe;
+    }
+    pipe = build_compute_pipeline(cs, layout);
     g_compute[k] = pipe;                         // new key: the lookup above missed
     g_compute_keys.add(1);
     return pipe;
@@ -2146,6 +2166,7 @@ void pipeline_shutdown() {
         g_gpl_cache_ready.store(false);
         g_cache_save_on.store(true);
         g_cache_dirty.store(false);
+        g_cache_force_save.store(false);
         g_new_since_save.store(0);
         g_cache_path.clear();
     }

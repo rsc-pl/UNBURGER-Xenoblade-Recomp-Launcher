@@ -445,6 +445,7 @@ fn main_test() {
         extra_env: Default::default(),
         session_stamp: Some(stamp),
         gfx: GfxMode::Headless,
+        sched: Default::default(),
     };
     let plan = backend
         .plan(&target, &request)

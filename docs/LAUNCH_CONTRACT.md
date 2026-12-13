@@ -8,8 +8,8 @@ headless shader steps, so the preview cannot diverge from the real launch.
 
 | Item | Package install |
 |---|---|
-| Run directory | install root (native XB3) or `<install>/work/native` (native XB2) |
-| Executable | `<install>/xc2_boot` or `<install>/xc3_boot` (native) |
+| Run directory | install root (native XB3 and XB1) or `<install>/work/native` (native XB2) |
+| Executable | `<install>/xc2_boot`, `<install>/xc3_boot` or `<install>/xc1_boot` (native) |
 | ExeFS | `<install>/build/exefs-patched` when it holds both `m3_state.json` and `main`, else `<install>/exefs` |
 | RomFS | `<install>/romfs` (native XB2), the resolved player RomFS (native XB3) |
 | Shared data | `exefs/`, `romfs/`, `mods/`, `save/`, `voice_subtitles/`, `nxrt.ini`, `launch.env` |
@@ -142,6 +142,24 @@ workflow with no missing mandatory artifact. Present rate is part of the contrac
 advances its logic by a fixed 1/60 s per presented frame, so 30 Hz is half speed. The backend sets
 `NXRT_XC2_FPS` and `NXRT_NVN_PRESENT_INTERVAL_HZ` from `[xc2] fps` with the same mapping XB2 uses,
 which outranks the boot body's 30 Hz ini fallback.
+
+## Native Linux backend, Xenoblade 1 Definitive Edition
+
+```text
+program = <install>/xc1_boot
+args    = --exefs <install>/build/exefs-patched --link host --gfx window|headless --log <log>
+cwd     = <install>
+```
+
+The XB1 boot takes an absolute `--exefs build/exefs-patched` and runs from the install root. RomFS
+comes from the player's own `romfs_source()` and `NXRT_AOC_DIR` is set when `dump/dlc` exists. The
+boot installs the three SDK-level corrections itself. Beyond the shared file paths, the Japanese
+language slot and the shader-cache location, the backend pins
+`NXRT_NVN_FRONT_FACE_MODE=2` (no flip): the runtime default rejects the title's one-sided terrain
+and part of the party as back faces. The title facts carry the game's own 60 Hz present rate. The
+backend adds no separate `NXRT_NVN_PRESENT_INTERVAL_HZ` override, so `launch.env` and explicit
+overrides remain the only source above the title default. Readiness requires the `xc1_boot` ELF,
+the native manifest `link` and current lift records for the staged ExeFS.
 
 ## Paths the game resolves itself
 

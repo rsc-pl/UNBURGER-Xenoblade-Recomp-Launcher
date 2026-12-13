@@ -250,6 +250,9 @@ impl ArchiveShaderLayout {
                 crate::setup::xb3::Xb3Paths::new(install_root).romfs_source()
             }
             crate::game::GameKind::Xc2 => install_root.join("romfs"),
+            // XB1 has no verified archive file name; the same RomFS root is used and discovery
+            // fails closed when no known archive is present.
+            crate::game::GameKind::Xc1 => install_root.join("romfs"),
         };
         let archive = discover_archive(&romfs).ok_or_else(|| {
             format!(
@@ -557,38 +560,44 @@ pub fn invalidate_prepare_state(install_root: &Path) -> Result<bool, String> {
 
 /// The strict native preparation predicate: the translated cache, its result rows, the prefill
 /// marker **and** a finished pipeline preparation are all present and current. Setup's `shaders`
-/// step uses the looser [`PrepareReadiness::translation_complete`] through
-/// [`native_shaders_ready`], because the pipeline prewarm is optional; this function remains for
-/// callers and tests that need the preparation itself proven.
+/// step uses [`native_shaders_step_complete`], because the pipeline prewarm is optional; this
+/// function remains for callers and tests that need the preparation itself proven.
 ///
 /// `install_root` alone does not name the game, so this compatibility wrapper infers it from the
 /// profile executable; Setup and the GUI card that already know the game call
 /// [`native_shaders_ready`] directly.
 pub fn native_shaders_complete(install_root: &Path) -> bool {
-    let game = if install_root
-        .join(crate::game::GameKind::Xc3.profile().executable)
-        .is_file()
-    {
-        crate::game::GameKind::Xc3
-    } else {
-        crate::game::GameKind::Xc2
-    };
-    native_shaders_ready(game, install_root).is_ready()
+    native_shaders_ready(infer_game(install_root), install_root).is_ready()
 }
 
 /// The Play gate for the native shader cache. Same evidence as [`native_shaders_complete`], but
 /// runtime-discovered growth (new programs, keys or a rewritten marker for the same GPU/driver)
 /// stays playable: the runtime prepares only the new entries during the next launch.
 pub fn native_shaders_playable(install_root: &Path) -> bool {
-    let game = if install_root
-        .join(crate::game::GameKind::Xc3.profile().executable)
-        .is_file()
-    {
-        crate::game::GameKind::Xc3
-    } else {
-        crate::game::GameKind::Xc2
-    };
-    native_shaders_ready(game, install_root).playable()
+    native_shaders_ready(infer_game(install_root), install_root).playable()
+}
+
+fn infer_game(install_root: &Path) -> crate::game::GameKind {
+    for game in [
+        crate::game::GameKind::Xc3,
+        crate::game::GameKind::Xc1,
+        crate::game::GameKind::Xc2,
+    ] {
+        if install_root.join(game.profile().executable).is_file() {
+            return game;
+        }
+    }
+    crate::game::GameKind::Xc2
+}
+
+/// True when `pipeline_keys` carries at least one record past its 16-byte header. The XB1
+/// preparation has no `programs.bin`, so this is the only static evidence that there is anything
+/// to prepare.
+pub fn pipeline_keys_recorded(game: crate::game::GameKind, install_root: &Path) -> bool {
+    let (keys, _) = crate::setup::prepare_signature::prepare_paths(game, install_root);
+    fs::metadata(&keys)
+        .map(|meta| meta.len() > 16)
+        .unwrap_or(false)
 }
 
 /// The authoritative native shaders gate: the translated cache and the launcher's preparation
@@ -597,13 +606,57 @@ pub fn native_shaders_ready(
     game: crate::game::GameKind,
     install_root: &Path,
 ) -> crate::setup::prepare_signature::PrepareReadiness {
+    use crate::setup::prepare_signature::PrepareReadiness;
     if !scan(install_root).native_complete() {
-        return crate::setup::prepare_signature::PrepareReadiness::InvalidState(
+        return PrepareReadiness::InvalidState(
             "the translated shader cache (`.spv` + `results.tsv` + prefill marker) is incomplete"
                 .into(),
         );
     }
+    // XB1 has no archive program list and no `programs.bin`; the runtime translates any block it
+    // still needs on demand. Before a pipeline key exists there is nothing offline to prepare, so
+    // the translated cache is the whole condition. Once keys are recorded the shared preparation
+    // applies: a finished marker is Ready, a missing one is playable Maintenance (the next Setup
+    // prepares it), and a device, scheme or executable change is Stale.
+    if game == crate::game::GameKind::Xc1 {
+        if !pipeline_keys_recorded(game, install_root) {
+            return PrepareReadiness::Ready;
+        }
+        return match crate::setup::prepare_signature::readiness_for_install(game, install_root) {
+            PrepareReadiness::MissingState | PrepareReadiness::MissingSignature => {
+                PrepareReadiness::Maintenance(
+                    "recorded pipeline keys await the Setup preparation pass".into(),
+                )
+            }
+            other => other,
+        };
+    }
     crate::setup::prepare_signature::readiness_for_install(game, install_root)
+}
+
+/// Whether Setup's `shaders` step still has work to do.
+///
+/// A complete translation allows Play while optional pipeline preparation is pending. For XB1,
+/// recorded pipeline keys require an initial preparation attempt; subsequent compatible cache
+/// growth is maintenance and does not repeat the shader step.
+pub fn native_shaders_step_complete(game: crate::game::GameKind, install_root: &Path) -> bool {
+    let readiness = native_shaders_ready(game, install_root);
+    if game == crate::game::GameKind::Xc1 {
+        if !pipeline_keys_recorded(game, install_root) {
+            return true;
+        }
+        // No prepare attempt yet: the first Setup run records one. After an attempt, cache and key
+        // growth is incremental maintenance (`Maintenance`/`PrecompilePending`), so ordinary Play
+        // must not loop the shaders step; only a genuinely stale or invalid preparation does.
+        let attempted = crate::setup::prepare_signature::prepare_state_path(install_root).is_file()
+            || crate::setup::prepare_signature::prepare_signature_path(install_root).is_file()
+            || crate::setup::prepare_signature::prepare_failure_path(install_root).is_file();
+        if !attempted {
+            return false;
+        }
+        return readiness.translation_complete();
+    }
+    readiness.translation_complete()
 }
 
 /// Whether runtime-discovered blocks are still queued for translation (their `.spv` is not in
@@ -626,6 +679,21 @@ pub fn shaders_pending(install_root: &Path, game: crate::game::GameKind) -> bool
             return true;
         }
         return !crate::setup::shader_census::pending(&census, &layout.cache).is_empty();
+    }
+    // XB1 has no `.ard`, but it has static shader carriers (the `.wishp` packs, or the full
+    // model/map inventory when `XC2_XB1_FULL_SHADER_CENSUS` is set). A missing or stale census,
+    // or a census block without a `.spv`, is Setup work: the runtime would otherwise translate
+    // the menu and field shaders on demand during Play.
+    if game == crate::game::GameKind::Xc1 {
+        if let Ok(sources) = crate::setup::shader_census::sources_for(game, install_root) {
+            if !sources.is_empty() {
+                let census = layout.work.join("census");
+                if !crate::setup::shader_census::is_current_sources(&sources, &census) {
+                    return true;
+                }
+                return !crate::setup::shader_census::pending(&census, &layout.cache).is_empty();
+            }
+        }
     }
     false
 }
@@ -1185,9 +1253,10 @@ pub struct TranslationReset {
 /// A block hash names the code bytes only; the translation is the translator's output. When the
 /// harness source digest or the translation scripts change, every cached `.spv` was produced by
 /// inputs that no longer exist, including the runtime-discovered blocks that the append-only
-/// archive refresh preserves. The preparation marker describes the old modules too, so it goes
-/// with them. `programs.bin` and `pipeline_keys.bin` are inputs, not translations: they stay and
-/// are audited again before the next preparation.
+/// archive refresh preserves. The preparation marker and the prefill marker describe the old
+/// modules too, so they go with them; the next run discovers and translates the runtime blocks
+/// again. `programs.bin` and `pipeline_keys.bin` are inputs, not translations: they stay and are
+/// audited again before the next preparation.
 pub fn invalidate_translated_cache(
     install_root: &Path,
     layout: &ArchiveShaderLayout,
@@ -1220,6 +1289,10 @@ pub fn invalidate_translated_cache(
             .unwrap_or(&layout.cache)
             .join("spirv.preload.pack"),
         layout.work.join("census").join("unresolved.tsv"),
+        // The prefill marker describes the cache the old translator produced. After a full
+        // translation reset it must not claim the rebuilt cache is complete, or the bounded
+        // discovery pass is skipped and the runtime-only blocks are never re-discovered.
+        layout.prefilled.clone(),
     ] {
         match fs::remove_file(&path) {
             Ok(()) => {
@@ -2073,6 +2146,11 @@ pub fn discovery_run_command(
         crate::game::GameKind::Xc2 => {
             native_run_command(install_root, executable, log, false, false)
         }
+        // The XB1 shader step runs its own bounded headless command; this branch keeps the same
+        // shape so a scripted pass would still start `xc1_boot` correctly.
+        crate::game::GameKind::Xc1 => {
+            crate::setup::xb1::xb1_native_run_command(install_root, executable, log, true, false)
+        }
     };
     let out = discovery_dir(install_root).join("out");
     let missing = native_work_dir(install_root).join("missing");
@@ -2523,6 +2601,62 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\ncomplete: 1\n",
     }
 
     #[test]
+    fn an_xb1_install_without_a_current_census_is_always_pending() {
+        let root = TempDir::new("xb1-census-gate");
+        let romfs = root.0.join("romfs");
+        let shader_dir = romfs.join("monolib/shader");
+        fs::create_dir_all(&shader_dir).unwrap();
+        let cache = root.0.join("shader_cache/spirv");
+        fs::create_dir_all(&cache).unwrap();
+
+        // One raw `.wishp` pack with a single valid fragment block: header, control at 0x100,
+        // shared code at 0x400. This is the XB1 shape the census has to reach without an `.ard`.
+        let code = {
+            let word: u32 = 2 | (4 << 5) | (5 << 10);
+            let mut code = vec![0_u8; 0x60];
+            code[..4].copy_from_slice(&word.to_le_bytes());
+            code
+        };
+        let mut pack = vec![0_u8; 0x400];
+        pack[..4].copy_from_slice(b"HCPS");
+        pack[0x20..0x24].copy_from_slice(&0x400u32.to_le_bytes());
+        pack[0x28..0x2c].copy_from_slice(&0x100u32.to_le_bytes());
+        pack[0x100..0x104].copy_from_slice(&[0x34, 0x12, 0x76, 0x98]);
+        pack[0x104..0x108].copy_from_slice(&201u32.to_le_bytes());
+        pack[0x144..0x148].copy_from_slice(&(code.len() as u32).to_le_bytes());
+        pack[0x156..0x158].copy_from_slice(&1u16.to_le_bytes());
+        pack.resize(0x400 + code.len(), 0);
+        pack[0x400..0x400 + code.len()].copy_from_slice(&code);
+        fs::write(shader_dir.join("shd_menu.wishp"), &pack).unwrap();
+
+        // No census yet: the resume gate must not skip the one shaders run that writes it.
+        assert!(shaders_pending(&root.0, crate::game::GameKind::Xc1));
+        // The XB2 path is untouched by the XB1 census gate.
+        assert!(!shaders_pending(&root.0, crate::game::GameKind::Xc2));
+
+        let sources = crate::setup::shader_census::sources_for_xb1(&romfs).unwrap();
+        assert_eq!(sources.len(), 1);
+        let census = crate::setup::shader_census::ensure_census_sources(
+            &sources,
+            &root.0.join("build/shader-cache/census"),
+        )
+        .unwrap();
+        assert_eq!(census.summary.blocks, 1);
+        // The static block is not cached yet, so the step still has work.
+        assert!(shaders_pending(&root.0, crate::game::GameKind::Xc1));
+        for hash in crate::setup::shader_census::pending(&census.dir, &cache) {
+            fs::write(cache.join(format!("{hash}.spv")), b"spv").unwrap();
+        }
+        assert!(!shaders_pending(&root.0, crate::game::GameKind::Xc1));
+
+        // A changed source invalidates the census stamp and forces one rescan.
+        let mut grown = fs::read(shader_dir.join("shd_menu.wishp")).unwrap();
+        grown.push(0);
+        fs::write(shader_dir.join("shd_menu.wishp"), grown).unwrap();
+        assert!(shaders_pending(&root.0, crate::game::GameKind::Xc1));
+    }
+
+    #[test]
     fn the_native_command_uses_the_bare_exefs_name_and_no_proton_variable() {
         let root = TempDir::new("native-command");
         fs::write(root.0.join("launch.env"), b"WINEPREFIX=/nope\nNXRT_X=1\n").unwrap();
@@ -2723,6 +2857,22 @@ Chinese,Taiwanese,Korean,SimplifiedChinese,TraditionalChinese"
         );
         // XB3 Play runs from the install root, so the keys the pass appends are the ones Play reads.
         assert_eq!(xb3.cwd, root.0);
+
+        let xb1 = discovery_run_command(
+            &root.0,
+            &root.0.join("xc1_boot"),
+            &log,
+            &script,
+            &save,
+            crate::game::GameKind::Xc1,
+        );
+        let xb1_env: BTreeMap<_, _> = xb1.env.iter().cloned().collect();
+        assert_eq!(
+            xb1_env.get("NXRT_NVN_FRONT_FACE_MODE").map(String::as_str),
+            Some("2"),
+            "the XB1 shader prefill must pin the no-flip front face"
+        );
+        assert_eq!(xb1.cwd, root.0);
     }
 
     #[test]
@@ -3294,6 +3444,35 @@ Chinese,Taiwanese,Korean,SimplifiedChinese,TraditionalChinese"
         assert!(!layout.work.exists());
         assert!(!layout.missing.exists());
         assert!(!crate::setup::prepare_signature::prepare_state_path(&root.0).exists());
+        assert!(layout.programs.is_file());
+        assert!(root.0.join("work/native/pipeline_keys.bin").is_file());
+    }
+
+    #[test]
+    fn translator_invalidation_removes_the_prefill_marker_but_keeps_the_inputs() {
+        let root = TempDir::new("translator-invalidate");
+        let layout = ArchiveShaderLayout::with_archive(&root.0, PathBuf::new());
+        fs::create_dir_all(&layout.cache).unwrap();
+        fs::write(layout.cache.join("aaaa.spv"), b"spv").unwrap();
+        fs::write(
+            layout.cache.join("results.tsv"),
+            b"hash\tstage\naaaa\tvertex\n",
+        )
+        .unwrap();
+        write_prefilled(&root.0, "old translation").unwrap();
+        fs::write(&layout.programs, programs(&[])).unwrap();
+        fs::create_dir_all(root.0.join("work/native")).unwrap();
+        fs::write(root.0.join("work/native/pipeline_keys.bin"), b"keys").unwrap();
+
+        let reset = invalidate_translated_cache(&root.0, &layout).unwrap();
+        assert_eq!(reset.spv, 1);
+        assert!(reset.results);
+        assert!(!layout.cache.join("aaaa.spv").exists());
+        assert!(!layout.cache.join("results.tsv").exists());
+        assert!(
+            !layout.prefilled.exists(),
+            "a stale prefill marker would skip the discovery pass that renames the runtime blocks"
+        );
         assert!(layout.programs.is_file());
         assert!(root.0.join("work/native/pipeline_keys.bin").is_file());
     }

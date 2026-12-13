@@ -48,11 +48,12 @@ add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WI
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" OFF)
 # Game modules (games/<id>/): the title-specific code a game exe links. The test executables register one of them, so
 # the tests of the base run against that game's tables (title facts, sites, probes, hooks) as the game exe does.
-# This Linux runtime tree ships the XC2 and XC3 Switch 2 adapters; the default
-# build still leaves NXRT_BUILD_GAMES off so a bare runtime build stays game-independent. Pass
-# -DNXRT_BUILD_GAMES=ON [-DNXRT_GAMES=xc2ns2;xc3ns2] to build a module, and -DNXRT_TEST_GAME=<id> to run the tests with it.
+# This Linux runtime tree ships the XC2 and XC3 Switch 2 adapters and the XC1 DE identity module;
+# the default build still leaves NXRT_BUILD_GAMES off so a bare runtime build stays game-independent.
+# Pass -DNXRT_BUILD_GAMES=ON [-DNXRT_GAMES=xc2ns2;xc3ns2;xc1de] to build a module, and
+# -DNXRT_TEST_GAME=<id> to run the tests with it.
 option(NXRT_BUILD_GAMES "Build the game modules in games/" OFF)
-set(NXRT_GAMES "xc2ns2;xc3ns2" CACHE STRING "ids of the game modules to build (games/<id>/), a list")
+set(NXRT_GAMES "xc2ns2;xc3ns2;xc1de" CACHE STRING "ids of the game modules to build (games/<id>/), a list")
 set(NXRT_TEST_GAME "" CACHE STRING "id of the game module the test executables register (empty: none)")
 if(NOT NXRT_BUILD_GAMES OR NOT NXRT_TEST_GAME IN_LIST NXRT_GAMES)
     set(NXRT_TEST_GAME "")      # the test game must be one of the modules built

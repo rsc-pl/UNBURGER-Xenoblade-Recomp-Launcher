@@ -1,6 +1,6 @@
 # Xenoblade Recomp Launcher
 
-Play Xenoblade natively on Linux, with one launcher for the series and built-in support for the UNBURGER retranslation mods.
+Play the main Xenoblade trilogy natively on Linux, with one launcher for all three games and built-in support for the UNBURGER retranslation mods.
 
 The launcher takes care of the steps normally involved in setting up a static recompilation. You can provide your own game files, choose which mods to install and configure the game through a desktop interface. There is no need to run the recompilation tools or prepare shaders by hand during a normal installation.
 
@@ -8,12 +8,13 @@ The launcher takes care of the steps normally involved in setting up a static re
 
 | Game | Edition | Required game version |
 | --- | --- | --- |
+| Xenoblade 1 Definitive Edition | Nintendo Switch 2 Edition | 2.0.0 |
 | Xenoblade 2 | Nintendo Switch 2 Edition | 3.0.1 |
 | Xenoblade 3 | Nintendo Switch 2 Edition | 3.0.0 |
 
-Both games use the same native runtime and launcher, with separate installations, settings, saves, mods and shader caches. The next planned game is Xenoblade 1 Definitive Edition Switch 2 Edition, which would complete the main trilogy. Xenoblade X Definitive Edition is planned for later.
+All three games use the same native runtime and launcher, with separate installations, settings, saves, mods and shader caches. Xenoblade X Definitive Edition is planned for later.
 
-The current release targets Linux x86-64. Native Linux is the main focus, although a Proton/UMU compatibility backend is also available. A Windows version of the launcher is planned.
+The current release targets Linux x86-64. Native Linux is the default backend for all three games. An optional Proton/UMU compatibility backend remains available for Xenoblade 2. A Windows version of the launcher is planned.
 
 ## Features
 
@@ -22,16 +23,17 @@ The current release targets Linux x86-64. Native Linux is the main focus, althou
 - Guided Setup, from importing the game files to recompiling the executable and preparing shaders.
 - Automatic download and verification of the compatible recompilation payload and required managed components.
 - Incremental rebuilds. Setup reuses valid compiled modules and shader caches instead of recompiling the entire game whenever something changes.
-- Built-in UNBURGER installation, updates and rollback, with support for compatible local patch archives.
+- Built-in UNBURGER installation with support for compatible local patch archives, as well as update and rollback controls where available.
 - Mod management with ZIP and folder imports, load order, enable/disable controls, cheats and conflict reporting.
 - Per-game graphics, audio and input settings, save folder access and diagnostics.
 - Optional NVIDIA DLSS installation directly from the graphics settings.
+- Per-game CPU scheduling options for AMD processors with asymmetric CCDs, including a choice of 3D V-Cache or standard cores.
 
 ### Graphics and controls
 
 Press **F1** while playing to open the recompilation settings menu. Many settings can be changed without restarting the game.
 
-The native runtime supports configurable rendering and output resolution, frame rate settings, AMD FSR 3.1, NVIDIA DLSS and DLAA on compatible hardware. It also provides shader preparation and on-demand shader translation. Keyboard and mouse controls, gamepad support and configurable bindings are available in both games.
+The native runtime supports configurable rendering and output resolution, frame rate settings, AMD FSR 3.1, NVIDIA DLSS and DLAA on compatible hardware. It also provides shader and graphics pipeline preparation during Setup, with on-demand translation and compilation for new shaders and pipelines encountered during gameplay. Prepared shaders and pipeline caches are reused in later sessions. Keyboard and mouse controls, gamepad support and configurable bindings are available across the trilogy. Some settings and enhancements are specific to individual games.
 
 DLSS requires two NVIDIA components: the NGX Runtime and the NGX Build SDK. The launcher can download both through its **Install DLSS** action. Once installed, rebuild the runtime and relink the game using the action provided in the launcher. This does not require lifting the game code again.
 
@@ -47,20 +49,21 @@ In addition to the shared settings, Xenoblade 2 includes the following features 
 - Party switching and dynamic button prompts for different controllers or keyboard and mouse.
 - Optional English subtitles for voiced lines that have no subtitles in the original game.
 
-You can turn 3D navigation, the destination picker and the additional voice subtitles on or off independently from F1. Xenoblade 3 does not yet have all of the title-specific enhancements available in Xenoblade 2.
+You can turn 3D navigation, the destination picker and the additional voice subtitles on or off independently from F1. These enhancements are specific to Xenoblade 2 unless otherwise indicated in the launcher.
 
 ## UNBURGER retranslation
 
 UNBURGER is an English retranslation based on the original Japanese text, with a focus on restoring the meaning, terminology, names, characterisation and nuances of the dialogue.
 
-You can select UNBURGER during Setup for either supported game (default). The launcher finds a compatible Nintendo Switch 2 release, installs the translation and applies the required ExeFS patches before recompilation. It also configures the Japanese language slot used by the mod. You can choose a specific compatible release or supply your own patch archive.
+UNBURGER is selected by default during Setup for all three supported games. The launcher finds a compatible Nintendo Switch 2 release, installs the translation and applies the required ExeFS patches before recompilation. It also configures the Japanese language slot used by the mod. You can choose a specific compatible release or supply your own patch archive.
 
-The recompilation's own in-game menus have also been adapted to UNBURGER. When the retranslation is active, the relevant character names and terminology in the F1 menu, wardrobe and navigation interface follow UNBURGER instead of the official English localisation. The standard terminology remains available when playing without the mod.
+The recompilation's own in-game menus have also been adapted to UNBURGER. Where supported, the relevant character names and terminology in the F1 menu and title-specific features such as Xenoblade 2's wardrobe and navigation interface follow UNBURGER instead of the official English localisation when the retranslation is active. The standard terminology remains available when playing without the mod.
 
 Xenoblade 2 also supports the optional **UNBURGER English Voice Subtitles** pack (downloaded automatically). It adds English subtitles to Japanese voice lines that are normally left unsubtitled, including dialogue outside the game's regular subtitle sequences. You can install the pack through the launcher and control its display from F1.
 
 For more about the retranslations, see the individual projects:
 
+- [Xenoblade 1 Definitive Edition UNBURGER](https://github.com/rsc-pl/Xenoblade-DE-Unburger)
 - [Xenoblade 2 UNBURGER](https://github.com/rsc-pl/Xenoblade-2-Unburger)
 - [Xenoblade 3 UNBURGER](https://github.com/rsc-pl/Xenoblade-3-Unburger)
 
@@ -74,25 +77,25 @@ You'll need a 64-bit x86 Linux system with a Vulkan-capable GPU and suitable dri
 
 Allow enough disk space for your game data, compiled executable, intermediate build files and shader caches. An internet connection is needed for components and mods that are not already available locally.
 
-**You need your own copy of the game.** Provide a compatible decrypted dump or `.nup` package. The launcher does not download games or decrypt game data, and no original game files are included in this repository or distributed with the launcher.
+**You must legally own the game and dump it yourself from your own game cartridge, along with any required updates and add-on content you have legally obtained.** Provide a compatible decrypted dump or `.nup` package made from your own game data. This project does not provide or distribute any game files, game assets, ROMs or encryption keys. The launcher does not download games or decrypt game data.
 
 ### Installation
 
 Download the AppImage from this repository's Releases page, make it executable in your file manager and open it.
 
-1. Choose Xenoblade 2 or Xenoblade 3.
+1. Choose one of the three supported games.
 2. Select your game files and an installation directory.
 3. Choose the official translation or UNBURGER, along with any available optional content.
 4. Start Setup. The launcher prepares the game files, installs the selected patches, recompiles the game and prepares its shaders.
 5. Once Setup finishes, press **Play**.
 
-The first Setup can take a while, depending on your hardware. Subsequent launches reuse the prepared executable and shader caches. Run Setup again when a patch or runtime update requires it. There is normally no need to remove your existing installation or clear its caches.
+The first Setup can take a while, depending on your hardware and the amount of shader and pipeline preparation required. Subsequent launches reuse the prepared executable and caches. Some pipelines can only be discovered during gameplay and prepared on a later Setup or launch. Run Setup again when a patch or runtime update requires it. There is normally no need to remove your existing installation or clear its caches.
 
 ## How static recompilation works
 
 The game originally runs ARM64 machine code. Static recompilation translates that code ahead of time into code that can run on an x86-64 PC. The launcher uses the recompilation tools from the upstream project and builds a native Linux executable from their output. The shared runtime implements the services the game expects from the console, with Vulkan handling the graphics.
 
-This reduces some of the CPU overhead associated with conventional emulation. The original game logic and assets still come from your own game files. Performance depends on your hardware, drivers and the scene being rendered. Shader compilation can still cause stutter during gameplay, and some graphics enhancements are experimental.
+This reduces some of the CPU overhead associated with conventional emulation. The original game logic and assets still come from your own game files. Performance depends on your hardware, drivers and the scene being rendered. Shader and pipeline compilation can still cause stutter during gameplay, particularly when visiting new areas. Frame pacing and rendering performance vary between the three games, and some graphics enhancements are experimental.
 
 ## Building from source
 
@@ -123,7 +126,7 @@ If you run into a problem, open an issue with your launcher version, game versio
 
 The main project this launcher builds on is [xc2-ns2-recomp](https://github.com/weile10000/xc2-ns2-recomp) by weile10000. It provides the foundation for static recompilation of the Xenoblade 2 Nintendo Switch 2 Edition. The current integration uses upstream v0.4.0. Much of the rendering and gameplay functionality in Xenoblade 2 comes from this project.
 
-The Xenoblade 3 native integration builds on the boot code and game-specific adapters from [XC3-PC-PORT](https://github.com/leitoga/XC3-PC-PORT) by leitoga. The launcher integrates both titles with a shared native Linux runtime.
+The Xenoblade 3 native integration builds on the boot code and game-specific adapters from [XC3-PC-PORT](https://github.com/leitoga/XC3-PC-PORT) by leitoga. The launcher integrates all three titles with a shared native Linux runtime. Xenoblade 1 Definitive Edition support was developed within this runtime with reference to other recompilation projects.
 
 Thanks also to the developers of these recompilation projects, whose work was consulted while developing and testing support for the series, particularly when investigating rendering, shader, compatibility and build issues:
 
@@ -132,5 +135,7 @@ Thanks also to the developers of these recompilation projects, whose work was co
 - [oakosb/xc3-ns2-recomp](https://github.com/oakosb/xc3-ns2-recomp)
 - [jmars125/xc3-recomp](https://github.com/jmars125/xc3-recomp)
 - [NoobClearZ/XC3Recomp](https://github.com/NoobClearZ/XC3Recomp)
+- [MorpheusCode117/xc1de-ns2-recomp](https://github.com/MorpheusCode117/xc1de-ns2-recomp)
+- [Duck912/xcde-ns2-recomp](https://github.com/Duck912/xcde-ns2-recomp)
 
 The project is licensed under the [GNU General Public License v3.0 or later](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) and the [Xenoblade 3 source provenance](runtime-native/vendor/xc3/UPSTREAM-PROVENANCE.md) for the origins and licences of included code and dependencies.

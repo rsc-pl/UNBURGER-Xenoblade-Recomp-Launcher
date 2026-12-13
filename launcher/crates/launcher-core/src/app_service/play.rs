@@ -218,6 +218,17 @@ impl PlaySession {
             .plan(&config.target, &request)
             .map_err(|error| PlayStartError::Plan(error.to_string()))?;
 
+        // CPU scheduling is part of the authoritative launch plan: the launcher-owned policy is
+        // resolved here, against the live topology and the runtime's own overrides, and never
+        // written into the player's nxrt.ini. An unsupported selection leaves the runtime defaults
+        // in place and is reported in the session header.
+        crate::sched::apply_to_plan(
+            &mut plan.env,
+            &mut plan.notes,
+            &config.target.nxrt_ini,
+            request.sched,
+        );
+
         // [nvn] ondemand: the native runtime translates a missing block in-process. The pinned
         // translator lives in the shared tools root as a directory bundle (the ELF needs the .NET
         // files beside it), which a backend plan cannot know; the service resolves that root here
@@ -1109,6 +1120,71 @@ mod tests {
         assert!(
             alive != 0,
             "the cancelled game process must not survive (pid {pid})"
+        );
+    }
+
+    #[test]
+    fn default_scheduling_logs_the_policy_and_writes_no_mask() {
+        let dir = TempDir::new("sched-default");
+        write_exe(&dir.0);
+        fs::write(dir.0.join("nxrt.ini"), "[sched]\naffinity = soft\n").unwrap();
+        let session = PlaySession::start(config(&dir.0, plan("/bin/true", &[], &dir.0))).unwrap();
+        let snapshot = session.join();
+        let log = fs::read_to_string(&snapshot.log_path).unwrap();
+        assert!(
+            log.contains("# sched: policy default (Default scheduling)"),
+            "{log:?}"
+        );
+        assert!(
+            !log.contains("launch-env NXRT_SCHED_HOST_CPUS"),
+            "default scheduling must not inject a host_cpus mask: {log:?}"
+        );
+    }
+
+    #[test]
+    fn an_explicit_nxrt_host_cpus_override_wins_over_the_launcher_policy() {
+        let dir = TempDir::new("sched-override");
+        write_exe(&dir.0);
+        fs::write(
+            dir.0.join("nxrt.ini"),
+            "[sched]\nhost_cpus = 5\naffinity = soft\n",
+        )
+        .unwrap();
+        let mut cfg = config(&dir.0, plan("/bin/true", &[], &dir.0));
+        cfg.request.sched = crate::sched::SchedPolicy::CacheRich;
+        let session = PlaySession::start(cfg).unwrap();
+        let snapshot = session.join();
+        let log = fs::read_to_string(&snapshot.log_path).unwrap();
+        assert!(
+            log.contains("launcher policy not applied; nxrt.ini [sched] host_cpus = 5 is an advanced override"),
+            "{log:?}"
+        );
+        assert!(
+            !log.contains("launch-env NXRT_SCHED_HOST_CPUS"),
+            "an advanced override must not be replaced by the launcher mask: {log:?}"
+        );
+    }
+
+    #[test]
+    fn a_launch_env_host_cpus_override_wins_over_the_launcher_policy() {
+        let dir = TempDir::new("sched-env-override");
+        write_exe(&dir.0);
+        let mut launch_plan = plan("/bin/true", &[], &dir.0);
+        launch_plan
+            .env
+            .insert("NXRT_SCHED_HOST_CPUS".into(), "ff".into());
+        let mut cfg = config(&dir.0, launch_plan);
+        cfg.request.sched = crate::sched::SchedPolicy::Standard;
+        let session = PlaySession::start(cfg).unwrap();
+        let snapshot = session.join();
+        let log = fs::read_to_string(&snapshot.log_path).unwrap();
+        assert!(
+            log.contains("NXRT_SCHED_HOST_CPUS is set by launch.env or a runner override"),
+            "{log:?}"
+        );
+        assert!(
+            log.contains("launch-env NXRT_SCHED_HOST_CPUS=ff"),
+            "the advanced value is preserved: {log:?}"
         );
     }
 

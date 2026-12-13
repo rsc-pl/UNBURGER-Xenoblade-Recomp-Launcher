@@ -4,15 +4,14 @@
 //! The launcher supports more than one title. A game profile owns the *facts* that differ
 //! between titles (title ids, the supported `main` Build ID, the RomFS archive name, the
 //! executable name, the NUP output shape and the UNBURGER target), so the installer and the
-//! extractor are written once and parameterised by a profile. Adding a third title means adding
-//! one [`GameProfile`], not copying the XB2 setup path.
+//! extractor can share profile-driven operations while each title retains its own runtime adapter.
 //!
 //! Nothing here opens game data. Every value is either a public title/program id from the pinned
 //! adapter facts or a naming convention. A value that is not known is `None`, never guessed.
 
 use std::fmt;
 
-use crate::config::install_config::{GAME_XB2, GAME_XB3};
+use crate::config::install_config::{GAME_XB1DE, GAME_XB2, GAME_XB3};
 
 /// A title the launcher knows by name. The launcher-owned stable id (not a Nintendo title id) is
 /// what [`crate::config::install_config::InstallRecord`] stores.
@@ -21,16 +20,19 @@ pub enum GameKind {
     #[default]
     Xc2,
     Xc3,
+    /// Xenoblade 1 Definitive Edition - Nintendo Switch 2 Edition.
+    Xc1,
 }
 
 impl GameKind {
-    pub const ALL: [GameKind; 2] = [GameKind::Xc2, GameKind::Xc3];
+    pub const ALL: [GameKind; 3] = [GameKind::Xc2, GameKind::Xc3, GameKind::Xc1];
 
-    /// Launcher-owned stable id written to `launcher.json` (`xb2` / `xb3`).
+    /// Launcher-owned stable id written to `launcher.json` (`xb2`, `xb3` or `xb1de`).
     pub const fn id(self) -> &'static str {
         match self {
             GameKind::Xc2 => GAME_XB2,
             GameKind::Xc3 => GAME_XB3,
+            GameKind::Xc1 => GAME_XB1DE,
         }
     }
 
@@ -38,6 +40,7 @@ impl GameKind {
         match self {
             GameKind::Xc2 => "XB2",
             GameKind::Xc3 => "XB3",
+            GameKind::Xc1 => "XB1",
         }
     }
 
@@ -50,6 +53,7 @@ impl GameKind {
         match value {
             GAME_XB2 => Some(GameKind::Xc2),
             GAME_XB3 => Some(GameKind::Xc3),
+            GAME_XB1DE => Some(GameKind::Xc1),
             _ => None,
         }
     }
@@ -59,6 +63,7 @@ impl GameKind {
         match self {
             GameKind::Xc2 => &XC2,
             GameKind::Xc3 => &XC3,
+            GameKind::Xc1 => &XC1,
         }
     }
 
@@ -79,11 +84,18 @@ impl GameKind {
         self.profile().runtime_available
     }
 
+    /// True only for the title with a Windows/Zig link. XB1 DE and XB3 have a native ELF target
+    /// only, so Proton is not a supported execution mode for them.
+    pub const fn supports_proton(self) -> bool {
+        matches!(self, GameKind::Xc2)
+    }
+
     /// One sentence for the Overview page. It never claims that a blocked runtime works.
     pub const fn support_note(self) -> &'static str {
         match self {
             GameKind::Xc2 => "XB2 NS2 target: Setup and Play are available.",
             GameKind::Xc3 => "XB3 NS2 target: Setup and Play use the native xc3_boot link.",
+            GameKind::Xc1 => "XB1 DE NS2 target: Setup and Play use the native xc1_boot link.",
         }
     }
 
@@ -114,6 +126,9 @@ pub enum NupLayout {
     /// largest data title becomes `romfs/` (a symlink to `dlc/<id>/romfs`, or a copy when a
     /// symlink is unavailable), and every other add-on is extracted to `dlc/<id>/romfs`.
     Switch2Dlc,
+    /// The XB1 Switch 2 shape: the program title's ExeFS becomes `exefs/`, the program index 0
+    /// title's full game RomFS becomes `romfs/`, and every other add-on goes to `dlc/<id>/romfs`.
+    Switch2ProgramZero,
 }
 
 /// The UNBURGER facts for one game. They are metadata only; the provider decides whether an
@@ -125,15 +140,15 @@ pub struct UnburgerTarget {
     pub required_game_version: &'static str,
     /// The `main` Build ID (40 hex) the Switch 2 IPS must target.
     pub main_build_id_40: &'static str,
-    /// The Switch 2 asset name prefix (XB2) or exact name (XB3). Used for release selection.
+    /// The Switch 2 asset name used for release selection.
     pub switch2_asset_prefix: &'static str,
-    /// Required runtime language slot (`Japanese` for both UNBURGER releases).
+    /// Required runtime language slot (`Japanese` for the supported UNBURGER releases).
     pub required_language: &'static str,
     /// Number of loose RomFS `.bdat` files the Switch 2 archive carries, when known.
     pub bdat_files: Option<u32>,
     /// Non-`bdat` support files expected beside the bdat tree (for example `sortkey.bin`).
     pub support_files: &'static [&'static str],
-    /// True only when the launcher's provider is wired for this game. Both titles are wired.
+    /// True only when the launcher's provider is wired for this game. All three titles are wired.
     pub install_wired: bool,
 }
 
@@ -152,8 +167,13 @@ pub struct GameProfile {
     pub supported_main_build_ids: &'static [&'static str],
     /// ExeFS module names, in the upstream order.
     pub modules: &'static [&'static str],
-    /// The RomFS archive that proves the dump is complete (`bf2.ard` / `bf3.ard`).
+    /// The RomFS archive that proves the dump is complete (`bf2.ard` / `bf3.ard`). XB1 has no
+    /// verified archive name, so it uses `None` and proves completeness through the program-zero
+    /// RomFS title below.
     pub romfs_archive: Option<&'static str>,
+    /// For the Switch 2 program-zero shape, the title id whose RomFS carries the game data.
+    /// `None` for the other layouts.
+    pub romfs_program_title_id: Option<u64>,
     /// Executable base name without the target suffix (`xc2_boot` / `xc3_boot`).
     pub executable: &'static str,
     /// True only when lift/link/Play exist for this title.
@@ -217,6 +237,7 @@ pub static XC2: GameProfile = GameProfile {
     supported_main_build_ids: &["8bef68ed1eebc24bf7278040e63b83f6e417e2e2"],
     modules: &EXEFS_MODULES,
     romfs_archive: Some("bf2.ard"),
+    romfs_program_title_id: None,
     executable: "xc2_boot",
     runtime_available: true,
     nup_layout: NupLayout::BaseDir,
@@ -242,6 +263,7 @@ pub static XC3: GameProfile = GameProfile {
     supported_main_build_ids: &["d93b70bcb9347c11c815f29b6f18bda0c4acbef1"],
     modules: &EXEFS_MODULES,
     romfs_archive: Some("bf3.ard"),
+    romfs_program_title_id: None,
     executable: "xc3_boot",
     runtime_available: true,
     nup_layout: NupLayout::Switch2Dlc,
@@ -258,8 +280,39 @@ pub static XC3: GameProfile = GameProfile {
     },
 };
 
+pub static XC1: GameProfile = GameProfile {
+    kind: GameKind::Xc1,
+    label: "XB1",
+    title: "Xenoblade 1 Definitive Edition",
+    base_title_id: 0x0100_FF50_0E34_A000,
+    program_title_id: 0x0400_FF50_0E34_A001,
+    supported_main_build_ids: &["bb7b2f62784f5faa1282aa5f5c61ef168763dcd7"],
+    modules: &EXEFS_MODULES,
+    // The Switch 2 program's own RomFS is a five-byte placeholder; the game data lives in
+    // program index 0. There is no verified archive file name, so completeness is the program-0
+    // RomFS directory recorded below, never a guessed `bf1.ard`.
+    romfs_archive: None,
+    romfs_program_title_id: Some(0x0400_FF50_0E34_A000),
+    executable: "xc1_boot",
+    // The native `xc1_boot` link lifts the patched ExeFS with the installed nxrecomp and runs the
+    // shared runtime. Play still requires the real lift, link and shader artifacts.
+    runtime_available: true,
+    nup_layout: NupLayout::Switch2ProgramZero,
+    save_folder: "Xenoblade1NS2RecompPC",
+    unburger: UnburgerTarget {
+        repo: "rsc-pl/Xenoblade-DE-Unburger",
+        required_game_version: "2.0.0",
+        main_build_id_40: "bb7b2f62784f5faa1282aa5f5c61ef168763dcd7",
+        switch2_asset_prefix: "xenoblade-1-de-unburger-sw2-",
+        required_language: "Japanese",
+        bdat_files: Some(60),
+        support_files: &[],
+        install_wired: true,
+    },
+};
+
 /// Every known profile, in library order.
-pub const PROFILES: [&GameProfile; 2] = [&XC2, &XC3];
+pub const PROFILES: [&GameProfile; 3] = [&XC2, &XC3, &XC1];
 
 /// The profile with this launcher id, or `None`.
 pub fn profile(id: &str) -> Option<&'static GameProfile> {
@@ -342,5 +395,34 @@ mod tests {
         assert_eq!(XC3.unburger.support_files, &["sortkey.bin"]);
         assert!(XC3.unburger.install_wired);
         assert!(XC2.unburger.install_wired);
+    }
+
+    #[test]
+    fn the_xb1_profile_is_the_switch2_program_zero_target() {
+        assert_eq!(XC1.kind, GameKind::Xc1);
+        assert_eq!(XC1.kind.id(), "xb1de");
+        assert_eq!(
+            XC1.main_build_id(),
+            "bb7b2f62784f5faa1282aa5f5c61ef168763dcd7"
+        );
+        assert!(XC1.matches_build_id("BB7B2F62784F5FAA1282AA5F5C61EF168763DCD7"));
+        assert!(!XC1.matches_build_id("d93b70bcb9347c11c815f29b6f18bda0c4acbef1"));
+        assert_eq!(XC1.romfs_archive, None);
+        assert_eq!(XC1.romfs_program_title_id, Some(0x0400_FF50_0E34_A000));
+        assert_eq!(XC1.nup_layout, NupLayout::Switch2ProgramZero);
+        assert_eq!(XC1.executable, "xc1_boot");
+        assert_eq!(XC1.save_folder, "Xenoblade1NS2RecompPC");
+        assert!(XC1.runtime_available);
+        assert!(XC1.unburger.install_wired);
+        assert_eq!(XC1.unburger.repo, "rsc-pl/Xenoblade-DE-Unburger");
+        assert_eq!(XC1.unburger.required_game_version, "2.0.0");
+        assert_eq!(XC1.unburger.bdat_files, Some(60));
+        assert_eq!(XC1.unburger.required_language, "Japanese");
+        // The program title is 0400FF500E34A001 while the RomFS lives in program index 0.
+        assert_eq!(XC1.program_title_id, 0x0400_FF50_0E34_A001);
+        assert!(XC1.matches_title_id(0x0100_FF50_0E34_B001));
+        assert!(!XC1.matches_title_id(0x0100_E950_0403_8000));
+        assert!(GameKind::Xc1.launcher_available());
+        assert!(GameKind::Xc1.setup_available());
     }
 }

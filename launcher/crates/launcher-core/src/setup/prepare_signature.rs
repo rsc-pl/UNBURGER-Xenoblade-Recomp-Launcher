@@ -57,6 +57,11 @@ pub struct PrepareState {
     pub whole_prepared: Option<u64>,
     pub whole_missing: Option<u64>,
     pub whole_failed: Option<u64>,
+    /// The compute-pipeline pass. Absent on a marker written before compute records were prepared.
+    pub compute: Option<u64>,
+    pub compute_prepared: Option<u64>,
+    pub compute_missing: Option<u64>,
+    pub compute_failed: Option<u64>,
     pub complete: bool,
 }
 
@@ -148,6 +153,10 @@ impl PrepareState {
             whole_prepared: optional_number("whole_prepared"),
             whole_missing: optional_number("whole_missing"),
             whole_failed: optional_number("whole_failed"),
+            compute: optional_number("compute"),
+            compute_prepared: optional_number("compute_prepared"),
+            compute_missing: optional_number("compute_missing"),
+            compute_failed: optional_number("compute_failed"),
             complete,
         })
     }
@@ -157,24 +166,58 @@ impl PrepareState {
     /// `missing > 0` is permitted: that is a shader the runtime reports at the draw, not a failed
     /// preparation. `prepared == 0` with a non-empty set is not.
     pub fn is_ready(&self) -> bool {
+        let counts_cover = self.prepared.saturating_add(self.missing) == self.programs;
+        // A title without a static program list (XB1) may prepare only whole-only or compute records, in
+        // which case there are no part programs; one of those passes then carries the set. An empty
+        // preparation with no program, whole-only or compute record is not finished.
         let programs_ok = self.complete
             && self.failed == 0
-            && self.programs > 0
-            && self.prepared > 0
-            && self.prepared.saturating_add(self.missing) == self.programs;
-        if !programs_ok {
-            return false;
-        }
+            && counts_cover
+            && if self.programs > 0 {
+                self.prepared > 0
+            } else {
+                self.whole.unwrap_or(0) > 0 || self.compute.unwrap_or(0) > 0
+            };
+        programs_ok && self.optional_passes_cover()
+    }
+
+    /// A finished optional preparation that built nothing because every recorded program was
+    /// missing from the translated cache. It is not `Ready`: the marker still says the prewarm
+    /// has work. It is also not corruption, so readiness reports `PrecompilePending` (playable,
+    /// runtime prepares on launch) instead of blocking Play.
+    pub fn is_finished_but_empty(&self) -> bool {
+        self.complete
+            && self.failed == 0
+            && self.prepared == 0
+            && self.prepared.saturating_add(self.missing) == self.programs
+            && (self.programs > 0 || self.whole.unwrap_or(0) > 0 || self.compute.unwrap_or(0) > 0)
+            && self.optional_passes_cover()
+    }
+
+    /// The whole-only and compute passes account for their own sets and nothing in them failed.
+    fn optional_passes_cover(&self) -> bool {
         // A newer marker also accounts for the whole-only pass (the recorded pipelines a Play session
         // drew). When the runtime emits those fields the same rule applies; a truncated or failed
         // whole pass is not a finished preparation. Unlike the program list, a whole-only set may
         // legitimately contain records whose translated shader the cache does not have yet (an
         // unknown pipeline the draw discovers at first use): `missing` accounts for them, so it is
         // enough that prepared + missing cover the set with nothing failed.
-        match (self.whole, self.whole_prepared, self.whole_missing) {
+        let whole_ok = match (self.whole, self.whole_prepared, self.whole_missing) {
             (None, None, None) => true,
             (Some(total), Some(prepared), Some(missing)) => {
                 self.whole_failed.unwrap_or(0) == 0 && prepared.saturating_add(missing) == total
+            }
+            _ => false,
+        };
+        if !whole_ok {
+            return false;
+        }
+        // The compute pass follows the same rule. A record whose translated compute shader is missing
+        // is an unknown pipeline the dispatch discovers, not a failed preparation.
+        match (self.compute, self.compute_prepared, self.compute_missing) {
+            (None, None, None) => true,
+            (Some(total), Some(prepared), Some(missing)) => {
+                self.compute_failed.unwrap_or(0) == 0 && prepared.saturating_add(missing) == total
             }
             _ => false,
         }
@@ -276,9 +319,8 @@ impl PrepareReadiness {
         )
     }
 
-    /// Whether the translated shader cache itself is complete. A non-playable preparation state
-    /// still counts here: the shader step owns translation, while the pipeline prewarm is a
-    /// separate, optional pass.
+    /// Whether the shader cache permits Play, including compatible caches with optional
+    /// pipeline preparation pending.
     pub fn translation_complete(&self) -> bool {
         self.playable()
     }
@@ -375,11 +417,14 @@ pub fn executable_path(game: GameKind, install_root: &Path) -> PathBuf {
 
 /// The directory the runtime resolves relative `[nvn] pipeline_cache` / `pipeline_keys` against:
 /// the Play working directory. XB2 runs from `work/native` (the literal `exefs\<module>` links),
-/// XB3 from the install root.
+/// XB3 and XB1 from the install root.
 pub fn runtime_work_dir(game: GameKind, install_root: &Path) -> PathBuf {
     match game {
         GameKind::Xc2 => install_root.join("work").join("native"),
         GameKind::Xc3 => install_root.to_path_buf(),
+        // The XB1 boot runs with the install root as its working directory (see `xb1::boot_plan`),
+        // so its `pipeline_keys.bin` and `pipeline_cache.bin` sit beside `xc1_boot`.
+        GameKind::Xc1 => install_root.to_path_buf(),
     }
 }
 
@@ -673,15 +718,14 @@ pub fn clear_failure(install_root: &Path) -> Result<bool, String> {
 /// to any of them is a different attempt, so the pending state no longer describes the current
 /// installation and Setup may try again.
 fn failure_matches(failure: &PrepareFailure, current: &PrepareInputs, executable: &Path) -> bool {
-    failure.version == PREPARE_FAILURE_VERSION
-        && failure.inputs.version == current.version
-        && failure.inputs.key_file_path == current.key_file_path
-        && failure.inputs.salt == current.salt
-        && failure.inputs.pipeline_cache == current.pipeline_cache
-        && failure.inputs.prepare_cache == current.prepare_cache
-        && failure.inputs.programs == current.programs
-        && failure.inputs.key_file == current.key_file
-        && executable_matches(&failure.inputs, current, executable)
+    // The optional-pass record describes a preparation attempt, not a translation. Play appending
+    // programs or pipeline keys after the attempt is growth: the same compatibility inputs still
+    // describe the installation, and the runtime prepares the new entries on launch. Only a
+    // deleted program list or key file is a missing artifact that invalidates the record.
+    compatibility_inputs_match(&failure.inputs, current, executable)
+        && failure.version == PREPARE_FAILURE_VERSION
+        && (current.programs != "missing" || failure.inputs.programs == "missing")
+        && (current.key_file != "missing" || failure.inputs.key_file == "missing")
 }
 
 /// The complete readiness decision used by the Setup resume/artifact gate.
@@ -713,6 +757,45 @@ fn readiness_raw(game: GameKind, install_root: &Path, executable: &Path) -> Prep
         Err(error) => return PrepareReadiness::InvalidState(error.to_string()),
     };
     if !state.is_ready() {
+        // A signature that recorded this installation still governs compatibility. A device or
+        // scheme change stays Stale even when the runtime wrote an empty marker; an empty marker
+        // for the same identity is only the optional prewarm having nothing to build.
+        if let Some(signature) = read_signature(install_root) {
+            if signature.version != PREPARE_SIGNATURE_VERSION {
+                return PrepareReadiness::Stale(format!(
+                    "signature version {} (expected {PREPARE_SIGNATURE_VERSION})",
+                    signature.version
+                ));
+            }
+            let current = prepare_inputs(game, install_root, executable);
+            if !compatibility_inputs_match(&signature.inputs, &current, executable) {
+                return PrepareReadiness::Stale(describe_input_change(
+                    &signature.inputs,
+                    &current,
+                    executable,
+                ));
+            }
+            if signature.state_sha256 != sha256_hex(&bytes) {
+                if signature.state_key.is_empty() {
+                    return PrepareReadiness::Stale(
+                        "prepare.state was rewritten after the signature, and the older signature does not record the runtime preparation identity"
+                            .into(),
+                    );
+                }
+                if !prepare_key_compatible(&signature.state_key, &state.key) {
+                    return PrepareReadiness::Stale(
+                        "the runtime preparation identity changed (GPU, driver, pipeline-cache UUID, scheme or salt)"
+                            .into(),
+                    );
+                }
+            }
+        }
+        if state.is_finished_but_empty() {
+            return PrepareReadiness::PrecompilePending(
+                "the optional preparation ran but built no pipelines; the runtime prepares them on launch"
+                    .into(),
+            );
+        }
         return PrepareReadiness::InvalidState(format!(
             "complete {}, failed {}, prepared {}/{}, missing {}",
             state.complete, state.failed, state.prepared, state.programs, state.missing
@@ -994,7 +1077,7 @@ programs: 2\nprepared: 2\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
     }
 
     #[test]
-    fn a_failed_prewarm_is_playable_until_its_inputs_change() {
+    fn a_failed_prewarm_is_playable_through_growth_but_not_a_missing_artifact() {
         let (root, exe) = installed("precompile-pending");
         write_signature(GameKind::Xc2, root.path(), &exe).unwrap();
         assert!(readiness(GameKind::Xc2, root.path(), &exe).is_ready());
@@ -1018,14 +1101,23 @@ programs: 2\nprepared: 2\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         assert!(pending.translation_complete());
         assert!(!pending.is_ready());
 
-        // A different program list is a different attempt: the old pending record no longer
-        // describes the installation, so Setup may try again.
+        // A different program list after a Play session is growth, not a different failed attempt:
+        // the optional prewarm stays pending and Play must not be blocked.
         write(
             &root.path().join("shader_cache/programs.bin"),
             b"MPRPRG01-changed",
         );
-        let retryable = readiness(GameKind::Xc2, root.path(), &exe);
-        assert!(!retryable.playable(), "{retryable:?}");
+        let grown = readiness(GameKind::Xc2, root.path(), &exe);
+        assert!(
+            matches!(&grown, PrepareReadiness::PrecompilePending(detail) if detail.contains("crashed")),
+            "{grown:?}"
+        );
+        assert!(grown.playable());
+        // A deleted program list is a missing artifact, not growth: the shader records must be
+        // prepared again before Play is claimed.
+        fs::remove_file(root.path().join("shader_cache/programs.bin")).unwrap();
+        let missing = readiness(GameKind::Xc2, root.path(), &exe);
+        assert!(!missing.playable(), "{missing:?}");
 
         // A successful pass supersedes the failure record.
         write(
@@ -1039,6 +1131,32 @@ programs: 2\nprepared: 2\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         write_signature(GameKind::Xc2, root.path(), &exe).unwrap();
         assert!(read_failure(root.path()).is_none());
         assert!(readiness(GameKind::Xc2, root.path(), &exe).is_ready());
+    }
+
+    #[test]
+    fn an_empty_optional_preparation_is_pending_not_invalid() {
+        let (root, exe) = installed("empty-prepare");
+        // A finished marker that built no pipelines because every recorded program was missing from
+        // the translated cache is a pending optional prewarm, not a broken installation.
+        write(
+            &root.path().join("shader_cache/prepare.state"),
+            GOOD_STATE
+                .replace("prepared: 2\nmissing: 0", "prepared: 0\nmissing: 2")
+                .as_bytes(),
+        );
+        let pending = readiness(GameKind::Xc2, root.path(), &exe);
+        assert!(
+            matches!(&pending, PrepareReadiness::PrecompilePending(detail) if detail.contains("built no pipelines")),
+            "{pending:?}"
+        );
+        assert!(pending.playable());
+        assert!(!pending.is_ready());
+        // A genuinely truncated marker is still invalid.
+        write(
+            &root.path().join("shader_cache/prepare.state"),
+            GOOD_STATE.replace("complete: 1", "complete: 0").as_bytes(),
+        );
+        assert!(!readiness(GameKind::Xc2, root.path(), &exe).playable());
     }
 
     #[test]
@@ -1220,5 +1338,69 @@ programs: 2\nprepared: 2\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         let (keys, cache) = prepare_paths(GameKind::Xc3, root.path());
         assert_eq!(keys, root.path().join("pipeline_keys.bin"));
         assert_eq!(cache, root.path().join("pipeline_cache.bin"));
+    }
+
+    #[test]
+    fn a_compute_pass_is_accounted_for_when_the_runtime_writes_it() {
+        let ready = PrepareState::parse(&format!(
+            "{GOOD_STATE}compute: 2\ncompute_prepared: 1\ncompute_missing: 1\ncompute_failed: 0\n"
+        ))
+        .unwrap();
+        assert!(ready.is_ready());
+        let failed = PrepareState::parse(&format!(
+            "{GOOD_STATE}compute: 2\ncompute_prepared: 1\ncompute_missing: 1\ncompute_failed: 1\n"
+        ))
+        .unwrap();
+        assert!(!failed.is_ready());
+        let uncovered = PrepareState::parse(&format!(
+            "{GOOD_STATE}compute: 2\ncompute_prepared: 1\ncompute_missing: 0\ncompute_failed: 0\n"
+        ))
+        .unwrap();
+        assert!(!uncovered.is_ready());
+        // A truncated block is malformed, never silently ignored.
+        let truncated = PrepareState::parse(&format!("{GOOD_STATE}compute: 2\n")).unwrap();
+        assert!(!truncated.is_ready());
+        // A marker without the block (an older runtime) keeps the older rule.
+        let older = PrepareState::parse(GOOD_STATE).unwrap();
+        assert!(older.is_ready());
+
+        // A compute-only preparation has no part programs and no whole-only records; the compute pass is the set.
+        let compute_only = PrepareState::parse(
+            "key: scheme=5 programs=0 rasters=1 keys=0123456789abcdef keyrecords=1 whole=0 compute=1 gpu=GPU driver=1 api=2 cache=abc salt=\n\
+             programs: 0\nprepared: 0\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n\
+             compute: 1\ncompute_prepared: 1\ncompute_missing: 0\ncompute_failed: 0\n",
+        )
+        .unwrap();
+        assert!(compute_only.is_ready());
+    }
+
+    #[test]
+    fn xb1_prepare_paths_follow_the_install_root_working_directory() {
+        let (root, _) = installed("xb1");
+        write(&root.path().join("pipeline_keys.bin"), b"NXPKEYS2root");
+        let (keys, cache) = prepare_paths(GameKind::Xc1, root.path());
+        assert_eq!(keys, root.path().join("pipeline_keys.bin"));
+        assert_eq!(cache, root.path().join("pipeline_cache.bin"));
+        // The XB1 boot runs from the install root, so a key file placed there is the one the
+        // runtime appends; the XB2 work folder is not involved.
+        assert!(!keys.starts_with(root.path().join("work")));
+    }
+
+    #[test]
+    fn a_whole_only_preparation_with_no_part_programs_is_finished() {
+        let state = PrepareState::parse(
+            "key: scheme=4 programs=0 rasters=1 keys=0123456789abcdef keyrecords=2 gpu=GPU driver=1 api=2 cache=abc salt=\n\
+             programs: 0\nprepared: 0\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n\
+             whole: 2\nwhole_prepared: 1\nwhole_missing: 1\nwhole_failed: 0\n",
+        )
+        .unwrap();
+        assert!(state.is_ready());
+        // Without any whole record the same counts describe an empty, unfinished pass.
+        let empty = PrepareState::parse(
+            "key: scheme=4 programs=0 rasters=1 keys=0123456789abcdef keyrecords=0 gpu=GPU driver=1 api=2 cache=abc salt=\n\
+             programs: 0\nprepared: 0\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n",
+        )
+        .unwrap();
+        assert!(!empty.is_ready());
     }
 }

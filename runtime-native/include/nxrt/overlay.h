@@ -196,6 +196,10 @@ public:
     // A drawn arrow at a window pixel (test aid, S28: a screenshot of the game's own frame does not contain the OS cursor). Any thread.
     void set_pointer(bool show, float x, float y, bool in_screenshots);
 
+    // A short toast ("Screenshot saved"), shown for a few seconds even when the menu is hidden. Any thread; the
+    // presenting thread draws it. It is not part of the game picture and never appears in a composed screenshot.
+    void notify(const std::string& text, bool ok);
+
     // Optional per-frame foreground HUD callback (runs on the presenting thread inside the ImGui frame, even when the F1 menu is hidden).
     // Pass an empty std::function to clear. Thread-safe.
     void set_hud_callback(std::function<void(const HudCanvas&)> fn);

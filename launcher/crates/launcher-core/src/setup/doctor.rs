@@ -64,6 +64,9 @@ pub struct DoctorInputs<'a> {
     pub game: crate::game::GameKind,
     pub python: Option<&'a Path>,
     pub search_python: bool,
+    /// Titles whose Setup never runs the upstream engine or a Python lifter do not need a native
+    /// interpreter; the check still records it as not required instead of failing the machine.
+    pub python_required: bool,
     pub zig: Option<&'a Path>,
     pub search_zig: bool,
     pub install_root: &'a Path,
@@ -90,6 +93,7 @@ impl<'a> DoctorInputs<'a> {
             game: crate::game::GameKind::Xc2,
             python: None,
             search_python: true,
+            python_required: true,
             zig: None,
             search_zig: true,
             install_root,
@@ -507,16 +511,19 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
     let mut reason = None;
 
     let python = find_native_python(inputs.python, inputs.search_python);
-    let python_ok = inputs.host_is_linux && python.is_some();
+    let python_ok = inputs.host_is_linux && (python.is_some() || !inputs.python_required);
     checks.push(DoctorCheck {
         id: "python",
         title: "Native Python",
         ok: python_ok,
         warning: false,
-        detail: match (&python, inputs.host_is_linux) {
-            (Some(path), true) => format!("{} is a native Linux executable", path.display()),
-            (None, true) => "no native Linux Python (python3) was found; a Windows python.exe is not executed under Proton".into(),
-            (_, false) => "the native setup engine requires a Linux host".into(),
+        detail: match (&python, inputs.host_is_linux, inputs.python_required) {
+            (Some(path), true, _) => format!("{} is a native Linux executable", path.display()),
+            (None, true, false) => {
+                "not required: this title's Setup does not run the upstream engine or a Python lifter".into()
+            }
+            (None, true, true) => "no native Linux Python (python3) was found; a Windows python.exe is not executed under Proton".into(),
+            (_, false, _) => "the native setup engine requires a Linux host".into(),
         },
     });
     if !python_ok && reason.is_none() {
@@ -569,6 +576,8 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
         }
     }
 
+    // Every native Linux target compiles the shared runtime, so the host C++ toolchain and its
+    // codec development files are a Setup prerequisite for each of them, XB1 included.
     if inputs.build_target == crate::runtime::BuildTarget::LinuxGnu && inputs.host_is_linux {
         let check = check_native_runtime_tools();
         let ok = check.ok;
@@ -652,6 +661,9 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
     let lift = match inputs.game {
         crate::game::GameKind::Xc3 => crate::setup::xb3::xb3_lift_complete(inputs.install_root),
         crate::game::GameKind::Xc2 => lift_is_reusable(inputs.install_root),
+        crate::game::GameKind::Xc1 => {
+            crate::setup::xb1::xb1_patched_exefs_complete(inputs.install_root)
+        }
     };
     checks.push(DoctorCheck {
         id: "lift",
@@ -810,6 +822,48 @@ mod tests {
         assert!(report.checks[0]
             .detail
             .contains("not executed under Proton"));
+    }
+
+    #[test]
+    fn xb1_checks_the_native_runtime_build_tools() {
+        let root = TempDir::new("xb1-native-tools");
+        let (python, zig, dump) = fixture(&root.0);
+        let input = GameInput::Dump(dump);
+        let mut d = inputs(&root.0, &input, &python, &zig);
+        d.build_target = crate::runtime::BuildTarget::LinuxGnu;
+        d.game = crate::game::GameKind::Xc1;
+        let report = evaluate_doctor(&d);
+        // XB1 compiles the shared runtime through build_native_boot.sh, so the toolchain check
+        // must run. Its result depends on the host, so only its presence is asserted here.
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.id == "native-runtime"),
+            "XB1 Setup must report the native runtime build tools: {:?}",
+            report.checks
+        );
+    }
+
+    #[test]
+    fn a_title_without_a_python_step_does_not_require_python() {
+        let root = TempDir::new("no-python-xb1");
+        let (_, zig, dump) = fixture(&root.0);
+        let input = GameInput::Dump(dump);
+        let python = root.0.join("python3");
+        let mut d = inputs(&root.0, &input, &python, &zig);
+        d.python = None;
+        d.search_python = false;
+        d.python_required = false;
+        let report = evaluate_doctor(&d);
+        assert!(report.ok, "{:?}", report.checks);
+        let check = report
+            .checks
+            .iter()
+            .find(|check| check.id == "python")
+            .expect("python check");
+        assert!(check.ok);
+        assert!(check.detail.contains("not required"), "{}", check.detail);
     }
 
     #[test]

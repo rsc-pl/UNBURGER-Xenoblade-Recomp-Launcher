@@ -11,12 +11,12 @@ the executable contract.
 | ExeFS modules | `<install>/build/exefs-patched` (IPS applied) or the vanilla dump |
 | Lifted C++ | `<install>/build/lift/<module>/module_<module>.cpp` |
 | Shared runtime archives | the managed runtime build directory (`NXRT_GFX_BUILD`, default `$XDG_CACHE_HOME/xenoblade-launcher/runtime-build`) |
-| Upstream boot sources | `runtime-native/vendor/xc2/src` (XC2) or the pinned payload tree (XB3) |
+| Upstream boot sources | `runtime-native/vendor/xc2/src` (XC2), the pinned payload tree (XB3) or `runtime-native/vendor/xc3` (XB1) |
 | Managed Python | `<install>/work/python-venv/bin/python` |
 
 | Output | Meaning |
 |---|---|
-| `<install>/xc2_boot` / `<install>/xc3_boot` | monolithic ELF |
+| `<install>/xc2_boot` / `<install>/xc3_boot` / `<install>/xc1_boot` | monolithic ELF |
 | `<install>/build/native/install-manifest.json` | link identity and ABI record |
 | `<install>/build/native/lift/` | per-module static archives |
 | `<install>/work/native/` | objects, depfiles, logs and the XC2 shim links |

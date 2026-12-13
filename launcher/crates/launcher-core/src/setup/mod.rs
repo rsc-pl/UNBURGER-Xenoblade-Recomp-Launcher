@@ -45,11 +45,13 @@ pub mod session;
 pub mod shader;
 pub mod shader_census;
 pub mod venv;
+pub mod xb1;
 pub mod xb3;
 
 pub use archive_shaders::{
-    known_archive_names, native_shaders_complete, scan as scan_archive_shaders,
-    ArchiveShaderLayout, ArchiveShaderTools, ShaderArtifacts, ShaderStamp,
+    known_archive_names, native_shaders_complete, native_shaders_step_complete,
+    pipeline_keys_recorded, scan as scan_archive_shaders, ArchiveShaderLayout, ArchiveShaderTools,
+    ShaderArtifacts, ShaderStamp,
 };
 pub use bootstrap::{
     bootstrap_payload, detect_existing_nup_dump, install_payload_identity, is_development_checkout,
@@ -109,6 +111,16 @@ pub use venv::{
     command_plan, configure_nxrecomp, ensure_venv, nxrecomp_source, site_packages, VenvCommandPlan,
     VenvError, VenvLayout, VenvOptions, VenvProvision, IMPORT_SNIPPET, NXRECOMP_LINK_DIR,
     NXRECOMP_PTH, PIP_PACKAGES, REQUIRED_IMPORTS, VENV_RELATIVE_DIR,
+};
+pub use xb1::{
+    boot_plan as xb1_boot_plan, ensure_xb1_nxrt_ini, probe_xb1_native_build,
+    resolve_xb1_build_script, stage_xb1_vanilla_exefs, write_xb1_native_manifest, xb1_ingest,
+    xb1_ingest_complete, xb1_lift_complete, xb1_lift_current, xb1_native_build_command,
+    xb1_native_lift, xb1_native_link_reusable, xb1_native_link_reusable_with, xb1_native_ready,
+    xb1_native_run_command, xb1_patch_present, xb1_patched_exefs_complete, xb1_prepare_command,
+    xb1_staging_command, xb1_stub_hash, xb1_verified_lift, Xb1BootPlan, Xb1Gfx, Xb1LinkIdentity,
+    Xb1Paths, XB1_EXECUTABLE, XB1_LIFT_RECORDS_REL, XB1_NATIVE_BUILD_SCRIPT_REL,
+    XB1_NATIVE_MANIFEST_REL, XB1_PATCHED_EXEFS_REL, XB1_REQUIRED_LANGUAGE, XB1_SHADER_CACHE_REL,
 };
 pub use xb3::{
     boot_plan as xb3_boot_plan, ensure_xb3_nxrt_ini,
@@ -450,7 +462,7 @@ pub struct SetupInvocation {
     pub env: Vec<(String, String)>,
 }
 
-/// The upstream Python engine, selected by mode. It is the only setup engine implemented today.
+/// The upstream Python setup engine, selected by mode.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamPythonSetup {
     pub mode: SetupMode,

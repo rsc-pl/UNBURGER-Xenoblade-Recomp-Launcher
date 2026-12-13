@@ -32,6 +32,7 @@
 
 #ifndef _WIN32
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #endif
 
@@ -1449,12 +1450,18 @@ bool ShaderCache::open(const std::string& dir) {
     const bool want_ondemand = nxrt::config_get_bool("nvn", "ondemand", true);
     if (want_ondemand && !ond_harness_.empty()) {
         ond_batch_ = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "ondemand_batch", 64), 1, 64));
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        ond_jobs_ = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "ondemand_jobs", std::clamp<int64_t>(hw / 8, 1, 4)), 1, 16));
+        ond_coalesce_ms_ = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "ondemand_coalesce_ms", 20), 0, 500));
+        ond_max_items_ = static_cast<size_t>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "ondemand_queue", 4096), 1, 65536));
+        ond_nice_ = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "ondemand_nice", 10), 0, 19));
+        ond_priority_ = nxrt::config_get_str("nvn", "ondemand_priority", "below");
         ond_attempts_ = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "ondemand_attempts", 2), 1, 8));
         ond_wait_ms_ = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "ondemand_wait_ms", 2000), 0, 30000));
         ond_child_ms_ = static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "ondemand_child_ms", 120000), 1000, 600000));
         ond_enabled_.store(true, std::memory_order_release);
-        NXLOG_I("nvn", "on-demand shaders: %s (batch %d, first-use wait %d ms, %d attempts)", ond_harness_.c_str(), ond_batch_,
-                ond_wait_ms_, ond_attempts_);
+        NXLOG_I("nvn", "on-demand shaders: %s (batch %d, %d jobs, coalesce %d ms, queue %zu, priority %s, first-use wait %d ms, %d attempts)",
+                ond_harness_.c_str(), ond_batch_, ond_jobs_, ond_coalesce_ms_, ond_max_items_, ond_priority_.c_str(), ond_wait_ms_, ond_attempts_);
     } else if (want_ondemand) {
         NXLOG_I("nvn", "on-demand shaders off: no harness (set [nvn] ondemand_harness / NXRT_NVN_SHADER_HARNESS)");
     }
@@ -2042,6 +2049,30 @@ void kill_child_group(DWORD pid) {
 void kill_child_group(DWORD) {}
 #endif
 
+// The translator is background work: it must lose the CPU to the guest, the render thread and the audio sink. On Windows the
+// worker runs in the below-normal band (or idle) and the child gets the same priority class; on Linux both get a positive
+// nice value. The child's class is part of the CreateProcess flags, so it is also inherited by the harness's own translation
+// threads. [nvn] ondemand_priority = normal | below | idle, [nvn] ondemand_nice = 0..19 (default 10).
+DWORD ondemand_priority_class(const std::string& mode) {
+    if (mode == "idle") return IDLE_PRIORITY_CLASS;
+    if (mode == "normal") return NORMAL_PRIORITY_CLASS;
+    return BELOW_NORMAL_PRIORITY_CLASS;
+}
+
+void set_ondemand_worker_priority(const std::string& mode, int nice_units) {
+#if defined(_WIN32)
+    const int band = mode == "idle" ? THREAD_PRIORITY_LOWEST : mode == "normal" ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL;
+    SetThreadPriority(GetCurrentThread(), band);
+#else
+    (void)mode;
+    if (nice_units <= 0) return;
+    errno = 0;
+    const int current = getpriority(PRIO_PROCESS, 0);
+    if (current != -1 || errno == 0)
+        setpriority(PRIO_PROCESS, 0, std::min(19, current + nice_units));   // best effort: lowering nice needs a privilege
+#endif
+}
+
 }  // namespace
 
 void ShaderCache::request_ondemand(const std::string& hash, const uint8_t* code, const uint8_t* control, uint32_t code_size) {
@@ -2056,7 +2087,7 @@ void ShaderCache::request_ondemand(const std::string& hash, const uint8_t* code,
         std::lock_guard lk(ond_mu_);
         if (ond_state_.count(hash)) return;   // dedup: one request per hash for the life of the process
         constexpr size_t kCap = 256u << 20;   // a runaway cache fill never costs more than this
-        if (ond_bytes_ + bytes > kCap) {
+        if (ond_bytes_ + bytes > kCap || ond_queue_.size() >= ond_max_items_) {
             over_cap = true;
         } else {
             auto b = std::make_unique<OndemandBlock>();
@@ -2083,7 +2114,12 @@ void ShaderCache::start_ondemand() {
     // ond_mu_ held by request_ondemand: the new thread only waits on ond_cv_ until the lock is released.
     if (ond_started_) return;
     ond_started_ = true;
-    ond_thread_ = std::thread([this] { ondemand_worker(); });
+    const std::string priority = ond_priority_;
+    const int nice_units = ond_nice_;
+    ond_thread_ = std::thread([this, priority, nice_units] {
+        set_ondemand_worker_priority(priority, nice_units);
+        ondemand_worker();
+    });
 }
 
 void ShaderCache::ondemand_worker() {
@@ -2093,6 +2129,16 @@ void ShaderCache::ondemand_worker() {
             std::unique_lock lk(ond_mu_);
             ond_cv_.wait(lk, [this] { return ond_stop_ || !ond_queue_.empty(); });
             if (ond_stop_) return;
+            // A burst of first-use blocks gets one harness start, not one per block. New misses arrive at frame rate while
+            // a batch runs and are already taken together after it; this short window also catches the blocks a single
+            // area transition queues at once. A single block is held at most ond_coalesce_ms_.
+            if (ond_coalesce_ms_ > 0 && ond_waiters_ == 0 && ond_queue_.size() < static_cast<size_t>(std::max(1, ond_batch_))) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ond_coalesce_ms_);
+                ond_cv_.wait_until(lk, deadline, [this] {
+                    return ond_stop_ || ond_waiters_ > 0 || ond_queue_.size() >= static_cast<size_t>(std::max(1, ond_batch_));
+                });
+                if (ond_stop_) return;
+            }
             const size_t n = std::min<size_t>(ond_queue_.size(), static_cast<size_t>(std::max(1, ond_batch_)));
             batch.assign(ond_queue_.begin(), ond_queue_.begin() + static_cast<std::ptrdiff_t>(n));
             ond_queue_.erase(ond_queue_.begin(), ond_queue_.begin() + static_cast<std::ptrdiff_t>(n));
@@ -2102,6 +2148,7 @@ void ShaderCache::ondemand_worker() {
 }
 
 void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
+    const auto batch_t0 = std::chrono::steady_clock::now();
     std::map<std::string, OndemandBlock> blocks;
     {
         std::lock_guard lk(ond_mu_);
@@ -2161,7 +2208,7 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
     std::map<std::string, OndemandResult> results;
     if (wrote && !ond_harness_.empty()) {
         const std::string cmd = quote_arg(ond_harness_) + " --batch " + quote_arg(in.string()) + " --out " + quote_arg(out.string()) +
-                                " --jobs 4 --no-val";
+                                " --jobs " + std::to_string(ond_jobs_) + " --no-val";
         STARTUPINFOA si{};
         si.cb = sizeof si;
         PROCESS_INFORMATION pi{};
@@ -2174,7 +2221,8 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
         }
         std::vector<char> cmdline(cmd.begin(), cmd.end());
         cmdline.push_back('\0');
-        if (CreateProcessA(ond_harness_.c_str(), cmdline.data(), nullptr, nullptr, TRUE, CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si,
+        const DWORD spawn_flags = CREATE_NEW_PROCESS_GROUP | ondemand_priority_class(ond_priority_);
+        if (CreateProcessA(ond_harness_.c_str(), cmdline.data(), nullptr, nullptr, TRUE, spawn_flags, nullptr, nullptr, &si,
                            &pi)) {
             const ULONGLONG t0 = GetTickCount64();
             bool killed = false;
@@ -2230,6 +2278,7 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
         }
     }
 
+    size_t installed = 0;
     for (auto& [h, b] : blocks) {
         bool ok = false;
         std::string why = fail;
@@ -2302,6 +2351,7 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
         }
 
         if (ok) {
+            ++installed;
             ondemand_mark(h, true, "");
             NXLOG_I("nvn", "shader %s: translated on demand and installed", h.c_str());
             continue;
@@ -2328,6 +2378,9 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
             NXLOG_W("nvn", "shader %s: on-demand translation failed: %s (left in the dump folder for Setup)", h.c_str(), why.c_str());
         }
     }
+    const double batch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_t0).count();
+    NXLOG_I("nvn", "on-demand batch: %zu block(s), %d job(s), %zu installed, %.0f ms (queue %zu)", blocks.size(), ond_jobs_, installed,
+            batch_ms, ondemand_queued());
     std::error_code rm;
     std::filesystem::remove_all(work, rm);   // the .spv and the results row are installed; the corpus and log are not needed
 }
@@ -2359,12 +2412,17 @@ bool ShaderCache::wait_ondemand(const std::string& hash, int timeout_ms) {
     // later binds relink it as the batches install (the draw is skipped for those frames only).
     // A small queue (the single new block a new area usually needs) still gets the bounded wait.
     if (ond_queue_.size() > std::max<size_t>(2 * static_cast<size_t>(std::max(1, ond_batch_)), 8)) return false;
+    // A game thread is blocked on this block: do not wait out the coalescing window, and let the worker start this
+    // batch ahead of the background misses that arrived with it.
+    ++ond_waiters_;
+    ond_cv_.notify_all();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     ond_cv_.wait_until(lk, deadline, [this, &hash] {
         if (ond_stop_) return true;
         auto s = ond_state_.find(hash);
         return s == ond_state_.end() || s->second.status != OndemandState::Queued;
     });
+    --ond_waiters_;
     auto s = ond_state_.find(hash);
     return s != ond_state_.end() && s->second.status == OndemandState::Ready;
 }
@@ -2381,6 +2439,11 @@ bool ShaderCache::ondemand_enabled() const { return ond_enabled_.load(std::memor
 size_t ShaderCache::ondemand_translated() const { return ond_translated_.load(std::memory_order_relaxed); }
 
 size_t ShaderCache::ondemand_failed() const { return ond_failed_.load(std::memory_order_relaxed); }
+
+size_t ShaderCache::ondemand_queued() const {
+    std::lock_guard lk(ond_mu_);
+    return ond_queue_.size();
+}
 
 size_t ShaderCache::loaded() const {
     std::lock_guard lk(lock_);
@@ -2408,19 +2471,37 @@ static std::string exe_folder() {
 }
 
 namespace {
+// The process cache (shader_cache()) is the one the hitch line and the gauges describe. A test cache is not registered.
+std::atomic<const ShaderCache*> g_ondemand_gauge_cache{nullptr};
+uint64_t hitch_ondemand_translated() {
+    const ShaderCache* c = g_ondemand_gauge_cache.load(std::memory_order_acquire);
+    return c ? static_cast<uint64_t>(c->ondemand_translated()) : 0;
+}
+int64_t hitch_ondemand_queued() {
+    const ShaderCache* c = g_ondemand_gauge_cache.load(std::memory_order_acquire);
+    return c ? static_cast<int64_t>(c->ondemand_queued()) : 0;
+}
 // Gauges (nxrt/gauge.h) for the process cache. Declared after the cache in shader_cache(), so it is destroyed before the cache.
 struct ShaderCacheGauges {
     explicit ShaderCacheGauges(const ShaderCache& c) {
+        g_ondemand_gauge_cache.store(&c, std::memory_order_release);
         nxrt::gauge_register("nvn.shaders.loaded", [&c] { return static_cast<int64_t>(c.loaded()); });
         nxrt::gauge_register("nvn.shaders.missing", [&c] { return static_cast<int64_t>(c.missing()); });
         nxrt::gauge_register("nvn.shaders.ondemand_translated", [&c] { return static_cast<int64_t>(c.ondemand_translated()); });
         nxrt::gauge_register("nvn.shaders.ondemand_failed", [&c] { return static_cast<int64_t>(c.ondemand_failed()); });
+        nxrt::gauge_register("nvn.shaders.ondemand_queued", [&c] { return static_cast<int64_t>(c.ondemand_queued()); });
+        // The hitch line then says whether a slow frame ended after translations were installed, or while blocks were still
+        // queued (the latter is a translation backlog, not a pipeline-compile pause).
+        nxrt::hitch_add_counter("ondemand_translated", &hitch_ondemand_translated);
+        nxrt::hitch_add_level("ondemand_queue", &hitch_ondemand_queued);
     }
     ~ShaderCacheGauges() {
+        g_ondemand_gauge_cache.store(nullptr, std::memory_order_release);
         nxrt::gauge_unregister("nvn.shaders.loaded");
         nxrt::gauge_unregister("nvn.shaders.missing");
         nxrt::gauge_unregister("nvn.shaders.ondemand_translated");
         nxrt::gauge_unregister("nvn.shaders.ondemand_failed");
+        nxrt::gauge_unregister("nvn.shaders.ondemand_queued");
     }
 };
 }  // namespace

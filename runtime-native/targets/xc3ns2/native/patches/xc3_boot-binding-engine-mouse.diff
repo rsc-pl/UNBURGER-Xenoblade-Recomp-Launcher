@@ -9,7 +9,7 @@
  
  #include <memory>
  #include <atomic>
-@@ -255,6 +257,91 @@
+@@ -210,6 +212,91 @@
      const HWND fg = ::GetForegroundWindow();
      const bool focused = own && fg == own;
      const bool menu_blocked = nxrt::play::overlay_blocks_game();
@@ -101,7 +101,7 @@
      // one line the first time a mapped key is down, so a hands-on session can be told from "the keyboard is not seen"
      static bool said_focus = false;
      if (!said_focus && own && (down('W') || down(VK_SPACE) || down(VK_RETURN) || down(VK_ESCAPE) || down('A'))) {
-@@ -262,29 +349,69 @@
+@@ -217,29 +304,69 @@
          NXLOG_I("input", "keyboard seen: window %p, foreground %p (%s)", static_cast<void *>(own), static_cast<void *>(fg),
                  focused ? "keys go to the game" : "the game does not have the focus: keys are ignored");
      }
@@ -193,8 +193,8 @@
 +        }
      }
      if (focused) {
-         // F12: write the next presented frame as shots_manual/shot_NNNN.png (RGBA8). Works any time, also mid-cutscene.
-@@ -352,8 +479,11 @@
+         // F9 or Ctrl+F11: trace the next presented frame (plain F11 is fullscreen toggle in play mode).
+@@ -270,8 +397,11 @@
      // mouse -> touch (HANDOVER 86.14): the 3.0.0 guest ignores the pad's button bits, so the menu can still be driven by clicking
      // it. Left button down = one finger at the pointer, scaled from the window's client area to the 1280x720 touch screen.
      // XC2_NO_TOUCH=1 turns it off.
@@ -207,7 +207,7 @@
          POINT pt{};
          RECT rc{};
          if (::GetCursorPos(&pt) && ::ScreenToClient(own, &pt) && ::GetClientRect(own, &rc)) {
-@@ -2585,16 +2715,12 @@
+@@ -2502,16 +2632,12 @@
                  return 0;
              }
          }
@@ -227,7 +227,7 @@
      auto input_src = std::make_shared<LiveInput>();
      {
          nxrt::hid::InputSnapshot snap{};
-@@ -2604,11 +2730,11 @@
+@@ -2521,11 +2647,11 @@
          snap.npad[9].style = nxrt::hid::NpadStyle::Handheld;
          input_src->set(snap);
          route::g_route_t0 = std::chrono::steady_clock::now();   // the origin XC2_ROUTE_OUT and XC2_ROUTE share
@@ -235,7 +235,7 @@
          std::fprintf(stderr,
 -                     "input: live keyboard/gamepad on (WASD or arrows = move, IJKL = camera, Space/Enter = A, "
 -                     "Backspace/Esc = B, U = X, O = Y, Q = L, E = R, 1/2 = ZL/ZR, Tab or + = PLUS, - = MINUS, "
--                     "Shift/Ctrl = stick clicks, F12 = screenshot into shots_manual\\\\); XC2_NO_INPUT=1 turns it off\n");
+-                     "Shift/Ctrl = stick clicks; XC2_NO_INPUT=1 turns it off\n");
 +                     "input: live keyboard/mouse/gamepad on (WASD or arrows = move, IJKL = look, E/Mouse1/Enter = A, "
 +                     "Space/Backspace/Esc = B, 1/2/3/4 = Y/A/B/X, Q/R = ZL/ZR, G/F = L/R, Tab = PLUS, V = MINUS, "
 +                     "M = left stick, Z/C or the wheel = d-pad, Left Ctrl = right stick, mouse = camera; every key is "
@@ -243,7 +243,7 @@
      }
      if (const char* press = std::getenv("XC2_PRESS")) {
          std::shared_ptr<nxrt::hid::ManualInputSource> src = input_src;   // presses land in the live source too
-@@ -2741,6 +2867,22 @@
+@@ -2658,6 +2784,22 @@
      g_sdk_base = module_base("sdk");
      g_rtld_base = module_base("rtld");
  

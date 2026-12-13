@@ -1,11 +1,11 @@
-# INI Reference: XC2 NS2 Recomp Runtime (`nxrt.ini`)
+# INI reference: Xenoblade recomp runtime (`nxrt.ini`)
 
 **Source of truth:** the upstream `config/keys.tsv` table in the pinned v0.4.0 tree, plus the
 keys the bundled native runtime reads that the table does not list.
 **Template:** the upstream `config/nxrt.ini.in`.
 
-This page is a maintained reference to the keys that apply to Xenoblade 2, Xenoblade 3 and the
-shared runtime, not a generated artifact. Every entry below is a runtime key read from `nxrt.ini`
+This page documents the configuration keys for Xenoblade 1 Definitive Edition, Xenoblade 2,
+Xenoblade 3 and the shared runtime. Every entry below is a runtime key read from `nxrt.ini`
 (or its environment override). The launcher UI edits only a subset; the rest remain available for
 diagnostics and advanced users. Keys that belong only to a title this launcher does not support
 are omitted.
@@ -24,8 +24,8 @@ A key the pinned upstream table lists for another title appears only when the sh
 parses it, and the column then names the shared implementation. Paths under `runtime-native/` are
 relative to this repository.
 
-- **Sections:** 46
-- **Keys:** 389
+- **Sections:** 47
+- **Keys:** 393
 - **Environment-only rows with no ini section/key:** 4
 
 ## Per-title boot defaults (runtime)
@@ -59,6 +59,20 @@ The companion one-shot field `Info::pool_mirror_igpu_mb` is used only on an inte
 device-local heap is at least 16 GiB (`nvn_mirror_cap.h`, `kIgpuMirrorMinVram`); XC3 registers
 `2048` MiB there. An explicit GPU keeps the card-derived quarter-of-VRAM budget, and an explicit
 `[nvn] pool_mirror_mb` still wins over both.
+
+Xenoblade 1 Definitive Edition (`runtime-native/games/xc1de/xc1de_data.cpp`, `kIniDefaults`)
+registers the following boot defaults:
+
+| Section/key | Value | Purpose |
+|---|---|---|
+| `[nvn] gob_switch1` | `1` | Uses the Tegra X1 GOB byte order required by the title's textures. |
+| `[nvn] earlyz_fs` | `auto` | Recognises light-list writers through the render target and mask formats. |
+| `[nvn] mirror_capture` | `auto` | Captures guest pool data when the memory budget permits. |
+| `[nvn] snapshot_instances` | `auto` | Avoids duplicating instance data already captured by the pool mirror. |
+| `[nvn] present_ahead` | `auto` | Lets the runtime select the presentation lead. |
+| `[nvn] mirror_gfx_storage_writeback` | `0` | Keeps graphics storage writes in the captured copy. |
+| `[nvn] front_face_mode` | `2` | Preserves the title's front-face convention. |
+| `[nvn] pipeline_cache_save` | `true` (non-Windows) | Saves the driver pipeline cache between runs. |
 
 ## Baseline template (`config/nxrt.ini.in`)
 
@@ -256,7 +270,7 @@ a change applies while the game runs. The launcher's In-Game Features page edits
 | `volume` | `1.0` | `NXRT_AUDIO_VOLUME` | `src/services/audio_sink.cpp`, `src/services/audio_xaudio2.cpp` | Master volume, from `0.0` (silent) to `1.0`. Values outside that range are clamped. Applied by the XAudio2 sink. The F1 settings menu's Audio page edits the same value in `controls.ini` (`[audio] volume`), which applies when this key and `NXRT_AUDIO_VOLUME` are not set. |
 | `device` | `default` | `NXRT_AUDIO_DEVICE` | `src/services/audio_xaudio2.cpp`, `src/services/audio_devices.cpp` | Output device for the XAudio2 sink: `default`, an endpoint id, or part of a device's name. See the audio notes below. The Audio page of the F1 menu writes `[audio] device` in `controls.ini`; it applies when this key is not set, at the next start. |
 | `channels` | `2` | `NXRT_AUDIO_CHANNELS` | `src/services/audio.cpp`, `src/services/audren/Integration/HostAudioDevice.cpp` | Channel count the game's audio renderer works with: `6` for 5.1, any other value for stereo. |
-| `out_latency_ms` | `30` | `NXRT_AUDIO_OUT_LATENCY_MS` | `src/services/audio_out.cpp` | audout (the PCM output stream games like Pokopia mix into): how far ahead of the device's play position a buffer is handed back to the game, in ms (0 to 200). The device then always holds the game's own queue plus this margin, so it never runs dry between two game buffers; more is safer against stalls, less is lower latency. Only applies to a sink with a device clock (XAudio2, `paced`). Read once. |
+| `out_latency_ms` | `30` | `NXRT_AUDIO_OUT_LATENCY_MS` | `src/services/audio_out.cpp` | audout (the PCM output stream): how far ahead of the device's play position a buffer is handed back to the game, in ms (0 to 200). The device then always holds the game's own queue plus this margin, so it never runs dry between two game buffers; more is safer against stalls, less is lower latency. Only applies to a sink with a device clock (XAudio2, `paced`). Read once. |
 | `stats_interval` | `10` | `NXRT_AUDIO_STATS_INTERVAL` | `src/services/audio_sink.cpp` | Seconds between the periodic sink stats lines in the log (queue depth average and min..max in ms, underruns, drops, frames/s the game delivered). `0`: off. |
 | `mute_unfocused` | `0` | `none (controls.ini only)` | `src/gfx/play/play.cpp`, `src/services/audio_sink.cpp` | `1` silences the game while its window has no focus (the master volume is kept). Live. |
 
@@ -333,6 +347,15 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `detail` | `1` | `none (controls.ini only)` | `src/gfx/overlay.cpp` | `0` shows the frame rate only, `1` adds the frame time, and `2` also shows the 1% low (the frame rate of the slowest 1% of frames in the last 5 seconds) and the worst frame time in the last half second. The numbers refresh four times a second. |
 | `in_screenshots` | `0` | `none (controls.ini only)` | `src/gfx/overlay.cpp` | `0`: a frame being captured (the test tooling's `@shot`, `[nvn] shot_frames`, or the boot screenshots) is drawn without the counter. `1`: the counter appears in the picture. The self-test step `set:fps_in_shots=1` switches it. |
 
+### `[screenshot]`
+
+| Key | Default | Environment | Read by | Meaning |
+|---|---|---|---|---|
+| `enabled` | `true` | `NXRT_SCREENSHOT_ENABLED` | `src/gfx/screenshot.cpp` | `false` disables the screenshot key and the frame test aid; the F1 page still opens the folder. |
+| `dir` | `screenshots` | `NXRT_SCREENSHOT_DIR` | `src/gfx/screenshot.cpp` | Folder for PNG files. Relative paths resolve against the process working directory; absolute paths can select a different location. Created on demand. |
+| `key` | `F12` | `NXRT_SCREENSHOT_KEY` | `src/gfx/play/play.cpp` | Keyboard key that saves the composed game picture. Any SDL scancode name; the game never receives it. The F1 page shows the bound key. |
+| `frame` | `empty` | `NXRT_SCREENSHOT_FRAME` | `src/gfx/nvn/nvn_present.cpp` | Test aid: capture the composed picture at presented frame N (counted from 1). Not used during normal play. |
+
 ### `[fs]`
 
 | Key | Default | Environment | Read by | Meaning |
@@ -377,7 +400,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
-| `mode` | `off` | `NXRT_HDR_MODE` | `src/gfx/extras/extras_state.cpp` | Off by default since 0.1.4: the film overlay has no HDR10 encode yet, so a cutscene frame came out green on a display Windows reports as HDR; set `auto` (or use the launcher video page) after that is fixed. HDR output: `off`, `auto` (HDR when the display and Windows offer it), `on`, or `native` (as `on`, with the levels the game declares for an HDR TV on Switch 2: the `nn::vi` standard content luminance range is paper white unless `paper_white_nits` is set, the extended range or the NVN2 window content metadata is the content maximum in the swapchain's HDR metadata; NVN2 window colour space and HDR metadata calls are recorded too; one `HDR native:` log line gives the decision). Play mode reads the `[hdr]` section of `controls.ini` instead; this key only applies to code that does not load that file. The environment variable overrides the file in play mode. When the game started with HDR (`auto` or `on`, and the display showed HDR), switching to `off` and back applies live; started with `off`, nothing of HDR is set up (no cost) and turning it on applies at the next start. The F1 menu offers `native` only when the game declares HDR levels (Xenoblade declares none, so there it would change nothing). |
+| `mode` | `off` | `NXRT_HDR_MODE` | `src/gfx/extras/extras_state.cpp` | Off by default. The film overlay does not encode HDR10. HDR output: `off`, `auto` (HDR when the display and Windows offer it), `on`, or `native` (as `on`, with the levels the game declares for an HDR TV on Switch 2: the `nn::vi` standard content luminance range is paper white unless `paper_white_nits` is set, the extended range or the NVN2 window content metadata is the content maximum in the swapchain's HDR metadata; NVN2 window colour space and HDR metadata calls are recorded too; one `HDR native:` log line gives the decision). Play mode reads the `[hdr]` section of `controls.ini` instead; this key only applies to code that does not load that file. The environment variable overrides the file in play mode. When the game started with HDR (`auto` or `on`, and the display showed HDR), switching to `off` and back applies live; started with `off`, nothing of HDR is set up (no cost) and turning it on applies at the next start. The F1 menu offers `native` only when the game declares HDR levels (Xenoblade declares none, so there it would change nothing). |
 | `format` | `auto` | `NXRT_HDR_FORMAT` | `src/gfx/extras/extras_state.cpp` | Swapchain format: `auto` (HDR10 when offered, else scRGB), `hdr10` or `scrgb`. Same reading rules as `hdr` `mode`. Applies live when the HDR scene was set up at the start. |
 | `peak_nits` | `0` | `NXRT_HDR_PEAK_NITS` | `src/gfx/extras/extras_state.cpp` | Peak brightness in nits: `0` takes the display's reported peak (1000 when it reports none), otherwise 200 to 10000. Same reading rules as `hdr` `mode`. Applies live. |
 | `paper_white_nits` | `0` | `NXRT_HDR_PAPER_WHITE_NITS` | `src/gfx/extras/extras_state.cpp` | Brightness of SDR white in nits: `0` takes Windows' SDR content brightness when HDR is on there (203 otherwise), otherwise 80 to 500. Same reading rules as `hdr` `mode`. Applies live. |
@@ -529,7 +552,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `tex_edit_quality` | `1` | `NXRT_NVN_TEX_EDIT_QUALITY` | `src/gfx/nvn/nvn_tex_edit.cpp` | bc7e preset 0-6 for textures the game module repaints (suit and arm cannon colour). Lower is faster. |
 | `pipeline_cache` | `pipeline_cache.bin` | `NXRT_NVN_PIPELINE_CACHE` | `src/gfx/nvn/nvn_pipeline.cpp` | VkPipelineCache file, loaded with the first pipeline and written every 2 s while new pipelines appear (the prewarm's background thread does this, so only with `prewarm` on), and at shutdown. Empty disables. |
 | `pipeline_cache_save` | `auto` | `NXRT_NVN_PIPELINE_CACHE_SAVE` | `src/gfx/nvn/nvn_pipeline.cpp` | Whether to persist `VkPipelineCache` to disk via `vkGetPipelineCacheData`. `auto`: on for AMD/NVIDIA and off on Intel (`0x8086`, workaround for an `igvk64.dll` crash while keeping in-memory cache and the driver's own disk cache); `true` / `false` force on or off. |
-| `pipeline_keys` | `pipeline_keys.bin` | `NXRT_NVN_PIPELINE_KEYS` | `src/gfx/nvn/nvn_prewarm.cpp`, `src/gfx/nvn/nvn_gpl.cpp` | Key file of the pipeline prewarm: every pipeline created at a draw is appended; the next run builds the recorded pipelines of a program on worker threads when the game sets its shaders. Empty disables the prewarm. Pipelines the key file does not know are linked from shader parts instead (`gpl`) and recorded here for the next run. Setup also reads it to prepare the recorded program/raster-state pairs, and Play seeds its live raster-state set from it (the key-file prepare coverage; see `docs/SETUP_PIPELINE.md`). |
+| `pipeline_keys` | `pipeline_keys.bin` | `NXRT_NVN_PIPELINE_KEYS` | `src/gfx/nvn/nvn_prewarm.cpp`, `src/gfx/nvn/nvn_gpl.cpp` | Key file of the pipeline prewarm: every graphics pipeline created at a draw and every compute pipeline created at a dispatch is appended; the next run builds the recorded pipelines of a program on worker threads when the game sets its shaders, and compute pipelines from boot. Empty disables the prewarm. Pipelines the key file does not know are linked from shader parts instead (`gpl`) and recorded here for the next run. Setup also reads it to prepare the recorded program/raster-state pairs and compute pipelines, and Play seeds its live raster-state set from it (the key-file prepare coverage; see `docs/SETUP_PIPELINE.md`). A title with no `programs.bin` (Xenoblade 1 Definitive Edition) prepares from these recorded pairs alone. |
 | `prewarm` | `true` | `NXRT_NVN_PREWARM` | `src/gfx/nvn/nvn_prewarm.cpp` | `false` turns the pipeline prewarm (recording and building ahead) off. The pipeline cache file is still used. |
 | `prewarm_threads` | `max(1, min(4, cpus / 6))` | `NXRT_NVN_PREWARM_THREADS` | `src/gfx/nvn/nvn_prewarm.cpp` | Worker threads that build recorded pipelines. |
 | `gpl` | `true` | `NXRT_NVN_GPL` | `src/gfx/nvn/nvn_gpl.cpp` | Link pipelines from separately compiled parts (VK_EXT_graphics_pipeline_library) when the key file has no pipeline for the draw. The shader parts of a program are compiled on background threads when the game sets its shaders. The draw links them together. Off, or on a GPU/driver without the extension: the whole pipeline is built at the draw. |
@@ -548,6 +571,8 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `compile_note` | `false` | `NXRT_NVN_COMPILE_NOTE` | `src/gfx/overlay.cpp` | Show a small 'Preparing shaders (N left)' note at the bottom of the screen while the background threads still have shader work queued for more than a second and a half; it stays up for one second after the queue empties. Off by default: the progress is in the window title instead (`compile_note_title`); `true` brings the bottom note back. |
 | `compile_note_title` | `true` | `NXRT_NVN_COMPILE_NOTE_TITLE` | `src/gfx/overlay.cpp` | Show the shader preparation progress in the window title ('<game title> - Preparing Shaders (N left)') while the background threads still have shader work queued; the title returns to the game's name when the queue empties, and is never changed when there is no window. On by default; `false` turns it off. |
 | `prepare_cache` | `true` | `NXRT_NVN_PREPARE_CACHE` | `src/gfx/nvn/nvn_gpl.cpp` | The shader preparation (the boot executable's `--prepare-shaders`, the launcher's Prepare shaders step) keeps what it compiled in the pipeline cache file (`pipeline_cache`; about 700 MB for the whole game). `false` keeps nothing: the preparation then only warms the graphics driver's own disk cache, which holds little of it. A cache file this big is read in one go at start and rewritten only after about 3,000 new pipelines. |
+| `prepare_whole_max` | `1024` | `NXRT_NVN_PREPARE_WHOLE_MAX` | `src/gfx/nvn/nvn_gpl.cpp` | Most stream-out or no-fragment pipelines the preparation builds whole in one run; the rest stay for Play's prewarm and count as `whole_missing` in `prepare.state`. `0` disables that pass. |
+| `prepare_compute_max` | `32` | `NXRT_NVN_PREPARE_COMPUTE_MAX` | `src/gfx/nvn/nvn_gpl.cpp` | Most recorded compute pipelines the preparation builds in one run, in first-use order; the rest stay for Play's prewarm and count as `compute_missing` in `prepare.state`. `0` disables the compute pass. |
 | `spirv_salt` | `empty` | `NXRT_NVN_SPIRV_SALT` | `src/gfx/nvn/nvn_pipeline.cpp`, `src/gfx/nvn/nvn_gpl.cpp` | Measurement only. Adds this text to every shader module as a source-extension string so the driver sees new shaders and compiles them from scratch, as on a player's first run, without touching the driver's cache on disk. Use a new text for every cold run. |
 | `robust_ubo` | `true` | `NXRT_NVN_ROBUST_UBO` | `src/gfx/nvn/nvn_pipeline.cpp`, `src/gfx/nvn/nvn_gpl.cpp` | Every translated shader stage reads its uniform buffers with robust access (`VK_EXT_pipeline_robustness`; robustBufferAccess2 where the GPU has it): a read past a block's bound size gives zero, as the console's constant buffers do, instead of reading whatever lies there. Storage buffers, vertex input and images keep the device default. `false` turns it off (to measure its cost). Logged as `uboRobustness` in the device features line. |
 | `pool_import_chunk_mb` | `64` | `NXRT_NVN_POOL_IMPORT_CHUNK_MB` | `src/gfx/nvn/nvn_gpu_pool.cpp` | A memory pool larger than one chunk is imported into Vulkan (`VK_EXT_external_memory_host`) in chunks of this many MiB, each with a quarter of it more overlapping the next chunk (a binding up to that long always lies in one chunk), on the render thread the first time a draw, copy or texture touches it; it is not prefetched whole. Rounded up to a multiple of 64. Each import pins its pages and a `vkQueueSubmit2` running beside it waits, so importing a whole large pool up front costs much more than the few MiB a draw reads. A longer range that crosses a chunk boundary gets one more import over the chunks it touches (`nvn.pool:... span import`). Pools no larger than one chunk are imported whole in the background. `0`: every pool is imported whole (before/after runs). Read once. |
@@ -560,7 +585,12 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `dump_missing` | `empty` | `NXRT_NVN_DUMP_MISSING` | `src/gfx/nvn/nvn_shaders.cpp` | Folder that receives every shader block the shader cache has no translation for, as `code_<hash>.bin`, `ctrl_<hash>.bin` and `manifest.tsv`, for `spirv_harness --batch`. Empty: off. |
 | `ondemand` | `true` | `NXRT_NVN_ONDEMAND` | `src/gfx/nvn/nvn_shaders.cpp` | Translate a missing block while the game runs: on the first miss the block is copied and queued, a worker thread runs the shared harness on it (`--batch... --out... --no-val`), validates the SPIR-V with the same loader Setup uses, and installs `<hash>.spv` plus its `results.tsv` row in the shader cache, so the next launch reads it as a normal cache entry. The first bind of a program left unlinked waits a bounded time for it (see `ondemand_wait_ms`); later binds only retry the map lookup, so geometry reappears without a restart or a new `SetShaders`. Requests are deduplicated per hash; a block the harness cannot translate is reported once and left in `dump_missing`. Off, or with no harness, every miss takes the dump-to-Setup path. |
 | `ondemand_harness` | `empty` | `NXRT_NVN_ONDEMAND_HARNESS` | `src/gfx/nvn/nvn_shaders.cpp` | The translator the on-demand service spawns. Empty: `NXRT_NVN_SHADER_HARNESS`, then `NXRT_LAUNCHER_DIR/work/shader-harness/spirv_harness` (the installed native ELF), then `work/shader-harness/umu-harness`. A path that is not a regular file leaves the service off with one warning. The native Play plan sets it when the installed ELF exists. |
-| `ondemand_batch` | `64` | `NXRT_NVN_ONDEMAND_BATCH` | `src/gfx/nvn/nvn_shaders.cpp` | Most blocks per harness run (1-64). The worker starts as soon as one block is queued and takes whatever is queued then, so a single new-area block still translates at once; a burst (a whole area whose cache is absent) is drained in a few runs instead of one process start per eight blocks, with the same harness and results. |
+| `ondemand_batch` | `64` | `NXRT_NVN_ONDEMAND_BATCH` | `src/gfx/nvn/nvn_shaders.cpp` | Most blocks per harness run (1-64). The worker takes whatever is queued after the coalescing window, so a burst (a whole area whose cache is absent) is drained in a few runs instead of one process start per block, with the same harness and results. |
+| `ondemand_jobs` | `hardware/8, 1-4` | `NXRT_NVN_ONDEMAND_JOBS` | `src/gfx/nvn/nvn_shaders.cpp` | Translation threads the harness uses inside one run (`--jobs`, 1-16). Fewer leave more CPU for the guest and the audio sink; the batch then takes longer. |
+| `ondemand_coalesce_ms` | `20` | `NXRT_NVN_ONDEMAND_COALESCE_MS` | `src/gfx/nvn/nvn_shaders.cpp` | Time the worker waits for more blocks before starting a batch (0-500 ms). A game thread already waiting for one of them (see `ondemand_wait_ms`) ends the wait at once, so a blocked frame is not delayed; the window only groups background misses into one harness start. |
+| `ondemand_queue` | `4096` | `NXRT_NVN_ONDEMAND_QUEUE` | `src/gfx/nvn/nvn_shaders.cpp` | Most blocks queued for translation (1-65536). With the 256 MiB block-byte cap, a new block beyond it is left in `dump_missing` instead of growing the backlog without bound. |
+| `ondemand_priority` | `below` | `NXRT_NVN_ONDEMAND_PRIORITY` | `src/gfx/nvn/nvn_shaders.cpp` | Priority of the harness process and its translation threads: `normal`, `below` or `idle`. `below` keeps a translation burst behind the guest, render and audio threads; `normal` fills a cold cache faster on an idle machine. |
+| `ondemand_nice` | `10` | `NXRT_NVN_ONDEMAND_NICE` | `src/gfx/nvn/nvn_shaders.cpp` | POSIX nice value added to the on-demand worker thread (0-19; 0 leaves the scheduler alone). Windows uses `ondemand_priority` instead. |
 | `ondemand_attempts` | `2` | `NXRT_NVN_ONDEMAND_ATTEMPTS` | `src/gfx/nvn/nvn_shaders.cpp` | Runs per block before it is marked failed and left in `dump_missing` (1-8). Bounded: a block the translator refuses is never retried forever. |
 | `ondemand_wait_ms` | `2000` | `NXRT_NVN_ONDEMAND_WAIT_MS` | `src/gfx/nvn/api_program.cpp` | Most milliseconds the first bind of a program missing one of its blocks waits for the translation, once per `SetShaders` (0-30000). The wait is on the render thread but holds no cache lock; a longer translation leaves the draw skipped for now and it appears on a later frame. `0`: never wait. |
 | `ondemand_child_ms` | `120000` | `NXRT_NVN_ONDEMAND_CHILD_MS` | `src/gfx/nvn/nvn_shaders.cpp` | Wall limit of one harness run (1-600 s). On expiry the exact process group this run started is SIGKILLed and the block is marked failed. |
@@ -722,10 +752,10 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
-| `program_id` | `the title's` (XC2 `0x0100E95004038000`, XB3 `0x010074F013262000`) | `NXRT_TITLE_PROGRAM_ID` | `src/services/common.cpp` | Title id of the game. `[process] program_id`, when set, overrides it. Also the default for `save_owner_id`. |
-| `name` | `the title's name` (XC2 `Xenoblade 2 (Switch 2 Edition)`, XB3 `Xenoblade 3 (Switch 2 Edition)`) | `NXRT_TITLE_NAME` | `src/services/common.cpp` | Title name in the control data. |
-| `display_version` | `the title's version` (XC2 `0`, XB3 `3.0.0`) | `NXRT_TITLE_DISPLAY_VERSION` | `src/services/common.cpp` | Display version string in the control data. |
-| `supported_languages` | `empty (the title's shipped languages: 12 for XC2, 11 for XB3)` | `NXRT_TITLE_SUPPORTED_LANGUAGES` | `src/services/common.cpp` | Comma list of language names (e.g. `AmericanEnglish,Japanese`), or a hex or decimal mask. Empty, or a list that names no language: the default. |
+| `program_id` | `the title's` (XC2 `0x0100E95004038000`, XB3 `0x010074F013262000`, XB1 `0x0100FF500E34A000`) | `NXRT_TITLE_PROGRAM_ID` | `src/services/common.cpp` | Title id of the game. `[process] program_id`, when set, overrides it. Also the default for `save_owner_id`. |
+| `name` | `the title's name` (XC2 `Xenoblade 2 (Switch 2 Edition)`, XB3 `Xenoblade 3 (Switch 2 Edition)`, XB1 `Xenoblade 1 Definitive Edition (Switch 2 Edition)`) | `NXRT_TITLE_NAME` | `src/services/common.cpp` | Title name in the control data. |
+| `display_version` | `the title's version` (XC2 `0`, XB3 `3.0.0`, XB1 `2.0.0`) | `NXRT_TITLE_DISPLAY_VERSION` | `src/services/common.cpp` | Display version string in the control data. |
+| `supported_languages` | `empty (the title's shipped languages: 12 for XC2, 11 for XB3, 9 for XB1)` | `NXRT_TITLE_SUPPORTED_LANGUAGES` | `src/services/common.cpp` | Comma list of language names (e.g. `AmericanEnglish,Japanese`), or a hex or decimal mask. Empty, or a list that names no language: the default. |
 | `save_owner_id` | `the effective program id` | `NXRT_TITLE_SAVE_OWNER_ID` | `src/services/common.cpp` | Owner id of the title's save data. Unset, it follows the program id. |
 | `account_save_size` | `4194304` (4 MiB) | `NXRT_TITLE_ACCOUNT_SAVE_SIZE` | `src/services/common.cpp` | Account save data size, in bytes. |
 | `account_save_journal` | `4194304` (4 MiB) | `NXRT_TITLE_ACCOUNT_SAVE_JOURNAL` | `src/services/common.cpp` | Account save data journal size, in bytes. |

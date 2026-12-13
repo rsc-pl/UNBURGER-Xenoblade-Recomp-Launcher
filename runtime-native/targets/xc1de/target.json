@@ -1,0 +1,182 @@
+{
+  "schema": "nxrt.game_target/1",
+  "warning": "Declarative target facts for the native Linux build. No game data is present and no binary is produced by this description.",
+  "id": "xc1de",
+  "title": "Xenoblade 1 Definitive Edition (Switch 2 Edition)",
+  "product": "Xenoblade 1 Definitive Edition NS2 PC",
+  "short_title": "Xenoblade 1",
+  "base_title_id": "0100FF500E34A000",
+  "runtime_program_id": "0100FF500E34A000",
+  "recompiled_program_id": "0400FF500E34A001",
+  "recompiler_config_title_id": "0400FF500E34A001",
+  "program_zero_title_id": "0400FF500E34A000",
+  "program_zero_note": "The Switch 2 program (0400FF500E34A001) ships a five-byte placeholder RomFS. The full game RomFS lives in program index 0, title 0400FF500E34A000, and the game reads it with OpenDataStorageWithProgramIndex(0).",
+  "user_version": "NS2 Edition 2.0.0",
+  "display_version": "2.0.0",
+  "display_version_note": "The game enforces display version 2.0.0 and raises 2162-0102 otherwise.",
+  "nup_title_version": 0,
+  "platform": "Switch2",
+  "main_base": "0x7100000000",
+  "main_base_note": "The console loader's main base. The lift and the boot map main there.",
+  "main_build_id": "BB7B2F62784F5FAA1282AA5F5C61EF168763DCD7",
+  "main_build_id_note": "Published 40-hex Build ID. The installed NSO0 header carries the full 64-hex value; the launcher compares the documented 40-hex prefix and never pads it.",
+  "engine": "bfsw.nss, NintendoSDK 21_4_4, SMAA_For_NDSR 2_1_0",
+  "module_bases_verified": true,
+  "module_bases_note": "main uses the console loader's base. The other six images are byte-identical to the XC2 3.0.1 dump and carry the same Build IDs, so they keep that loader layout: sdk 0x7500000000, subsdk0 0x7600000000, subsdk1 0x7640000000, subsdk2 0x7680000000, subsdk3 0x76C0000000 and rtld 0x7700000000. The lift and the boot use the same values.",
+  "runtime_available": true,
+  "runtime_available_reason": "The native xc1_boot link lifts the staged ExeFS with the pinned nxrecomp and runs the shared runtime. Play still requires the real lift, link and shader artifacts.",
+  "entry_points_verified": true,
+  "hook_sites": [
+    {
+      "module": "sdk",
+      "offset": "0x170030",
+      "kind": "entry",
+      "required": true,
+      "purpose": "write the adopted main thread handle into the boot parameter block before the thread manager constructor reads it"
+    },
+    {
+      "module": "sdk",
+      "offset": "0x16dcc0",
+      "kind": "entry",
+      "required": true,
+      "purpose": "run VammManager::InitializeIfEnabled before the first AllocateAddressRegion"
+    },
+    {
+      "module": "rtld",
+      "offset": "0x1470",
+      "kind": "entry",
+      "required": true,
+      "purpose": "complete the rtld PLT0 helper in the host"
+    }
+  ],
+  "scene_hooks": {
+    "required": [],
+    "optional": [],
+    "note": "No main-image scene, frame-boundary or probe address has been verified for this Build ID. sites-main.txt is intentionally empty; an address from another title's main would point at unrelated code and is never transplanted. The three hook_sites above live in the byte-identical sdk and rtld images."
+  },
+  "modules": [
+    {
+      "name": "main",
+      "base": "0x7100000000",
+      "build_id": "BB7B2F62784F5FAA1282AA5F5C61EF168763DCD7",
+      "module_index": 0,
+      "loader_position": 1,
+      "note": "The only module that differs from the XC2 3.0.1 dump; the other six are byte-identical."
+    },
+    {
+      "name": "sdk",
+      "base": "0x7500000000",
+      "build_id": "41D4DE4A3B78214AD20C896960DF0E5EA0ED595F",
+      "module_index": 1,
+      "loader_position": 6,
+      "note": "Byte-identical to the XC2 3.0.1 sdk."
+    },
+    {
+      "name": "subsdk0",
+      "base": "0x7600000000",
+      "build_id": "593524E167FECD3C7A42A184C9DA3963B207F7C4",
+      "module_index": 2,
+      "loader_position": 2,
+      "note": "Byte-identical to the XC2 3.0.1 subsdk0."
+    },
+    {
+      "name": "rtld",
+      "base": "0x7700000000",
+      "build_id": "D7A368B573CE3DEF3C8EF1ADEBE16D91DC45608F",
+      "module_index": 3,
+      "loader_position": 0,
+      "note": "Byte-identical to the XC2 3.0.1 rtld."
+    },
+    {
+      "name": "subsdk1",
+      "base": "0x7640000000",
+      "build_id": "E07DB55579B1943E3CD867967ED9A05A309BF2CD",
+      "module_index": 4,
+      "loader_position": 3,
+      "note": "Byte-identical to the XC2 3.0.1 subsdk1."
+    },
+    {
+      "name": "subsdk2",
+      "base": "0x7680000000",
+      "build_id": "9A28F421C8E4E9FDA325FDCD963C93F9AA05E12B",
+      "module_index": 5,
+      "loader_position": 4,
+      "note": "Byte-identical to the XC2 3.0.1 subsdk2."
+    },
+    {
+      "name": "subsdk3",
+      "base": "0x76C0000000",
+      "build_id": "07E685D1C23A77A389FD205288AE904C34E059A0",
+      "module_index": 6,
+      "loader_position": 5,
+      "note": "Byte-identical to the XC2 3.0.1 subsdk3."
+    }
+  ],
+  "loader_order": [
+    "rtld",
+    "main",
+    "subsdk0",
+    "subsdk1",
+    "subsdk2",
+    "subsdk3",
+    "sdk"
+  ],
+  "module_index_order": [
+    "main",
+    "sdk",
+    "subsdk0",
+    "rtld",
+    "subsdk1",
+    "subsdk2",
+    "subsdk3"
+  ],
+  "release_module_count": 7,
+  "retail_module_count": 7,
+  "romfs": {
+    "main_archive": null,
+    "program_zero_layout": "romfs/ from title 0400FF500E34A000",
+    "addon_title_id": "0100FF500E34B001",
+    "dlc_layout": "dump/dlc/<title id>/romfs",
+    "note": "There is no verified XB1 RomFS archive file name; completeness is the non-empty program-zero RomFS root."
+  },
+  "unburger": {
+    "repo": "rsc-pl/Xenoblade-DE-Unburger",
+    "release": "V0.2.0",
+    "asset": "Xenoblade-1-DE-Unburger-SW2-0-2.zip",
+    "layout": "romfs/ub/*.bdat + exefs/<build-id>.ips",
+    "required_language": "Japanese",
+    "ips_before_lift": true,
+    "bdat_files": 60,
+    "covers": "Main game and Future Connected"
+  },
+  "evidence": {
+    "identity": "runtime-native/games/xc1de/xc1de_data.cpp",
+    "reference_target": "Duck912/xcde-ns2-recomp docs/TARGET.md (GPL-3.0); facts only, no code copied",
+    "unburger_repository": "rsc-pl/Xenoblade-DE-Unburger V0.2.0"
+  },
+  "entry_points_note": "The console loader path enters rtld at offset 0 with x0 = 0 and x1 = the adopted main thread handle. rtld 0x1470 is the PLT0 helper the host answers. No nnMain address is verified for this main Build ID, so the boot refuses --entry main instead of reusing another title's 0x69fb7c.",
+  "linux_target": {
+    "target": "x86_64-unknown-linux-gnu",
+    "executable": "xc1_boot",
+    "link_shape": "monolithic-elf",
+    "backend": "native-linux",
+    "module_count": 7,
+    "builder": "runtime-native/targets/xc1de/native/build_native_boot.sh",
+    "install_manifest": "build/native/install-manifest.json",
+    "inputs": {
+      "install_env": "XC1_INSTALL",
+      "python_env": "XC1_PYTHON",
+      "runtime_build_env": "NXRT_GFX_BUILD",
+      "lifted_cpp": "<install>/build/lift/<module>",
+      "patched_exefs": "<install>/build/exefs-patched",
+      "upstream": "runtime-native/vendor/xc3",
+      "shared_runtime_archives": "<NXRT_GFX_BUILD or runtime-native/build>"
+    },
+    "outputs": [
+      "<install>/xc1_boot",
+      "<install>/build/native/xc1_boot.map",
+      "<install>/build/lift/",
+      "<install>/work/native/"
+    ]
+  }
+}

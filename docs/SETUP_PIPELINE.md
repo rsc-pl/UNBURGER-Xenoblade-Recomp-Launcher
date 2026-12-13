@@ -74,12 +74,23 @@ Utility entry points without a full setup:
 | `ingest` | reads the player's dump: `.nup` extraction or junctions to ExeFS/RomFS; links DLC | `exefs/`, `romfs/`, `game/dlc-301` (shared) |
 | `translation` (optional) | installs the selected UNBURGER translation and stages IPS | `mods/UNBURGER`, `build/exefs-patched` (platform) |
 | `lift` | lifts each NSO/ELF module to C++ with `nxrecomp` | `build/lift/`, `build/obj-zig/`, `build/exefs-patched/` (platform) |
-| `link` | native link: compiles the lifted code and shared runtime and links one ELF | `xc2_boot`/`xc3_boot`, `build/native/` (platform) |
+| `link` | native link: compiles the lifted code and shared runtime and links one ELF | `xc2_boot`/`xc3_boot`/`xc1_boot`, `build/native/` (platform) |
 | `shaders` | static census, translation, prefill and pipeline precompile | `shader_cache/spirv`, `build/shader-cache/`, `build/prefilled` (platform) |
 | `done` | writes `launch.env` and `nxrt.ini`, creates the RomFS mount, writes setup state | shared config and junctions |
 
 Order is fixed by `setup::PACKAGE_STEPS`: `doctor → ingest → lift → link → shaders → done`, with
 `translation` inserted before `lift` when selected and a conditional `bootstrap` prepended.
+
+Xenoblade 1 Definitive Edition runs the same step names with its own work. `bootstrap` installs
+the pinned recompiler payload because the native build needs `nxrecomp` and its patch tool;
+`doctor` runs the native host checks and the managed Python venv; `ingest` validates the program
+ExeFS module set and `main` Build ID, requires a non-empty program-zero RomFS, and links the
+extracted `nup_dump` at the install root. `translation` stages the IPS under `mods/`. `lift` applies
+that IPS (or copies the vanilla modules) into `build/exefs-patched` and leaves the actual lift to
+the build script. `link` runs `build_native_boot.sh`, which lifts the staged ExeFS, compiles it and
+links `xc1_boot`, then the launcher writes `build/native/install-manifest.json`. `shaders` runs a
+bounded headless pass to discover and translate the blocks the game asks for and writes
+`build/prefilled`. `done` writes `nxrt.ini` and verifies the native manifest.
 
 The work is incremental: `build/native/install-manifest.json` records input hashes for lift,
 shader and prefill work, and stale module directories are removed only when their own inputs
@@ -103,7 +114,10 @@ because it has no bundled `python.exe`.
 - A status claim is trusted only after the step's artifact is re-checked. `resume_completed_steps`
   requires: all seven lifted module sources and a non-empty manifest `lift`; the ELF plus a
   non-empty manifest `link`; a populated `shader_cache/spirv`; `nxrt.ini` and `launch.env` for
-  `done`. A child exit 0 or a status row is not proof.
+  `done`. A child exit 0 or a status row is not proof. The native XB1 target has no `launch.env`:
+  its `lift` evidence is the staged `build/exefs-patched`, its `link` evidence is
+  `build/native/install-manifest.json`, and its `done` evidence is `nxrt.ini` plus that manifest.
+  The native XB3 target uses `build/lift-state.json` instead of the upstream lift manifest.
 - `Complete` is gated by `missing_mandatory_artifact`: every mandatory step must have left its
   artifact. The GUI also refuses "Setup completed" while the post-Setup readiness probe still
   fails, and names the failing check.
@@ -141,6 +155,12 @@ The XB3 link reads `build/exefs-patched/m3_state.json` directly, since no upstre
 that state document so the mods snapshot does not keep Play disabled after a completed Setup. The
 XB3 `link`/`done` gates also require the recorded lift to match the current patched ExeFS, so a
 stale link is rerun instead of skipped.
+
+The XB1 `lift` step applies the staged IPS with the upstream `exefs_patch.py` and writes
+`build/exefs-patched`; `build_native_boot.sh` lifts that tree and records the per-module inputs the
+reuse gate checks. An UNBURGER update whose effective IPS set changed removes `m3_state.json` and
+those lift records, so the next Setup re-stages the patches and re-lifts; a RomFS-only update keeps
+them.
 
 ## Native link adapter
 
@@ -219,28 +239,38 @@ whose venv unit tests assert only the argv/path plan.
 
 ## Shader work
 
-### Static census (XB3)
+### Static census (XB3 and XB1)
 
 The upstream shader step validates archive records with zlib only, which drops raw-zstd records and
 does not understand every archive/control layout. `setup::shader_census` is the launcher-owned half
 of the same extraction infrastructure; it spawns no process and edits nothing upstream. It streams
-the player's base `bf3.ard` and every add-on archive the served RomFS root carries, decodes zlib and
-zstd `xbc1` records, walks the group, ARC/Firehawk (`+0x30` code delta or the real `+0xd8` `f0`/`f1`
-distance), `HCPS` pack (`.wishp`), `NDSR`, nested `xbc1` and `cmp\0zlib`/`cmp\0zstd` layouts, and
-writes one hash-sorted `build/shader-cache/census/manifest.tsv` plus `code_*`/`ctrl_*` columns in
-the form `build_cache.py --blocks` reads. A trailing `sources` column names every archive a block
-came from (base first, then DLC in path order). The `NDSR` payload's own index owns its layout, so
-the generic walk never treats its metadata as a contiguous code run.
+the player's RomFS and decodes zlib and zstd `xbc1` records, walks the group, ARC/Firehawk (`+0x30`
+code delta or the real `+0xd8` `f0`/`f1` distance), `HCPS` pack (`.wishp`), `NDSR`, `SLCT`, nested
+`xbc1` and `cmp\0zlib`/`cmp\0zstd` layouts, and writes one hash-sorted
+`build/shader-cache/census/manifest.tsv` plus `code_*`/`ctrl_*` columns in the form
+`build_cache.py --blocks` reads. A trailing `sources` column names every archive a block came from
+(base first, then DLC in path order). The `NDSR` payload's own index owns its layout, so the generic
+walk never treats its metadata as a contiguous code run.
 
-Order inside the step: upstream walk, then census (reused when every archive's size/mtime and
-`CENSUS_VERSION` match), then translate the census blocks the cache misses through the same
-harness, then move rejected blocks to `unresolved.tsv`, then prefill. The manifest describes
-verified coverage only: every row has a `.spv`. `census.json` records every archive identity and
-the verified/unresolved counts, so adding, removing or replacing a DLC archive invalidates the
-stamp. Identity stays `sha1(code)[..16]`, so a block carried by several archives is staged and
-translated once; a later archive with the same code but a different control record keeps the first
-translation and is listed in `collisions.tsv`. `shaders_pending` treats a missing or stale census,
-or any census block without a `.spv`, as pending work.
+For Xenoblade 3 the sources are the base `bf3.ard` and every add-on archive the served RomFS root
+carries. For Xenoblade 1 Definitive Edition, which has no single archive, the sources are the
+`.wishp` packs and an `NDSR` `.pck` when present. Those packs use the NVN1 control section (its own
+length at `+0x20`, the code length at `+0x704`) and Maxwell code words, so the scanner keeps the
+NVN1 and NVN2 walks separate. The per-model and per-map carriers (`.wismt`, `.wismda`, and the
+`.wimdo`/`.wilay`/`.wismhd` files) repeat the same blocks and make a full inventory take minutes on
+the retail image, so the default XB1 pass reads the global packs only. Setting
+`XC2_XB1_FULL_SHADER_CENSUS=1` inventories every named carrier as well.
+
+Order inside the step: the archive walk when the title has one (XB2 and XB3), then the census
+(reused when every source's size/mtime and `CENSUS_VERSION` match), then translate the census
+blocks the cache misses through the same harness, then move rejected blocks to `unresolved.tsv`,
+then prefill. The manifest describes
+verified coverage only: every row has a `.spv`. `census.json` records every source identity and the
+verified/unresolved counts, so adding, removing or replacing a source invalidates the stamp.
+Identity stays `sha1(code)[..16]`, so a block carried by several sources is staged and translated
+once; a later source with the same code but a different control record keeps the first translation
+and is listed in `collisions.tsv`. `shaders_pending` treats a missing or stale census, or any
+census block without a `.spv`, as pending work for both titles.
 
 A block the harness rejects stays runtime on-demand work; bumping `CENSUS_VERSION` retries it.
 `done` creates `<install>/game/romfs-301`, which the runtime names through `NXRT_FS_ROMFS`.
@@ -279,7 +309,9 @@ explicitly, so `bf2.ard` and `bf3.ard` use the same commands:
    --no-val`. The stamp separates two identities. A change to the harness source digest or the
    translation scripts invalidates every translation, because an existing `.spv` was produced by
    inputs that no longer exist; the launcher removes the `.spv` files, `results.tsv`, the
-   preload pack, the census `unresolved.tsv` and the preparation before translating again. A
+   preload pack, the census `unresolved.tsv`, the preparation and the prefill marker before
+   translating again, so the bounded discovery pass renames the runtime blocks it had found
+   before. A
    change to the archive name, size or mtime alone reuses every translation whose code hash is
    still present and refreshes append-only with `--refresh`. A `.spv` without a `results.tsv` row
    is an orphan: setup deletes and re-runs it, then retries once if a new orphan appears.
@@ -324,7 +356,9 @@ runs headless directly and does not warn about a missing Proton runner.
 
 One supplementary scripted headless pass can run between the prefill work and the pipeline
 precompile. It is not the required prefill: it records new pipeline keys ahead of Play, not Setup
-completion.
+completion. This applies to every native title, including XB1. For XB1 the title boot never presses
+Start or loads a save, so the scripted pass is the way the menu and field blocks enter Setup
+without the player visiting those screens.
 
 - **Opt-in.** `XC2_DISCOVERY_SCRIPT` naming an existing file, or
   `<install>/work/native/discovery.nxs`. With neither, Setup does nothing.
@@ -345,19 +379,34 @@ by Setup and by the next Play's raster seeding. A record names the program's thr
 the draw's rest state: polygon mode, depth-clamp and depth-neg-one flags.
 
 - **Prepare state.** Next to `programs.bin`, `prepare.state` records the prepare key, counts and
-  `complete: 1`. The key includes `scheme=4`, program count, recorded raster states, key-file
+  `complete: 1`. The key includes `scheme=5`, program count, recorded raster states, key-file
   digest, GPU, driver, API, pipeline-cache UUID and `[nvn] spirv_salt`. A rerun with the same key
   and `complete: 1` is skipped. A change to the executable, the salt, the key path, the GPU, the
   driver, the pipeline-cache UUID or the scheme invalidates the preparation; a Play session that
   appends programs or keys for the same device is prepared on demand by the runtime and does not
   block Play. Setup still runs the shaders step while that translation work is queued.
+- **XB1 without an archive list.** Xenoblade 1 Definitive Edition translates blocks on demand, so
+  it has no `programs.bin`. The preparation reads `pipeline_keys.bin` first and uses its recorded
+  vertex/fragment pairs as the program list; an install that has never recorded a key has nothing
+  offline to prepare and the translated cache is the whole shaders step. Once keys exist, the
+  first Setup run records a preparation attempt. After that attempt, Play growth is incremental:
+  appended keys or translated shaders do not make the step run again. A deleted record or an
+  incompatible identity still does. A finished marker that built no pipelines is a pending
+  prewarm, not a broken installation.
+- **Compute pipelines.** A compute record names one compute shader. The preparation builds it whole
+  from boot in the offscreen device, drops the handle and keeps the compiled blob in
+  `pipeline_cache.bin`; the marker records `compute`, `compute_prepared`, `compute_missing` and
+  `compute_failed`, and a new compute record invalidates a finished preparation. Play also records
+  a compute shader's first dispatch and prewarms it on a worker before the next launch. A compute
+  pipeline is never linked from graphics parts.
 - **Pending prewarm.** The prewarm is a performance pass, not a readiness requirement. When it
   exits non-zero, faults in the driver's compiler or exceeds its 300 s bound, the launcher records
   `prepare.failure.json` with the reason and the inputs it consumed. Readiness then reports
   `PrecompilePending`: the translated cache is complete and Play is allowed, because `auto_prepare`
-  performs the same pass on launch. The record is valid only for those inputs; changing the
-  executable, key file, program list, salt or cache identity opens a new attempt, a successful pass
-  removes it, and Rebuild Shader Cache discards it with the rest of the cache.
+  performs the same pass on launch. The record stays valid through Play growth: appended programs
+  or pipeline keys do not open a new attempt. A deleted program or key file, a changed executable,
+  salt, cache identity or runtime preparation identity does, a successful pass removes the record,
+  and Rebuild Shader Cache discards it with the rest of the cache.
 - **Coverage.** The static program list is extended with key-file pairs that have a vertex and a
   fragment stage. Each such program's pre-raster part is built at its recorded raster states; its
   fragment part is built once. Every other program uses the default state. The part count is one
@@ -442,20 +491,22 @@ Lift then consumes `build/exefs-patched`; the vanilla `exefs/` directory is only
 applier is not reimplemented in Rust. If a translation was selected but no hook was supplied,
 Setup fails the `translation` step with `TranslationUnavailable` instead of skipping it.
 
-## Two-game library
+## Game library
 
 `launcher_core::game` owns the shared profile facts (`GameKind`, `GameProfile`, `NupLayout`,
 UNBURGER metadata). Selecting a profile replaces the whole context: install root, Setup inputs,
 manifests, config, mods, saves, logs, shader cache and remembered backend. A root recorded for one
-game is refused for the other, so the XC2 folder cannot silently become the XC3 folder.
+game is refused for another profile.
 
-Both titles have a native Setup path:
+All three titles have a native Setup path:
 
 - XC2 uses `BaseDir` NUP layout, `xc2_boot`, the shared runtime with `NXRT_FS_ROMFS` at
   `game/romfs-301`, and the native ELF target in `runtime-native/targets/xc2ns2/`.
 - XC3 uses `Switch2Dlc` layout, `xc3_boot`, its own ingest and RomFS resolution, the retail launch
   set (`XC2_301_BOOTPARAM`, `XC2_301_VAMM`), the Japanese language slot and `NXRT_AOC_DIR`. It links
   through `runtime-native/targets/xc3ns2/native/build_native_boot.sh`.
+- XB1 uses `Switch2ProgramZero`, `xc1_boot` and the program index 0 RomFS. Its build script is
+  `runtime-native/targets/xc1de/native/build_native_boot.sh`.
 
 The `.nup` flow identifies the package from its title table and base `main` NSO0 Build ID before
 extraction. A package that belongs to the other game prompts to switch profile and extracts into
@@ -469,12 +520,13 @@ computed from the visible sections, so a hidden section leaves no gap:
 1. **Installation location**: folder, explicit-consent state, free space, existing-install import.
 2. **Game source**: `.nup` package or dump folder; separate ExeFS+RomFS are under Advanced.
 3. **Execution backend**: a prominent native/Proton choice with compile target and link step.
-   Choosing a backend only selects the target; it does not require the executable yet and never
-   falls back to the other backend.
+   A fresh profile starts with Native Linux selected. Proton is available only for XB2, and an
+   explicit supported backend choice is preserved. Choosing a backend only selects the target; it does
+   not require the executable yet and never falls back to the other backend.
 4. **Game version and components**: detected version, updates, DLC, compatibility.
 5. **Translation and voice**: UNBURGER Re-translation Mod selected by default (latest compatible
-   release), with Original game as an explicit reversible choice; release selection, the English
-   Voice Subtitles pack and the automatic Japanese language slot.
+   release), with Original game as an explicit reversible choice; release selection and the
+   automatic Japanese language slot. XB2 also offers the English Voice Subtitles pack.
 6. **Proton/compatibility**: only when the Proton backend is selected. Automatic newest compatible
    GE-Proton, an installed runner or an external read-only runner; download controls live here.
    On the native backend this section and the Proton/UMU surface are hidden, not disabled.
@@ -485,11 +537,11 @@ computed from the visible sections, so a hidden section leaves no gap:
 
 Pressing Start captures an immutable `SetupPlan` (source, translation, voice, language, Proton,
 mode). While the request runs, the GUI refuses changes to those controls; the player must
-Pause/Cancel and re-plan. The default plan selects the Re-translation Mod, so the voice pack and
-Japanese slot are on by default; selecting Original game restores the previously recorded language.
-Unchecking Voice does not deselect the mod. Voice alone is valid with the original game. The hook
-installs the mod (IPS before Lift) and the voice JSON in the same run; failures are reported, never
-skipped.
+Pause/Cancel and re-plan. The default plan selects the Re-translation Mod and its Japanese text
+slot. Selecting Original game restores the previously recorded language. On XB2 the voice pack is
+also selected by default and can be enabled or disabled independently. Setup installs the selected
+mod (IPS before Lift) and, when selected on XB2, the voice JSON in the same run; failures are
+reported.
 
 The backend choice is also visible outside Setup: Overview shows the selected target, Compatibility
 shows the selected backend's own capability report and the same readiness checks Play and Setup

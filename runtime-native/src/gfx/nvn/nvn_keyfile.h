@@ -30,6 +30,11 @@ static_assert(offsetof(GraphicsKey, color_format) == kStageBytes, "the plain key
 static_assert(sizeof(const ShaderInfo*) == sizeof(uint64_t), "the record layout assumes 64-bit pointers");
 constexpr size_t kMaxRecords = 400000;
 
+// A compute pipeline has no baked graphics state: its key is one compute shader and the program layout that
+// shader's reflection produces. The record reuses the graphics size; the geometry hash slot carries this
+// marker so a reader that predates compute records never mistakes one for a graphics key.
+constexpr uint64_t kComputeKind = 0x434f4d5055544531ull;  // "COMPUTE1"
+
 // Offsets of the record bytes shader preparation reads: the raster state a recorded draw used and the two flags that
 // make a key whole-only.
 constexpr size_t kPolyOff = offsetof(GraphicsKey, polygon_mode) - kStageBytes;
@@ -45,6 +50,11 @@ struct KeyRecord {
     uint8_t rest[kRestBytes];       // the key after the shader pointers, byte for byte
 };
 static_assert(sizeof(KeyRecord) == 32 + kRestBytes, "key file record layout");
+
+// A compute record carries the marker in the geometry hash slot; no graphics key has a geometry hash there.
+inline bool is_compute_record(const KeyRecord& r) {
+    return r.h[0] != 0 && r.h[1] == 0 && r.h[2] == kComputeKind;
+}
 
 // A pipeline create faster than this did not compile shader code: the driver already had the blob (its on-disk
 // VkPipelineCache). Both the preparation and the prewarm classify with this one threshold so their logs agree.
@@ -105,6 +115,31 @@ inline bool record_of(const GraphicsKey& key, KeyRecord* r) {
     return true;
 }
 
+// The record of a compute pipeline: the compute shader's code hash and the compute marker.
+inline bool record_of_compute(const ShaderInfo* cs, KeyRecord* r) {
+    if (!cs || cs->stage != ShaderStage::Compute) return false;
+    std::memset(r, 0, sizeof *r);
+    r->h[0] = parse_hash(cs->hash);
+    if (!r->h[0]) return false;
+    r->h[2] = kComputeKind;
+    return true;
+}
+
+// The stand-in compute shader and program layout of a compute record. Any thread; takes no lock of the caller.
+inline bool compute_stub(const KeyRecord& r, const ShaderInfo*& cs, const ProgLayout*& pl) {
+    cs = nullptr;
+    pl = nullptr;
+    if (!is_compute_record(r) || !shader_cache().is_open()) return false;
+    cs = shader_cache().load_stub(hex16(r.h[0]));
+    if (!cs || cs->stage != ShaderStage::Compute) {
+        cs = nullptr;
+        return false;
+    }
+    const ShaderInfo* stages[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, cs};
+    pl = prog_layout(stages);
+    return pl != nullptr;
+}
+
 // The execution model each slot of a key names: vertex, fragment, geometry.
 inline bool slot_stages_match(const GraphicsKey& k) {
     return (!k.stage[0] || k.stage[0]->stage == ShaderStage::Vertex) &&
@@ -115,6 +150,7 @@ inline bool slot_stages_match(const GraphicsKey& k) {
 // The key of a record with stand-in shaders from the shader cache, and its layout (the shared one of the same
 // descriptors, so the same VkPipelineLayout the game's program gets). Any thread; takes no lock of the caller.
 inline bool stub_key(const KeyRecord& r, GraphicsKey& k, const ProgLayout*& pl) {
+    if (is_compute_record(r)) return false;   // built by the compute path, not as a graphics pipeline
     if (!shader_cache().is_open()) return false;
     std::memset(&k, 0, sizeof k);
     for (int i = 0; i < 3; ++i) {

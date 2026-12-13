@@ -23,6 +23,7 @@ use crate::manager::{
 };
 use crate::profile::CompatibilityContext;
 use crate::update::{now_secs, UpdateCheck};
+use crate::xb1::{Xb1Paths, Xb1Provider, Xb1TranslationChoice};
 use crate::xb3::{
     Xb3CompatibilityContext, Xb3Paths, Xb3Provider, Xb3SelectedPackage, Xb3TranslationChoice,
 };
@@ -441,6 +442,9 @@ pub enum UpdateTarget {
         python: PathBuf,
         payload_root: PathBuf,
     },
+    Xc1 {
+        paths: Xb1Paths,
+    },
 }
 
 /// The concrete selection and context for one update run.
@@ -453,6 +457,10 @@ pub enum UpdateRequest {
     Xc3 {
         choice: Xb3TranslationChoice,
         context: Xb3CompatibilityContext,
+    },
+    Xc1 {
+        choice: Xb1TranslationChoice,
+        expected_build_id: Option<String>,
     },
 }
 
@@ -515,6 +523,10 @@ impl UnburgerUpdateSession {
                     Xb3Provider::new(paths.clone(), python.clone(), payload_root.clone());
                 provider.check_update(manual, now)
             }
+            UpdateTarget::Xc1 { paths } => {
+                let provider = Xb1Provider::new(paths.clone());
+                provider.check_update(manual, now)
+            }
         }
     }
 
@@ -537,6 +549,7 @@ impl UnburgerUpdateSession {
             (&self.target, &request),
             (UpdateTarget::Xc2 { .. }, UpdateRequest::Xc2 { .. })
                 | (UpdateTarget::Xc3 { .. }, UpdateRequest::Xc3 { .. })
+                | (UpdateTarget::Xc1 { .. }, UpdateRequest::Xc1 { .. })
         );
         if mismatch {
             let mut snapshot = self.inner.lock();
@@ -583,6 +596,22 @@ impl UnburgerUpdateSession {
                 ) => {
                     let provider = Xb3Provider::new(paths, python, payload_root);
                     run_update_xc3(inner, &provider, &choice, &context, enable);
+                }
+                (
+                    UpdateTarget::Xc1 { paths },
+                    UpdateRequest::Xc1 {
+                        choice,
+                        expected_build_id,
+                    },
+                ) => {
+                    let provider = Xb1Provider::new(paths);
+                    run_update_xc1(
+                        inner,
+                        &provider,
+                        &choice,
+                        expected_build_id.as_deref(),
+                        enable,
+                    );
                 }
                 _ => finish_error(
                     &inner,
@@ -711,6 +740,45 @@ fn run_update_xc3(
     }
 }
 
+fn run_update_xc1(
+    inner: Arc<SessionInner>,
+    provider: &Xb1Provider,
+    choice: &Xb1TranslationChoice,
+    expected_build_id: Option<&str>,
+    enable: bool,
+) {
+    let package = match provider.select(choice, expected_build_id) {
+        Ok(package) => package,
+        Err(error) => {
+            finish_error(&inner, error);
+            return;
+        }
+    };
+    let selected = package
+        .release
+        .as_ref()
+        .map(|release| release.tag_name.clone())
+        .or_else(|| {
+            package
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if !begin_update_apply(&inner, selected, &package.source) {
+        return;
+    }
+    match provider.update(&package, enable) {
+        Ok(outcome) => finish_update(
+            &inner,
+            outcome.installed.version,
+            outcome.installed.enabled,
+            outcome.changed_modules,
+        ),
+        Err(error) => finish_error(&inner, error),
+    }
+}
+
 fn finish_update(
     inner: &SessionInner,
     version: String,
@@ -722,7 +790,7 @@ fn finish_update(
         format!("UNBURGER {version} applied; no module content changed. Manifest updated.")
     } else {
         format!(
-            "UNBURGER {version} updated; {} module(s) changed. Manifest updated.",
+            "UNBURGER {version} updated; {} module(s) changed. Run Setup to rebuild them before Play.",
             changed_modules.len()
         )
     };

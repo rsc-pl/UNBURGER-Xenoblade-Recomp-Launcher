@@ -83,12 +83,20 @@ the launcher.
   `exefs/main` NSO0 header. It returns title ids, versions, the `main` Build ID and the detected
   profile. The GUI calls it before extraction, so a wrong-game package is not unpacked.
 - `extract_nup_with_layout(path, out, layout, cancelled, progress)` is the explicit layout entry
-  point: `BaseDir` for Xenoblade 2 and `Switch2Dlc` for Xenoblade 3.
+  point: `BaseDir` for Xenoblade 2, `Switch2Dlc` for Xenoblade 3 and `Switch2ProgramZero` for
+  Xenoblade 1 Definitive Edition.
+- The Xenoblade 1 Definitive Edition shape extracts the program title's ExeFS to `exefs/` and the
+  program index 0 title's RomFS to `romfs/`. The Switch 2 program's own RomFS is a five-byte
+  placeholder and is never used as game data. Remaining add-ons go to `dlc/<id>/romfs`. The
+  completeness check is a non-empty `romfs/` root, because no XB1 RomFS archive file name is
+  verified.
 - `extract_nup_for_game(path, out, game, cancelled, progress)` selects the layout from the profile
   and verifies the archive's own marker (`bf2.ard` or `bf3.ard`) before reporting success.
 - The result is the `dump/` layout the upstream steps expect: `base/`, `updates/<version>/`,
   `dlc/<id>/`, plus the profile-specific RomFS placement.
-- Synthetic coverage is in `launcher/crates/launcher-core/tests/nup_xc3.rs`. It generates a
-  format-1 NUP in a temporary directory, then asserts title-table identity, the base NSO0 Build ID,
-  the Switch 2 symlink/copy shape, the `bf3.ard` proof and rejection of a package without `bf3.ard`.
-  No real `.nup` is opened by the public suite.
+- Synthetic coverage is in `launcher/crates/launcher-core/tests/nup_xc3.rs` and `nup_xc1.rs`.
+  Both generate a format-1 NUP in a temporary directory; the tests assert title-table identity,
+  the base NSO0 Build ID, the Switch 2 symlink/copy shape, the `bf3.ard` proof and rejection of a
+  package without `bf3.ard`. The XB1 tests assert the program-title ExeFS, the program index 0
+  RomFS at the root, the separate add-on directory and rejection of a package without the program
+  or its RomFS. No real `.nup` is opened by the public suite.

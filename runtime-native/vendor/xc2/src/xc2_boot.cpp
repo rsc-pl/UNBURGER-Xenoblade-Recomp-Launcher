@@ -512,8 +512,6 @@ void pump_platform_events(bool any_pad) {
     }
 }
 
-nxrt::gfx::Renderer *g_renderer = nullptr;   // for the F12 screenshot hotkey
-
 // ---- live input: keyboard and the first gamepad ---------------------------------------------------------------
 // The base runtime puts its real input into the hid service from play mode, and play mode pumps the SDL queue on the
 // game's main thread - a site XC2 never declares ("the game lists no frame-step sites", docs/FORK-PLAN). So the SDL
@@ -540,53 +538,9 @@ private:
     static bool tapped(int vk) { return (::GetAsyncKeyState(vk) & 0x0001) != 0; }
     void live(nxrt::hid::InputSnapshot &out);
 
-    unsigned shots = 0;
-    int f12_left = 0;              // frames still to write from one F12 press (NXRT_SHOT_BURST)
-    std::vector<uint8_t> shot_raw_buf;     // NXRT_SHOT_RAW: the last captured frame, RGBA
-    uint32_t shot_raw_w = 0, shot_raw_h = 0;
-    bool shot_raw_have = false;
-    unsigned shot_raw_idx = 0;
-    void write_raw_frame();
-    bool f12_was_down = false;
     bool f3_was_down = false;
     bool f11_was_down = false;
 };
-
-// Half resolution, raw RGBA, header of two uint32 (w, h): a burst that comes out in order and consecutive.
-void LiveInput::write_raw_frame() {
-    if (shot_raw_w < 2 || shot_raw_h < 2) return;
-    // The capture fills the vector and the dimensions together; anything else means a frame was skipped and the two no
-    // longer describe each other. Reading it without this check faulted at once (2026-11-21).
-    const size_t want = static_cast<size_t>(shot_raw_w) * shot_raw_h * 4;
-    if (shot_raw_buf.size() != want) {
-        static bool said = false;
-        if (!said) {
-            said = true;
-            NXLOG_E("input", "raw burst: buffer %zu bytes, but %ux%u needs %zu: skipped", shot_raw_buf.size(), shot_raw_w, shot_raw_h, want);
-        }
-        return;
-    }
-    const uint32_t w = shot_raw_w / 2, h = shot_raw_h / 2;
-    std::vector<uint8_t> half(static_cast<size_t>(w) * h * 4);
-    for (uint32_t y = 0; y < h; ++y) {
-        const uint8_t* r0 = shot_raw_buf.data() + static_cast<size_t>(2 * y) * shot_raw_w * 4;
-        const uint8_t* r1 = r0 + static_cast<size_t>(shot_raw_w) * 4;
-        uint8_t* o = half.data() + static_cast<size_t>(y) * w * 4;
-        for (uint32_t x = 0; x < w; ++x)
-            for (int c = 0; c < 4; ++c)
-                o[x * 4 + c] = static_cast<uint8_t>((r0[static_cast<size_t>(2 * x) * 4 + c] + r0[static_cast<size_t>(2 * x + 1) * 4 + c] +
-                                                     r1[static_cast<size_t>(2 * x) * 4 + c] + r1[static_cast<size_t>(2 * x + 1) * 4 + c]) / 4);
-    }
-    CreateDirectoryA("shots_raw", nullptr);
-    char path[64];
-    std::snprintf(path, sizeof path, "shots_raw\\frame_%04u.bin", shot_raw_idx++);
-    if (FILE* f = std::fopen(path, "wb")) {
-        const uint32_t head[2] = {w, h};
-        std::fwrite(head, sizeof head, 1, f);
-        std::fwrite(half.data(), 1, half.size(), f);
-        std::fclose(f);
-    }
-}
 
 // The F1 settings page writes nxrt.ini while the game runs. Apply a changed [xc2] switch through the same entry point
 // the in-game hotkey uses, so the navigation and voice code keeps its session state. Edge-triggered: F3 and F5 stay
@@ -768,31 +722,6 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         }
     }
     if (focused) {
-        // F12: write the next presented frame as shots_manual/shot_NNNN.png (RGBA8). Works any time, also mid-cutscene.
-        // NXRT_SHOT_BURST=N makes one press take the next N frames: a flicker that lasts a few frames cannot be caught by
-        // hand, and a run of consecutive PNGs shows whether a part vanishes, moves or tears.
-        static const int shot_burst = [] {
-            const char* s = std::getenv("NXRT_SHOT_BURST");
-            const int n = s ? std::atoi(s) : 1;
-            return n > 0 ? n : 1;
-        }();
-        // NXRT_SHOT_RAW=1: the burst writes half-resolution raw RGBA instead of PNG. A 1440p PNG takes 200-300 ms to encode
-        // and the capture is one slot, so at 60 fps only every tenth frame of a burst survives; raw frames come out in order
-        // and consecutive, which is what a flicker that alternates per frame needs.
-        static const bool shot_raw = std::getenv("NXRT_SHOT_RAW") != nullptr;
-        const bool f12 = down(VK_F12) || tapped(VK_F12);
-        if (f12 && !f12_was_down) {
-            if (down(VK_SHIFT)) {
-                nxrt::extras::pbr_request_diag_pack();
-                NXLOG_I("input", "Shift+F12: requested PBR 14-layer diagnostic pack into shots_pbr/");
-            } else {
-                f12_left = shot_burst;
-                shot_raw_have = false;
-                shot_raw_idx = 0;
-                NXLOG_I("input", "F12: %d frame(s) into %s", shot_burst, shot_raw ? "shots_raw" : "shots_manual");
-            }
-        }
-        f12_was_down = f12;
         const bool f3 = down(VK_F3) || tapped(VK_F3);
         if (f3 && !f3_was_down) {
             if (!nxrt::config_get_bool("xc2", "nav_overlay", true)) {
@@ -857,23 +786,6 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             }
             party_act_init = true;
         }
-        if (shot_raw) {
-            if (f12_left > 0 && shot_raw_have) {
-                write_raw_frame();     // the buffer filled at the end of the previous frame
-                --f12_left;
-            }
-            if (f12_left > 0 && g_renderer) {
-                g_renderer->capture_next_frame(&shot_raw_buf, &shot_raw_w, &shot_raw_h);
-                shot_raw_have = true;
-                if (f12_left == 1) NXLOG_I("input", "F12: %d raw frame(s) written", shot_raw_idx);
-            }
-        } else if (f12_left > 0 && g_renderer) {
-            char path[64];
-            std::snprintf(path, sizeof path, "shots_manual\\shot_%04u.png", ++shots);
-            CreateDirectoryA("shots_manual", nullptr);
-            g_renderer->request_screenshot(path);
-            if (--f12_left == 0) NXLOG_I("input", "F12: %u screenshots written", shots);
-        }
         // F9 or Ctrl+F11: trace the next presented frame (plain F11 is fullscreen toggle in play mode).
         const bool trace_key = (down(VK_F9) || tapped(VK_F9)) || (down(VK_CONTROL) && (down(VK_F11) || tapped(VK_F11)));
         if (trace_key && !f11_was_down) {
@@ -890,7 +802,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             }
         }
         f11_was_down = trace_key;
-    } else if (down(VK_F12) || down(VK_F9)) {
+    } else if (down(VK_F9)) {
         // a hotkey is held but the window does not have the focus: say so once, so a session log can tell it apart from
         // "the hotkey is broken"
         static bool said = false;
@@ -5523,7 +5435,6 @@ int main(int argc, char **argv) {
             if (start_borderless) nxrt::platform::set_fullscreen(nxrt::platform::FullscreenMode::Borderless);
             else if (start_exclusive) nxrt::platform::set_fullscreen(nxrt::platform::FullscreenMode::Exclusive);
         }
-        g_renderer = gfx_renderer.get();   // the F12 hotkey writes the next presented frame through it
         // Use play mode's shared FrameLimiter so the F1 overlay, corner FPS counter, present-mode switches and
         // arm_frame_rate all observe the same presented frames.
         nxrt::FrameLimiter *frame_limiter = nxrt::play::limiter();
@@ -5597,7 +5508,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr,
                      "input: live keyboard/gamepad on (WASD or arrows = move, IJKL = camera, Space/Enter = A, "
                      "Backspace/Esc = B, U = X, O = Y, Q = L, E = R, 1/2 = ZL/ZR, Tab or + = PLUS, - = MINUS, "
-                     "Shift/Ctrl = stick clicks, F12 = screenshot into shots_manual\\\\); XC2_NO_INPUT=1 turns it off\n");
+                     "Shift/Ctrl = stick clicks; XC2_NO_INPUT=1 turns it off\n");
     }
     if (const char* press = std::getenv("XC2_PRESS")) {
         std::shared_ptr<nxrt::hid::ManualInputSource> src = input_src;   // presses land in the live source too

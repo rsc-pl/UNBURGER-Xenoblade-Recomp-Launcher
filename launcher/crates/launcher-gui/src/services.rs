@@ -16,6 +16,7 @@ use std::sync::Arc;
 use launcher_core::backend::native_linux::NativeLinuxBackend;
 use launcher_core::backend::proton::ProtonBackend;
 use launcher_core::backend::selection::{self, CompatSelection};
+use launcher_core::backend::xb1_native::Xb1NativeBackend;
 use launcher_core::backend::xb3_native::Xb3NativeBackend;
 use launcher_core::backend::{BackendId, ExecutionBackend, InstallKind, LaunchRequest};
 use launcher_core::config::install_config::{config_path as launcher_config_path, LauncherConfig};
@@ -35,7 +36,8 @@ use launcher_unburger::{
 };
 
 use crate::model::{
-    ConfigView, InstallState, ProtonManagerView, TranslationView, Xb3InstalledView,
+    ConfigView, InstallState, ProtonManagerView, TranslationView, Xb1InstalledView,
+    Xb3InstalledView,
 };
 
 /// Inert absolute path used while no installation is chosen. It cannot be the process working
@@ -56,8 +58,8 @@ pub struct GuiServices {
     /// The native backend is always constructible; its capability probe decides whether the
     /// selected install has a native ELF and a completed native link.
     pub native_backend: Arc<dyn ExecutionBackend>,
-    /// The backend the player selected last (`proton` by default). Environment
-    /// `XC2_EXECUTION_BACKEND` overrides the persisted choice for one run.
+    /// The backend resolved from an explicit stored choice, then the legacy launcher-wide key,
+    /// then the fresh default. Environment `XC2_EXECUTION_BACKEND` overrides it for one run.
     pub preferred_backend: BackendId,
     /// When true, a rescan preserves this backend instead of re-discovering the host runner.
     /// Tests inject a fake backend and set this; production constructors leave it false so the
@@ -335,27 +337,19 @@ impl GuiServices {
         let native_backend: Arc<dyn ExecutionBackend> = match selected_game {
             GameKind::Xc3 => Arc::new(Xb3NativeBackend::new()),
             GameKind::Xc2 => Arc::new(NativeLinuxBackend::new()),
+            GameKind::Xc1 => Arc::new(Xb1NativeBackend::new()),
         };
+        let stored_mode = LauncherConfig::load(&launcher_config_path)
+            .config
+            .execution_mode(selected_game, cfg!(target_os = "linux"));
         let preferred_backend = env::var("XC2_EXECUTION_BACKEND")
             .ok()
             .and_then(|value| BackendId::parse(&value))
-            .or_else(|| {
-                let config = LauncherConfig::load(&launcher_config_path).config;
-                config
-                    .game_backends
-                    .get(selected_game.id())
-                    .and_then(|value| BackendId::parse(value))
-                    .or_else(|| config.backend.as_deref().and_then(BackendId::parse))
-            })
-            // XB3 has no Windows/Zig target: its only execution backend is the native ELF one.
-            // Proton is not a silent fallback and XB3 never inherits XB2's choice, not even from a
-            // launcher-wide `backend = proton` key.
-            .unwrap_or(match selected_game {
-                GameKind::Xc3 => BackendId::NativeLinux,
-                GameKind::Xc2 => BackendId::Proton,
-            });
+            .unwrap_or(stored_mode.backend);
+        // XB3 and XB1 have no Windows/Zig target. A command-line override must not point either at
+        // an XC2 executable.
         let preferred_backend =
-            if selected_game == GameKind::Xc3 && preferred_backend == BackendId::Proton {
+            if preferred_backend == BackendId::Proton && !selected_game.supports_proton() {
                 BackendId::NativeLinux
             } else {
                 preferred_backend
@@ -374,11 +368,14 @@ impl GuiServices {
             ),
         };
 
-        let request = launcher_core::config::launch::read_request(
+        let mut request = launcher_core::config::launch::read_request(
             &layout.shared.config,
             &layout.shared.launch_env,
         )
         .unwrap_or_default();
+        request.sched = LauncherConfig::load(&launcher_config_path)
+            .config
+            .sched_policy_for(selected_game.id());
 
         let proton_snapshot =
             env::var_os("XC2_PROTON_RELEASES_JSON").and_then(|path| fs::read_to_string(path).ok());
@@ -436,6 +433,21 @@ impl GuiServices {
                     required_language: installed.required_language,
                 });
                 TranslationView::for_xb3(installed, true)
+            }
+            // XB1 DE uses its own provider, release repository and manifest. Setup installs the
+            // selected official or local archive before the native lift, so the staged IPS is part
+            // of the bytes `xc1_boot` links.
+            GameKind::Xc1 => {
+                let manifest = launcher_unburger::xb1::read_manifest(
+                    &launcher_unburger::Xb1Paths::new(&install_root).manifest,
+                );
+                let installed = manifest.installed.map(|installed| Xb1InstalledView {
+                    version: installed.version,
+                    release_tag: installed.release_tag,
+                    enabled: installed.enabled,
+                    required_language: installed.required_language,
+                });
+                TranslationView::for_xb1(installed, true)
             }
         };
         let restart_launch = launcher_core::app_service::RestartLaunch::current_process(
@@ -613,19 +625,35 @@ fn load_release_snapshot() -> Vec<GithubRelease> {
 /// `launcher-core` cannot depend on `launcher-unburger` (the dependency points the other way), so
 /// the composition root owns this adapter. It constructs a provider on the Setup worker thread
 /// from the request, which keeps the provider's non-`Sync` HTTP/runner handles out of the GUI
-/// state. The call is exactly `UnburgerProvider::prepare_before_lift`, i.e. the pre-lift IPS
-/// application the provider documents; it never installs or downloads a package.
+/// state. Each title's provider performs its own pre-lift step; the adapter never guesses.
 pub struct UnburgerSetupHook {
     /// The exact choice made on the Setup page. `Original` never installs a mod.
     pub selection: crate::model::TranslationSelection,
     /// Install and activate the official English voice-subtitle JSON in the same Setup run.
     pub voice: bool,
-    /// Which provider drives the step. XB2 and XB3 share the "IPS before lift" contract but not
-    /// the package format, the Build ID or the patcher, so the hook never guesses.
+    /// Which provider drives the step. XB2, XB3 and XB1 share the "IPS before lift" contract but
+    /// not the package format, the Build ID or the patcher, so the hook never guesses.
     pub game: launcher_core::game::GameKind,
 }
 
 impl TranslationHook for UnburgerSetupHook {
+    /// XB1's translation step stages the provider payload under `mods/`; the lift step is what
+    /// writes `build/exefs-patched`, so the resume evidence is the installed provider manifest.
+    /// Every other title keeps the upstream patch-state check.
+    fn is_prepared(&self, request: &SetupRequest) -> bool {
+        if self.game == launcher_core::game::GameKind::Xc1 {
+            let paths = launcher_unburger::Xb1Paths::new(request.install_root.clone());
+            let report = launcher_unburger::validate_xb1(&paths);
+            return report.installed_version.is_some() && report.problems.is_empty();
+        }
+        request
+            .install_root
+            .join("build")
+            .join("exefs-patched")
+            .join("m3_state.json")
+            .is_file()
+    }
+
     fn prepare_before_lift(
         &self,
         request: &SetupRequest,
@@ -638,6 +666,9 @@ impl TranslationHook for UnburgerSetupHook {
                 }
                 launcher_core::game::GameKind::Xc3 => {
                     install_xb3_translation(request, log, &self.selection)?
+                }
+                launcher_core::game::GameKind::Xc1 => {
+                    install_xb1_translation(request, log, &self.selection)?
                 }
             }
         }
@@ -697,6 +728,62 @@ fn install_xb3_translation(
         outcome.installed.enabled,
         outcome.installed.required_language,
         outcome.patch
+    );
+    Ok(())
+}
+
+/// The XB1 DE half of the pre-lift step. The provider validates the archive against the
+/// ingested `main` Build ID, stages the RomFS override and IPS under `mods/UNBURGER` and switches
+/// the Japanese slot. The lift step then applies the IPS to the staging ExeFS before the native
+/// link, so `xc1_boot` is built from the translated bytes.
+fn install_xb1_translation(
+    request: &SetupRequest,
+    log: &mut dyn std::io::Write,
+    selection: &crate::model::TranslationSelection,
+) -> Result<(), String> {
+    let paths = launcher_unburger::Xb1Paths::new(request.install_root.clone());
+    let main = paths.exefs.join("main");
+    let build_id = read_nso_build_id(&main).ok_or_else(|| {
+        format!(
+            "UNBURGER needs the ingested XB1 DE ExeFS main module; {} could not be read",
+            main.display()
+        )
+    })?;
+    let provider = launcher_unburger::Xb1Provider::new(paths.clone());
+    let _ = writeln!(
+        log,
+        "translation: selecting XB1 DE UNBURGER package ({}) for main Build ID {build_id}",
+        selection.label(),
+    );
+    let package = provider
+        .select(&selection.to_xb1_choice(), Some(&build_id))
+        .map_err(|error| format!("XB1 DE UNBURGER selection failed: {error}"))?;
+    let _ = writeln!(
+        log,
+        "translation: selected {} ({} bytes, source {})",
+        package.path.display(),
+        package.validated.archive_bytes,
+        package.source
+    );
+    let outcome = provider
+        .install(&package, true)
+        .map_err(|error| format!("XB1 DE UNBURGER install failed: {error}"))?;
+    if !outcome.installed.enabled {
+        return Err(
+            "XB1 DE UNBURGER installed but is not enabled; refusing to continue with a vanilla ExeFS"
+                .into(),
+        );
+    }
+    for warning in &outcome.warnings {
+        let _ = writeln!(log, "translation: warning: {warning}");
+    }
+    let _ = writeln!(
+        log,
+        "translation: installed XB1 DE {} enabled={} language={} ips={:?}",
+        outcome.installed.version,
+        outcome.installed.enabled,
+        outcome.installed.required_language,
+        outcome.installed.ips.len()
     );
     Ok(())
 }

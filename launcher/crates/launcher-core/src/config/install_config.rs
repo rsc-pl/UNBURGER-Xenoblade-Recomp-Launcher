@@ -36,6 +36,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::backend::BackendId;
 use crate::game::{self, GameKind};
 use crate::proton_manager::XdgRoots;
 
@@ -64,11 +65,13 @@ pub struct LauncherConfig {
     pub installs: Vec<InstallRecord>,
     /// Last logical window size, stored in the launcher document (XDG config), never in the game.
     pub window_size: Option<WindowSize>,
-    /// Explicit execution-backend choice (`proton` or `native-linux`). Missing means the default
-    /// Proton backend; an unknown value is ignored by the reader.
+    /// The launcher-wide execution-backend choice (`proton` or `native-linux`). Missing means no
+    /// stored choice. This key is also written beside a per-game choice for older readers; see
+    /// [`LauncherConfig::execution_mode`] for how the two are resolved.
     pub backend: Option<String>,
-    /// Per-game execution-backend choice, keyed by the launcher game id (`xb2`/`xb3`). Each game
-    /// keeps its own target instead of inheriting the other profile's last choice.
+    /// Per-game execution-backend choice, keyed by the launcher game id (`xb2`/`xb3`/`xb1de`).
+    /// Each game keeps its own target instead of inheriting the other profile's last choice. Only
+    /// an explicit selection writes an entry, so an entry is explicit evidence.
     #[serde(default)]
     pub game_backends: BTreeMap<String, String>,
     /// The game the launcher was last operating on. This is deliberately separate from
@@ -84,6 +87,33 @@ pub struct LauncherConfig {
     /// can re-identify and resume an import without borrowing the other profile's archive.
     #[serde(default)]
     pub nup_sources: BTreeMap<String, PathBuf>,
+    /// Per-game CPU scheduling policy, keyed by launcher game id (`xb2`, `xb3`, `xb1de`). An
+    /// absent entry means default scheduling. This is launcher-owned state; the runtime's
+    /// `[sched] host_cpus` stays untouched and takes precedence as an advanced override.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub game_sched: BTreeMap<String, String>,
+}
+
+/// Where a resolved execution-mode choice came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionModeSource {
+    /// The player selected this mode and `game_backends` recorded it.
+    Explicit,
+    /// The launcher-wide `backend` key from a document written before per-game choices existed.
+    /// Such a key may be an older explicit selection or the old implicit default, and the document
+    /// cannot tell them apart. It is preserved and the caller can report the limitation.
+    LegacyAmbiguous,
+    /// No stored choice; the fresh Linux default applies.
+    Default,
+}
+
+/// A resolved execution mode plus the provenance of the stored value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionModeChoice {
+    pub backend: BackendId,
+    pub source: ExecutionModeSource,
+    /// Set for an unrecognised stored value or an unsupported title/backend combination.
+    pub notice: Option<String>,
 }
 
 /// One repaired (or ignored) persisted binding. Used by the startup repair path to explain what
@@ -245,6 +275,7 @@ impl Default for LauncherConfig {
             active_game: None,
             game_roots: BTreeMap::new(),
             nup_sources: BTreeMap::new(),
+            game_sched: BTreeMap::new(),
         }
     }
 }
@@ -426,6 +457,62 @@ impl LauncherConfig {
             .filter(|path| !path.as_os_str().is_empty())
     }
 
+    /// Resolve the execution mode for one title without changing the document.
+    ///
+    /// A per-game entry wins because only an explicit selection writes one. The launcher-wide
+    /// `backend` key is accepted next for documents written before per-game choices existed; its
+    /// provenance is ambiguous, so it is preserved as [`ExecutionModeSource::LegacyAmbiguous`].
+    /// With neither key the fresh default is Native Linux on Linux. A title without a Windows/Zig
+    /// target never resolves to Proton, even when an old document names it.
+    pub fn execution_mode(&self, game: GameKind, host_is_linux: bool) -> ExecutionModeChoice {
+        let default = if host_is_linux || !game.supports_proton() {
+            BackendId::NativeLinux
+        } else {
+            BackendId::Proton
+        };
+        let (raw, source) = if let Some(raw) = self.game_backends.get(game.id()) {
+            (raw.as_str(), ExecutionModeSource::Explicit)
+        } else if let Some(raw) = self.backend.as_deref() {
+            (raw, ExecutionModeSource::LegacyAmbiguous)
+        } else {
+            return ExecutionModeChoice {
+                backend: default,
+                source: ExecutionModeSource::Default,
+                notice: None,
+            };
+        };
+        let Some(backend) = BackendId::parse(raw) else {
+            return ExecutionModeChoice {
+                backend: default,
+                source: ExecutionModeSource::Default,
+                notice: Some(format!(
+                    "the saved {} execution mode {raw:?} is not recognised; using {default}",
+                    game.id()
+                )),
+            };
+        };
+        if backend == BackendId::Proton && !game.supports_proton() {
+            return ExecutionModeChoice {
+                backend: BackendId::NativeLinux,
+                source,
+                notice: Some(format!(
+                    "{} has no Windows/Zig target; using Native Linux",
+                    game.id()
+                )),
+            };
+        }
+        let notice = (source == ExecutionModeSource::LegacyAmbiguous).then(|| {
+            format!(
+                "the launcher-wide execution mode {raw:?} has no per-game record; it may be an older explicit choice or the old implicit default, so it is preserved"
+            )
+        });
+        ExecutionModeChoice {
+            backend,
+            source,
+            notice,
+        }
+    }
+
     /// Select a root **for one game**. The per-game binding is authoritative; the legacy global
     /// `install_root` is only mirrored for older readers.
     pub fn select_for_game(&mut self, path: &Path, game: &str, name: &str, now: u64) {
@@ -455,6 +542,26 @@ impl LauncherConfig {
             .filter(|path| !path.as_os_str().is_empty())
     }
 
+    /// The CPU scheduling policy stored for one game. An absent or unknown value is default
+    /// scheduling, which is the behavior every existing installation already has.
+    pub fn sched_policy_for(&self, game: &str) -> crate::sched::SchedPolicy {
+        self.game_sched
+            .get(game)
+            .map(|value| crate::sched::SchedPolicy::parse(value))
+            .unwrap_or_default()
+    }
+
+    /// Store or clear one game's scheduling policy. Default removes the launcher-owned entry only;
+    /// `nxrt.ini`, `launch.env` and any advanced `host_cpus` override are never touched.
+    pub fn set_sched_policy(&mut self, game: &str, policy: crate::sched::SchedPolicy) {
+        if policy == crate::sched::SchedPolicy::Default {
+            self.game_sched.remove(game);
+        } else {
+            self.game_sched
+                .insert(game.to_string(), policy.id().to_string());
+        }
+    }
+
     /// Forget one game's root and archive source without touching any other profile or any
     /// directory on disk.
     pub fn forget_game(&mut self, game: &str) {
@@ -462,6 +569,7 @@ impl LauncherConfig {
         self.installs
             .retain(|record| record.game != game && root.as_deref() != Some(record.path.as_path()));
         self.nup_sources.remove(game);
+        self.game_sched.remove(game);
         if self.active_game.as_deref() == Some(game) {
             self.install_root = None;
             self.last_used_unix = None;
@@ -778,6 +886,52 @@ mod tests {
     }
 
     #[test]
+    fn per_game_scheduling_policy_round_trips_and_default_removes_only_its_entry() {
+        let root = temp("game-sched");
+        let path = root.join("launcher.json");
+        let mut config = LauncherConfig::default();
+        config.set_sched_policy(GAME_XB2, crate::sched::SchedPolicy::CacheRich);
+        config.set_sched_policy(GAME_XB3, crate::sched::SchedPolicy::Standard);
+        config.save(&path).unwrap();
+
+        let loaded = LauncherConfig::load(&path).config;
+        assert_eq!(
+            loaded.sched_policy_for(GAME_XB2),
+            crate::sched::SchedPolicy::CacheRich
+        );
+        assert_eq!(
+            loaded.sched_policy_for(GAME_XB3),
+            crate::sched::SchedPolicy::Standard
+        );
+        assert_eq!(
+            loaded.sched_policy_for(GAME_XB1DE),
+            crate::sched::SchedPolicy::Default
+        );
+
+        let mut loaded = loaded;
+        loaded.set_sched_policy(GAME_XB2, crate::sched::SchedPolicy::Default);
+        assert!(!loaded.game_sched.contains_key(GAME_XB2));
+        assert!(loaded.game_sched.contains_key(GAME_XB3));
+        loaded.save(&path).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(value["game_sched"].get("xb2").is_none());
+        assert_eq!(value["game_sched"]["xb3"], "standard");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_empty_scheduling_map_is_not_written_to_the_document() {
+        let root = temp("empty-sched");
+        let path = root.join("launcher.json");
+        LauncherConfig::default().save(&path).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(value.get("game_sched").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn forgetting_the_active_root_clears_the_selection() {
         let root = temp("forget");
         let a = root.join("a");
@@ -822,5 +976,84 @@ mod tests {
         assert!(install["id"].as_str().is_some_and(|id| id.len() == 16));
         assert_eq!(install["name"], "XC2");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fresh_linux_profile_defaults_to_native_for_every_title() {
+        let config = LauncherConfig::default();
+        for game in GameKind::ALL {
+            let choice = config.execution_mode(game, true);
+            assert_eq!(choice.backend, BackendId::NativeLinux, "{game}");
+            assert_eq!(choice.source, ExecutionModeSource::Default, "{game}");
+            assert!(choice.notice.is_none(), "{game}: {:?}", choice.notice);
+        }
+        // Outside Linux the title with a Windows target keeps its historical default.
+        assert_eq!(
+            config.execution_mode(GameKind::Xc2, false).backend,
+            BackendId::Proton
+        );
+        assert_eq!(
+            config.execution_mode(GameKind::Xc3, false).backend,
+            BackendId::NativeLinux
+        );
+    }
+
+    #[test]
+    fn an_explicit_per_game_choice_is_preserved() {
+        let mut config = LauncherConfig::default();
+        config
+            .game_backends
+            .insert(GAME_XB2.to_string(), "proton".into());
+        config
+            .game_backends
+            .insert(GAME_XB3.to_string(), "native-linux".into());
+        let proton = config.execution_mode(GameKind::Xc2, true);
+        assert_eq!(proton.backend, BackendId::Proton);
+        assert_eq!(proton.source, ExecutionModeSource::Explicit);
+        assert!(proton.notice.is_none());
+        let native = config.execution_mode(GameKind::Xc3, true);
+        assert_eq!(native.backend, BackendId::NativeLinux);
+        assert_eq!(native.source, ExecutionModeSource::Explicit);
+    }
+
+    #[test]
+    fn a_launcher_wide_key_is_preserved_but_reported_as_ambiguous() {
+        let config = LauncherConfig {
+            backend: Some("proton".into()),
+            ..LauncherConfig::default()
+        };
+        let choice = config.execution_mode(GameKind::Xc2, true);
+        assert_eq!(choice.backend, BackendId::Proton);
+        assert_eq!(choice.source, ExecutionModeSource::LegacyAmbiguous);
+        let notice = choice.notice.expect("the ambiguity is reported");
+        assert!(notice.contains("no per-game record"), "{notice}");
+    }
+
+    #[test]
+    fn an_unrecognised_stored_value_falls_back_to_native_with_a_notice() {
+        let mut config = LauncherConfig::default();
+        config
+            .game_backends
+            .insert(GAME_XB2.to_string(), "not-a-mode".into());
+        let choice = config.execution_mode(GameKind::Xc2, true);
+        assert_eq!(choice.backend, BackendId::NativeLinux);
+        assert_eq!(choice.source, ExecutionModeSource::Default);
+        let notice = choice.notice.expect("the invalid value is reported");
+        assert!(notice.contains("not recognised"), "{notice}");
+    }
+
+    #[test]
+    fn a_proton_value_does_not_reach_a_title_without_a_windows_target() {
+        for game in [GameKind::Xc3, GameKind::Xc1] {
+            let mut config = LauncherConfig::default();
+            config
+                .game_backends
+                .insert(game.id().to_string(), "proton".into());
+            let choice = config.execution_mode(game, true);
+            assert_eq!(choice.backend, BackendId::NativeLinux, "{game}");
+            assert_eq!(choice.source, ExecutionModeSource::Explicit, "{game}");
+            let notice = choice.notice.expect("the unsupported mode is reported");
+            assert!(notice.contains("no Windows/Zig target"), "{notice}");
+        }
     }
 }

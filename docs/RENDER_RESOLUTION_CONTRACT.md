@@ -65,8 +65,14 @@ themselves. For those the back end must not scale the scene a second time. The c
   4-texel groups (block-compressed layouts work in 4x4 blocks). A share of 0 (console) or an unknown
   output returns 0.
 - `nxrt::clamp_xc3_scene(w, h)` keeps the aspect and caps a pinned scene at
-  `kXc3SceneMaxWidth/Height` (1920x1080). A pinned scene larger than the guest will build never
-  converges; the game layer clamps through this helper before publishing.
+  `kXc3SceneMaxWidth/Height` (1920x1080). The cap is the title's own supported maximum: its
+  reconstruction pipeline is built around a 1080p scene, and a larger pin leaves it without a
+  valid output (the world is not composited even though the larger targets exist). The game layer
+  clamps through this helper before publishing.
+- A selection above that maximum is not silently mapped upward. The game module logs the requested
+  and actual scene sizes, and the F1 Graphics page prints the size the title actually builds with a
+  note that the higher presets share that scene. The selection is still stored as intent, so it
+  remains meaningful at a lower output resolution.
 
 Once latched, a scene target whose guest size equals `fixed_scene_w/h` is left at 1x. A fixed-tier
 change requested by the game module is applied at the next frame boundary
@@ -83,7 +89,9 @@ first scene texture is used; the game module does so in its render hooks.
 - `native`, `quality`, `balanced`, `performance` and `ultra_performance` each resolve through the
   same `render_quality_scales()` and, for a fixed title, the same fixed-scene derivation. None of
   them forces a different output; the selected output resolution still governs the swapchain and
-  the upscaler output.
+  the upscaler output. For a title whose scene is capped (Xenoblade 3 at 1920x1080), presets whose
+  share would exceed the cap resolve to the same scene size; the effective sizes are reported as
+  described above rather than presented as a larger render.
 - No mode adds a launcher option. There is no ultrawide or unlocked-FPS behaviour in this path.
 
 ## 4. Attachment classification (`attachment_scale`)

@@ -184,6 +184,9 @@ pub enum Message {
     UpscalerRefresh,
     RefreshPreview,
     SettingChanged(String, String),
+    /// Choose the per-game CPU scheduling policy. Persisted in the launcher document; it applies
+    /// at the next Play and never starts Setup or invalidates the shader cache.
+    SchedPolicySelected(launcher_core::sched::SchedPolicy),
     SettingsSave,
     SettingsReset,
     SettingsQueryChanged(String),

@@ -67,9 +67,11 @@ fn dump_candidate(root: &Path, game: GameKind) -> Option<PathBuf> {
             .modules
             .iter()
             .all(|module| exefs.join(module).is_file());
-        let romfs_ok = profile
-            .romfs_archive
-            .is_some_and(|archive| romfs.join(archive).is_file());
+        let romfs_ok = match profile.romfs_archive {
+            Some(archive) => romfs.join(archive).is_file(),
+            // XB1 has no verified RomFS archive name; the directory is the evidence.
+            None => romfs.is_dir(),
+        };
         if exefs_ok && romfs_ok {
             return Some(candidate);
         }
@@ -99,6 +101,12 @@ pub fn restore(game: GameKind, install_root: &Path) -> InstallInputState {
         GameKind::Xc2 => {
             super::native_build::native_ready(install_root)
                 || super::cache::lift_is_reusable(install_root)
+        }
+        // The native XB1 link records its artifact beside the install, so a later maintenance
+        // action can run after the original source folder is gone.
+        GameKind::Xc1 => {
+            super::xb1::xb1_native_ready(install_root)
+                || super::xb1::xb1_patched_exefs_complete(install_root)
         }
     };
     if derived {
@@ -144,17 +152,15 @@ mod tests {
         for module in game.profile().modules {
             write(&root.join("exefs").join(module), b"module");
         }
-        write(
-            &root
-                .join("romfs")
-                .join(game.profile().romfs_archive.unwrap()),
-            b"archive",
-        );
+        match game.profile().romfs_archive {
+            Some(archive) => write(&root.join("romfs").join(archive), b"archive"),
+            None => write(&root.join("romfs").join("data.bin"), b"data"),
+        }
     }
 
     #[test]
     fn a_completed_ingest_is_restored_without_an_import_step() {
-        for game in [GameKind::Xc2, GameKind::Xc3] {
+        for game in [GameKind::Xc2, GameKind::Xc3, GameKind::Xc1] {
             let root = temp("ingested");
             complete_input(&root, game);
             let state = restore(game, &root);

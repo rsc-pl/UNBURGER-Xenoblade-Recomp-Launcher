@@ -490,8 +490,9 @@ impl SetupAvailability {
         Self::enabled()
     }
 
-    /// Game-aware evaluation. A profile without a runtime adapter stays disabled with that exact
-    /// reason instead of offering a pipeline that cannot finish.
+    /// Game-aware evaluation. The front half (import, ingest, translation staging) is independent
+    /// of the runtime half, so a title without a runtime adapter can still run Setup as far as its
+    /// steps go and stop with `IncompleteLift`; only a title with no front half is refused here.
     pub fn for_game(
         game: GameKind,
         explicit_root: bool,
@@ -510,11 +511,10 @@ impl SetupAvailability {
         if base.running {
             return base;
         }
-        if !game.runtime_available() {
+        if !game.setup_available() {
             return Self::unavailable(format!(
-                "{} extraction, DLC checks and UNBURGER selection are available, but lift/compile/link/shaders are not available: the launcher has no {} runtime adapter. Start is disabled instead of running a pipeline that cannot finish.",
-                game,
-                game,
+                "{} has no import or setup pipeline in this build.",
+                game
             ));
         }
         base
@@ -1557,11 +1557,15 @@ pub struct UnburgerGameView {
 }
 
 impl UnburgerGameView {
-    /// The concrete GitHub release tag when the profile records one (`v0.5.0` for XB3), or
-    /// `None` when the selection is "latest compatible" (XB2). A recorded tag can be remembered
-    /// by the shell; `install_wired == false` still means no provider can install it.
+    /// The concrete GitHub release tag when the profile records one (`v0.5.0` for XB3,
+    /// `V0.2.0` for XB1 DE), or `None` when the selection is "latest compatible" (XB2). A
+    /// recorded tag can be remembered by the shell; `install_wired == false` still means no
+    /// provider can install it.
     pub fn recorded_release_tag(&self) -> Option<&'static str> {
-        self.release.strip_prefix('v').map(|_| self.release)
+        self.release
+            .strip_prefix('v')
+            .or_else(|| self.release.strip_prefix('V'))
+            .map(|_| self.release)
     }
 }
 
@@ -1580,6 +1584,21 @@ pub fn unburger_game_view(game: GameKind) -> UnburgerGameView {
             support_files: &[],
             install_wired: true,
             note: "The XB2 provider validates the Switch 2 archive structure and the IPS Build ID before installing anything."
+                .into(),
+        },
+        GameKind::Xc1 => UnburgerGameView {
+            game,
+            repo_url: "https://github.com/rsc-pl/Xenoblade-DE-Unburger",
+            release: "V0.2.0",
+            asset: "Xenoblade-1-DE-Unburger-SW2-0-2.zip",
+            sha256: None,
+            main_build_id: game.profile().main_build_id(),
+            required_game_version: game.profile().unburger.required_game_version,
+            required_language: "Japanese",
+            bdat_files: Some(60),
+            support_files: &[],
+            install_wired: true,
+            note: "The XB1 DE provider validates the Switch 2 archive shape and the IPS Build ID, then installs the RomFS override locally; the import already proves the program-zero RomFS. Region and language must be Japanese."
                 .into(),
         },
         GameKind::Xc3 => UnburgerGameView {
@@ -1630,6 +1649,7 @@ impl SetupDispatch {
                 build_target: match game {
                     GameKind::Xc2 => "x86_64-pc-windows-gnu (Windows Zig -> xc2_boot.exe)",
                     GameKind::Xc3 => "x86_64-pc-windows-gnu (Windows Zig -> xc3_boot.exe)",
+                    GameKind::Xc1 => "no Windows target (XB1 DE runs only as a native ELF)",
                 },
                 program: layout.platform.executable.clone(),
                 manifest: layout.platform.manifest.clone(),
@@ -1641,6 +1661,7 @@ impl SetupDispatch {
                 build_target: match game {
                     GameKind::Xc2 => "x86_64-unknown-linux-gnu (native ELF -> xc2_boot)",
                     GameKind::Xc3 => "x86_64-unknown-linux-gnu (native ELF -> xc3_boot)",
+                    GameKind::Xc1 => "x86_64-unknown-linux-gnu (native ELF -> xc1_boot)",
                 },
                 program: layout.platform.executable.clone(),
                 manifest: layout.platform.manifest.clone(),
@@ -1824,6 +1845,11 @@ impl SetupEvidence {
             (GameKind::Xc2, BuildTarget::WindowsGnu) => {
                 launcher_core::setup::cache::lift_is_reusable(&shared.root)
             }
+            (GameKind::Xc1, BuildTarget::LinuxGnu) => {
+                launcher_core::setup::xb1::xb1_patched_exefs_complete(&shared.root)
+                    && launcher_core::setup::xb1::xb1_lift_current(&shared.root)
+            }
+            (GameKind::Xc1, BuildTarget::WindowsGnu) => false,
         };
         let shaders = match layout.platform.target {
             BuildTarget::LinuxGnu => {
@@ -1847,6 +1873,7 @@ impl SetupEvidence {
             // completed step.
             link: match game {
                 GameKind::Xc3 => launcher_core::setup::xb3::xb3_native_ready(&shared.root),
+                GameKind::Xc1 => launcher_core::setup::xb1::xb1_native_ready(&shared.root),
                 GameKind::Xc2 => match layout.platform.target {
                     // A native `link` is evidence only while the manifest's recorded artifact is
                     // the executable on disk.
@@ -1866,6 +1893,10 @@ impl SetupEvidence {
                 && match game {
                     GameKind::Xc3 => launcher_core::setup::xb3::xb3_native_ready(&shared.root),
                     GameKind::Xc2 => shared.launch_env.is_file(),
+                    GameKind::Xc1 => {
+                        launcher_core::setup::xb1::xb1_native_ready(&shared.root)
+                            && launcher_core::setup::xb1::xb1_lift_current(&shared.root)
+                    }
                 },
         }
     }
@@ -2102,16 +2133,18 @@ pub fn existing_install_view(
         BuildTarget::LinuxGnu => match game {
             GameKind::Xc3 => launcher_core::setup::xb3::xb3_native_ready(install_root),
             GameKind::Xc2 => launcher_core::setup::native_build::native_ready(install_root),
+            GameKind::Xc1 => launcher_core::setup::xb1::xb1_native_ready(install_root),
         },
         BuildTarget::WindowsGnu => existing.importable_without_rebuild,
     };
     let next_step = if build_target == BuildTarget::LinuxGnu {
         if no_rebuild {
-            // The step gate treats a completed translation with a pending optional prewarm as
-            // finished; the preview must agree, or it would offer a step the run skips.
-            if launcher_core::setup::archive_shaders::native_shaders_ready(game, install_root)
-                .translation_complete()
-            {
+            // The step gate decides whether a recorded pipeline key set still needs the XB1
+            // preparation; the preview must agree, or it would offer a step the run skips.
+            if launcher_core::setup::archive_shaders::native_shaders_step_complete(
+                game,
+                install_root,
+            ) {
                 "done"
             } else {
                 "shaders"
@@ -2119,6 +2152,7 @@ pub fn existing_install_view(
         } else if match game {
             GameKind::Xc3 => launcher_core::setup::xb3::xb3_lift_complete(install_root),
             GameKind::Xc2 => launcher_core::setup::cache::lift_is_reusable(install_root),
+            GameKind::Xc1 => launcher_core::setup::xb1::xb1_patched_exefs_complete(install_root),
         } {
             "link"
         } else {
@@ -2148,6 +2182,7 @@ pub fn existing_install_view(
         translation,
         build_target,
         game,
+        None,
         None,
         None,
     )
@@ -2214,6 +2249,20 @@ impl TranslationSelection {
         }
     }
 
+    /// The XB1 provider's choice enum. Kept separate from XB2/XB3 so a selection is never
+    /// handed to a provider that does not own the archive format.
+    pub fn to_xb1_choice(&self) -> launcher_unburger::Xb1TranslationChoice {
+        use launcher_unburger::Xb1TranslationChoice;
+        match self {
+            TranslationSelection::Original => Xb1TranslationChoice::Original,
+            TranslationSelection::LatestCompatible => Xb1TranslationChoice::LatestCompatible,
+            TranslationSelection::Release(tag) => Xb1TranslationChoice::Release(tag.clone()),
+            TranslationSelection::LocalArchive(path) => {
+                Xb1TranslationChoice::LocalArchive(path.clone())
+            }
+        }
+    }
+
     pub fn uses_translation(&self) -> bool {
         !matches!(self, TranslationSelection::Original)
     }
@@ -2251,9 +2300,14 @@ pub struct TranslationView {
     /// XB3's provider is real but has no `TranslationUiModel`; its installed state is carried
     /// here so the same page renders XB2 and XB3 states independently.
     pub xb3_installed: Option<Xb3InstalledView>,
+    /// The installed XB1 provider state, kept separate from XB3 so one title's manifest can never
+    /// be shown on another title's page.
+    pub xb1_installed: Option<Xb1InstalledView>,
     /// True only when the XB3 provider is available in this session. Together with
     /// `model.is_some()` it is what makes a translation selection real.
     pub xb3_wired: bool,
+    /// True only when the XB1 provider is available in this session.
+    pub xb1_wired: bool,
     /// Installed UNBURGER version read from the install manifest independently of the provider.
     /// A release-index or provider failure must not turn an installed translation into "missing".
     pub installed_on_disk: Option<String>,
@@ -2265,6 +2319,15 @@ pub struct TranslationView {
 /// guessed version: a missing manifest leaves it `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Xb3InstalledView {
+    pub version: String,
+    pub release_tag: String,
+    pub enabled: bool,
+    pub required_language: String,
+}
+
+/// The installed UNBURGER state for XB1 DE, read from its own manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Xb1InstalledView {
     pub version: String,
     pub release_tag: String,
     pub enabled: bool,
@@ -2289,7 +2352,35 @@ impl TranslationView {
             local_archive: None,
             unavailable,
             xb3_installed: installed,
+            xb1_installed: None,
             xb3_wired: wired,
+            xb1_wired: false,
+            installed_on_disk: None,
+            update: UnburgerUpdateView::idle(),
+        }
+    }
+
+    /// XB1 provider view. The provider is discovered from its own manifest; a selection of
+    /// `LatestCompatible` means the next Setup run resolves the official release. Setup stages the
+    /// validated RomFS override and IPS before the native lift, like the other two titles.
+    pub fn for_xb1(installed: Option<Xb1InstalledView>, wired: bool) -> Self {
+        let unavailable = (!wired).then(|| {
+            "The XB1 DE UNBURGER provider is not initialised in this session; selection is shown but installation is unavailable."
+                .to_string()
+        });
+        Self {
+            model: None,
+            selection: if wired {
+                TranslationSelection::LatestCompatible
+            } else {
+                TranslationSelection::Original
+            },
+            local_archive: None,
+            unavailable,
+            xb3_installed: None,
+            xb1_installed: installed,
+            xb3_wired: false,
+            xb1_wired: wired,
             installed_on_disk: None,
             update: UnburgerUpdateView::idle(),
         }
@@ -2303,7 +2394,9 @@ impl TranslationView {
             local_archive: None,
             unavailable: None,
             xb3_installed: None,
+            xb1_installed: None,
             xb3_wired: false,
+            xb1_wired: false,
             installed_on_disk: None,
             update: UnburgerUpdateView::idle(),
         }
@@ -2316,7 +2409,9 @@ impl TranslationView {
             local_archive: None,
             unavailable: Some(reason.into()),
             xb3_installed: None,
+            xb1_installed: None,
             xb3_wired: false,
+            xb1_wired: false,
             installed_on_disk: None,
             update: UnburgerUpdateView::idle(),
         }
@@ -2339,6 +2434,11 @@ impl TranslationView {
                     .as_ref()
                     .map(|installed| installed.version.as_str())
             })
+            .or_else(|| {
+                self.xb1_installed
+                    .as_ref()
+                    .map(|installed| installed.version.as_str())
+            })
             .or(self.installed_on_disk.as_deref())
     }
 
@@ -2349,6 +2449,8 @@ impl TranslationView {
             && (self.model.is_some()
                 || self.xb3_wired
                 || self.xb3_installed.is_some()
+                || self.xb1_wired
+                || self.xb1_installed.is_some()
                 || self.installed_on_disk.is_some())
     }
 
@@ -2366,6 +2468,9 @@ impl TranslationView {
             }
         }
         if let Some(installed) = &self.xb3_installed {
+            return installed.enabled;
+        }
+        if let Some(installed) = &self.xb1_installed {
             return installed.enabled;
         }
         // The selection asks for the translation but the manifest could not be read. Keep the
@@ -2450,6 +2555,111 @@ impl ConfigView {
             .iter()
             .find(|entry| entry.section == section && entry.key == key)
             .map(|entry| entry.value.as_str())
+    }
+}
+
+/// The CPU scheduling card on the Graphics page.
+///
+/// The topology is read once when the shell is built (and again after a policy change) so the
+/// widget layer never touches sysfs while drawing. The launch path re-reads it at Play time; a
+/// CPU hotplug or a new affinity restriction between the two is therefore reflected in the plan,
+/// not hidden by this cached view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedView {
+    pub policy: launcher_core::sched::SchedPolicy,
+    pub topology: launcher_core::sched::Topology,
+    pub selection: launcher_core::sched::CacheSelection,
+    pub preview: launcher_core::sched::SchedResolution,
+    pub ini_host_cpus: Option<String>,
+    pub launch_env_host_cpus: bool,
+    pub process_host_cpus: bool,
+    pub runtime_affinity: Option<String>,
+    pub console_cores_disabled: bool,
+}
+
+impl SchedView {
+    pub fn detect(
+        policy: launcher_core::sched::SchedPolicy,
+        nxrt_ini: &Path,
+        launch_env: &Path,
+    ) -> Self {
+        use launcher_core::sched;
+        let topology = sched::detect_topology(Path::new(sched::SYSFS_ROOT));
+        let selection = topology.cache_selection();
+        let preview = sched::resolve(policy, &topology, sched::CONSOLE_CORES);
+        let ini = sched::read_ini_sched(nxrt_ini).unwrap_or_default();
+        let launch_env_host_cpus =
+            launcher_core::config::read_launch_env(launch_env).contains_key(sched::HOST_CPUS_ENV);
+        Self {
+            policy,
+            topology,
+            selection,
+            preview,
+            ini_host_cpus: ini.host_cpus,
+            launch_env_host_cpus,
+            process_host_cpus: std::env::var_os(sched::HOST_CPUS_ENV).is_some(),
+            runtime_affinity: ini.affinity,
+            console_cores_disabled: ini.console_cores == Some(false),
+        }
+    }
+
+    /// Whether an asymmetry-based selection can be offered. Default scheduling always can.
+    pub fn supports(&self, policy: launcher_core::sched::SchedPolicy) -> bool {
+        match policy {
+            launcher_core::sched::SchedPolicy::Default => true,
+            _ => {
+                !self.console_cores_disabled
+                    && matches!(
+                        self.selection,
+                        launcher_core::sched::CacheSelection::Supported(_)
+                    )
+            }
+        }
+    }
+
+    pub fn selection_reason(&self) -> Option<&str> {
+        match &self.selection {
+            launcher_core::sched::CacheSelection::Unsupported(reason) => Some(reason),
+            launcher_core::sched::CacheSelection::Supported(_) => None,
+        }
+    }
+
+    /// The explicit advanced override that stops the launcher policy from applying, if any.
+    pub fn override_reason(&self) -> Option<String> {
+        if let Some(value) = &self.ini_host_cpus {
+            return Some(format!("nxrt.ini [sched] host_cpus = {value}"));
+        }
+        if self.launch_env_host_cpus {
+            return Some("launch.env sets NXRT_SCHED_HOST_CPUS".into());
+        }
+        if self.process_host_cpus {
+            return Some("NXRT_SCHED_HOST_CPUS is set in the launcher environment".into());
+        }
+        None
+    }
+
+    pub fn preview_for(
+        &self,
+        policy: launcher_core::sched::SchedPolicy,
+    ) -> launcher_core::sched::SchedResolution {
+        launcher_core::sched::resolve(policy, &self.topology, launcher_core::sched::CONSOLE_CORES)
+    }
+
+    /// The policy that will really be used at the next Play, including the advanced override and
+    /// the disabled console-core model.
+    pub fn effective_preview(&self) -> launcher_core::sched::SchedResolution {
+        let mut preview = self.preview.clone();
+        if self.console_cores_disabled && self.policy != launcher_core::sched::SchedPolicy::Default
+        {
+            let reason =
+                "the runtime console core model is disabled ([sched] console_cores = 0)".into();
+            preview.state = launcher_core::sched::SchedState::Unsupported { reason };
+        } else if let Some(reason) = self.override_reason() {
+            if self.policy != launcher_core::sched::SchedPolicy::Default {
+                preview.state = launcher_core::sched::SchedState::Overridden { reason };
+            }
+        }
+        preview
     }
 }
 

@@ -27,8 +27,11 @@ mkdir -p "$NATIVE" "$RT/include/nxrt" "$RT/recomp/include/nxrecomp" \
   "$RT/src/gfx/play" "$RT/games/xc3ns2" "$RT/windows_shim" \
   "$RT/targets/shared" "$OBJ" "$UP/src" "$FAKE/install/work/native/src"
 cp "$SCRIPT" "$NATIVE/build_native_boot.sh"
-# The production script sources two shared contracts from targets/shared/; the fixture must carry
-# them or every invocation would exit 2 on the contract check rather than on the tree under test.
+# The production script sources three shared contracts from targets/shared/; the fixture must
+# carry them or every invocation would exit 2 on the contract check rather than on the tree under
+# test. prepare_runtime_build.sh is sourced unconditionally at the top of the build script, before
+# any diagnostic branch runs.
+cp "$HERE/../../../shared/prepare_runtime_build.sh" "$RT/targets/shared/prepare_runtime_build.sh"
 cp "$HERE/../../../shared/runtime_freshness.sh" "$RT/targets/shared/runtime_freshness.sh"
 cp "$HERE/../../../shared/codegen_signature.sh" "$RT/targets/shared/codegen_signature.sh"
 

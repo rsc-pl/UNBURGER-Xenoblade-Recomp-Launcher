@@ -106,7 +106,16 @@ To include a title module in the native build:
 cmake -S runtime-native -B "$TASK_ROOT/xc2-native-xb3-build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DNXRT_BUILD_GAMES=ON -DNXRT_GAMES=xc3ns2 -DNXRT_TEST_GAME=xc3ns2
+
+cmake -S runtime-native -B "$TASK_ROOT/xc2-native-xb1-build" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DNXRT_BUILD_GAMES=ON -DNXRT_GAMES=xc1de -DNXRT_TEST_GAME=xc1de
 ```
+
+`xc1de` is the Xenoblade 1 Definitive Edition game boundary. It builds the data and core libraries
+that `xc1_boot` compiles in; the boot body itself is
+`runtime-native/targets/xc1de/native/xc1_boot.cpp`, and the native build script is
+`runtime-native/targets/xc1de/native/build_native_boot.sh`.
 
 ## Shader harness
 
@@ -226,7 +235,7 @@ Tests and benchmark runs must use explicit build and install directories outside
 command that can leave a child behind must be bounded, and the child must be owned by a drop guard
 or teardown, signalled by its exact process id or process group and reaped. Shared release builds
 are serialised by the operator; the build scripts do not take a lock. A test must not connect to the
-owner's session bus, restart or capture the desktop or compositor. When a nested compositor is
+desktop session bus, restart or capture the desktop or compositor. When a nested compositor is
 required, it must use an isolated session bus, runtime directory, configuration root and state
 root, and be stopped by exact process id on success and failure. A test that needs pixels renders
 offscreen.

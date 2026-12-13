@@ -108,10 +108,11 @@ VramLiveInfo vram_live_info();
 bool memory_pool_info(const void* guest_pool, uint64_t* size, int* flags);
 
 // Shader preparation (S24): compiles the shader parts of every program in a list before the game runs, so the driver already has them when the
-// game asks. The list is written by the setup tool from the player's own game files (<shader cache folder>/../programs.bin, "MPRPRG01").
+// game asks. The list is the setup tool's `<shader cache folder>/../programs.bin` ("MPRPRG01"); a title without one (Xenoblade 1 Definitive
+// Edition) is prepared from the recorded pipeline key file instead.
 // Needs the back end installed (any mode; `register_entry_points = false` is enough) and an open shader cache.
 struct ShaderPrepareOptions {
-    std::string programs_file;                                    // empty: programs.bin next to the shader cache folder
+    std::string programs_file;                                    // empty: programs.bin next to the shader cache folder; may be absent when keys exist
     bool only_if_needed = false;                                  // do nothing when the state file says this GPU and driver were prepared already
     bool force = false;                                           // ignore the state file
     int threads = 0;                                              // 0: all hardware threads but two
@@ -121,9 +122,13 @@ struct ShaderPrepareResult {
     uint64_t programs = 0;          // in the list
     uint64_t prepared = 0;          // programs whose parts were all made
     uint64_t missing_shaders = 0;   // skipped: a stage has no translated shader in the cache
-    uint64_t failed = 0;            // a part could not be made
+    uint64_t failed = 0;            // a part or a compute pipeline could not be made
     uint64_t parts = 0;
     uint64_t fast_parts = 0;        // parts made in under 2 ms: the driver already had them
+    uint64_t compute = 0;           // compute records in the key file
+    uint64_t compute_prepared = 0;  // compute pipelines built and dropped (the driver cache keeps them)
+    uint64_t compute_missing = 0;   // compute records with no translated shader, or left by prepare_compute_max
+    uint64_t compute_failed = 0;    // compute pipelines the driver could not create
     double seconds = 0;
     bool cancelled = false;
     bool already_ready = false;     // only_if_needed and nothing to do

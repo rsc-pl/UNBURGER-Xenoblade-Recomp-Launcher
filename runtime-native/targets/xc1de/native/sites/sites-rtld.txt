@@ -1,0 +1,5 @@
+# Xenoblade 1 Definitive Edition (Switch 2 Edition) rtld: the PLT0 helper.
+#
+# rtld is byte-identical to the XC2 3.0.1 image (same Build ID). Offset 0x1470 writes 1 at
+# rtld+0x3000 and returns to its caller; the native boot answers it directly.
+entryhook 7700001470
