@@ -1,5 +1,16 @@
 # Xenoblade Recomp Launcher
 
+> [!IMPORTANT]
+> **Game ownership, copyright and encryption**
+>
+> You must legally own each game and provide a dump made from your own copy, including any required updates and add-on content you have legally obtained.
+>
+> This repository and its launcher releases do not contain or distribute original game files, game assets, ROMs, original game executables or encryption keys. The launcher does not download games, decrypt game data or require Nintendo encryption keys. It accepts already-decrypted game data, including compatible `.nup` packages supplied by the user. Recompilation takes place locally using the user's own game files.
+>
+> This project does not support piracy. Do not request or share game dumps, encryption keys or links to unauthorised game downloads through this project.
+>
+> Xenoblade Recomp Launcher is an independent, unofficial open-source project. It is not affiliated with or endorsed by Nintendo or Monolith Soft. All rights to the original games and their assets belong to their respective rights holders.
+
 Play Xenoblade 1, 2, 3 and X natively on Linux, with one launcher for all four games and built-in support for the UNBURGER retranslation mods.
 
 The launcher takes care of the steps normally involved in setting up a static recompilation. You can provide your own game files, choose which mods to install and configure the game through a desktop interface. There is no need to run the recompilation tools or prepare shaders by hand during a normal installation.
