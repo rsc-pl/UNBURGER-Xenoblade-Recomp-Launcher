@@ -3,11 +3,11 @@
 //!
 //! These tests never reach the network and never touch a real installation. The release index is a
 //! fake [`HttpClient`]; the Python patcher is a scripted [`CommandRunner`]. They cover the update
-//! contract that the GUI relies on: a newer compatible release is found, a pinned/local install is
-//! answered from its record, a subtitle refresh keeps the player's voice choice, and a failed
-//! apply leaves the previous installation intact.
+//! contract that the GUI relies on: a newer compatible release is found, a pinned or local install
+//! reports a newer release without offering to replace it, a subtitle refresh keeps the player's
+//! voice choice, and a failed apply leaves the previous installation intact.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 
 use launcher_unburger::archive::inspect_archive;
 use launcher_unburger::http::HttpClient;
-use launcher_unburger::manager::{SelectedPackage, UnburgerPaths, UnburgerProvider};
+use launcher_unburger::manager::{
+    SelectedPackage, TranslationChoice, UnburgerPaths, UnburgerProvider,
+};
 use launcher_unburger::manifest::{read_unburger, write_unburger, VoiceRecord};
 use launcher_unburger::patch::{CommandRunner, PatchCommand};
 use launcher_unburger::profile::{
@@ -145,7 +147,9 @@ fn release(tag: &str, assets: Vec<GithubAsset>) -> GithubRelease {
 struct StubHttp {
     releases: Mutex<Option<Vec<GithubRelease>>>,
     voice_json: Option<String>,
+    archives: Mutex<BTreeMap<String, Vec<u8>>>,
     calls: Arc<AtomicUsize>,
+    downloads: Arc<AtomicUsize>,
 }
 
 impl StubHttp {
@@ -162,17 +166,30 @@ impl StubHttp {
             Self {
                 releases: Mutex::new(Some(releases)),
                 voice_json: voice_json.map(str::to_string),
+                archives: Mutex::new(BTreeMap::new()),
                 calls: Arc::clone(&calls),
+                downloads: Arc::new(AtomicUsize::new(0)),
             },
             calls,
         )
+    }
+
+    fn with_archives(mut self, archives: BTreeMap<String, Vec<u8>>) -> Self {
+        *self.archives.get_mut().unwrap() = archives;
+        self
+    }
+
+    fn download_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.downloads)
     }
 
     fn offline() -> Self {
         Self {
             releases: Mutex::new(None),
             voice_json: None,
+            archives: Mutex::new(BTreeMap::new()),
             calls: Arc::new(AtomicUsize::new(0)),
+            downloads: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -186,14 +203,19 @@ impl HttpClient for StubHttp {
         }
     }
 
-    fn download(&self, _url: &str, destination: &Path) -> Result<u64, String> {
+    fn download(&self, url: &str, destination: &Path) -> Result<u64, String> {
+        self.downloads.fetch_add(1, Ordering::SeqCst);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        if let Some(bytes) = self.archives.lock().unwrap().get(url) {
+            fs::write(destination, bytes).map_err(|error| error.to_string())?;
+            return Ok(bytes.len() as u64);
+        }
         let json = self
             .voice_json
             .as_ref()
             .ok_or_else(|| "the voice asset is unreachable".to_string())?;
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
         build_voice_zip(destination, json);
         Ok(1)
     }
@@ -271,7 +293,7 @@ fn ini_value(install: &Path, key: &str) -> Option<String> {
 fn xc2_translation_asset(tag: &str) -> GithubAsset {
     let version = tag.trim_start_matches('v').replace('.', "-");
     GithubAsset {
-        name: format!("xenoblade-2-unburger-switch2-{version}.zip"),
+        name: format!("Xenoblade-2-Unburger-SW2-{version}.zip"),
         size: 1,
         browser_download_url: format!("https://example.invalid/xc2-{tag}.zip"),
         digest: None,
@@ -282,7 +304,7 @@ fn xc2_translation_asset(tag: &str) -> GithubAsset {
 fn xb3_translation_asset(tag: &str) -> GithubAsset {
     let version = tag.trim_start_matches('v');
     GithubAsset {
-        name: format!("Xenoblade-3-Unburger-Switch2-{version}.zip"),
+        name: format!("Xenoblade-3-Unburger-SW2-{version}.zip"),
         size: 1,
         browser_download_url: format!("https://example.invalid/xb3-{tag}.zip"),
         digest: None,
@@ -375,7 +397,7 @@ fn subtitle_refresh_keeps_the_voice_language_and_activation() {
         Some(release("v0.9.5", vec![voice_asset("v0.9.5")])),
         UpdatePolicy::LatestCompatible,
     );
-    let outcome = provider.update(&second_pkg, true).unwrap();
+    let outcome = provider.update(&second_pkg, true, false).unwrap();
     assert!(outcome.installed.enabled);
     assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
 
@@ -446,7 +468,7 @@ fn a_failed_subtitle_refresh_keeps_the_previous_pack_and_warns() {
         Some(release("v0.9.5", vec![voice_asset("v0.9.5")])),
         UpdatePolicy::LatestCompatible,
     );
-    let outcome = provider.update(&second_pkg, true).unwrap();
+    let outcome = provider.update(&second_pkg, true, false).unwrap();
     assert!(
         outcome
             .warnings
@@ -508,7 +530,7 @@ fn a_failed_patch_keeps_the_previous_installation() {
     write_state(&install, "hash1");
 
     let second_pkg = package(&second, &bid, None, UpdatePolicy::LatestCompatible);
-    let error = provider.update(&second_pkg, true).unwrap_err();
+    let error = provider.update(&second_pkg, true, false).unwrap_err();
     assert!(
         error.contains("applying the UNBURGER IPS failed"),
         "{error}"
@@ -531,7 +553,7 @@ fn a_failed_patch_keeps_the_previous_installation() {
 }
 
 #[test]
-fn check_update_answers_policy_from_the_record_and_only_fetches_for_latest() {
+fn check_update_reports_policy_from_the_record_and_keeps_discovery_separate() {
     let root = temp_root("check-policy");
     let install = root.join("game");
     let payload_root = root.join("payload");
@@ -548,7 +570,7 @@ fn check_update_answers_policy_from_the_record_and_only_fetches_for_latest() {
         vec![release(
             "v0.9.5",
             vec![GithubAsset {
-                name: "xenoblade-2-unburger-switch2-0-9-5.zip".into(),
+                name: "Xenoblade-2-Unburger-SW2-0-9.5.zip".into(),
                 size: 1,
                 browser_download_url: "https://example.invalid/pkg.zip".into(),
                 digest: None,
@@ -577,7 +599,7 @@ fn check_update_answers_policy_from_the_record_and_only_fetches_for_latest() {
         UpdateAvailability::NotInstalled
     ));
 
-    // A local archive is answered from its record; the network is never consulted.
+    // A local archive keeps its record but still discovers the newer official release.
     provider
         .install(
             &package(&archive, &bid, None, UpdatePolicy::LocalArchive),
@@ -588,10 +610,15 @@ fn check_update_answers_policy_from_the_record_and_only_fetches_for_latest() {
     let local = provider.check_update(true, 100);
     assert!(matches!(
         local.availability,
-        UpdateAvailability::LocalArchive { .. }
+        UpdateAvailability::LocalArchive {
+            latest: Some(_),
+            ..
+        }
     ));
+    assert!(!local.update_available());
 
-    // A pinned install keeps its tag even when a newer release exists.
+    // A pinned install keeps its tag even when a newer release exists, and reports that release
+    // without offering it.
     provider
         .install(
             &package(
@@ -606,8 +633,12 @@ fn check_update_answers_policy_from_the_record_and_only_fetches_for_latest() {
     let pinned = provider.check_update(true, 100);
     assert!(matches!(
         pinned.availability,
-        UpdateAvailability::Pinned { .. }
+        UpdateAvailability::Pinned {
+            latest: Some(_),
+            ..
+        }
     ));
+    assert_eq!(pinned.latest.as_deref(), Some("v0.9.5"));
 
     // A following install does fetch and finds the newer compatible release.
     provider
@@ -623,6 +654,50 @@ fn check_update_answers_policy_from_the_record_and_only_fetches_for_latest() {
         .unwrap();
     let available = provider.check_update(true, 100);
     assert_eq!(available.update_tag(), Some("v0.9.5"));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn xb3_discovery_accepts_the_real_v060_sw2_release() {
+    let root = temp_root("xb3-v060");
+    let paths = Xb3Paths::new(root.join("game"));
+    fs::create_dir_all(paths.install_root.join("exefs")).unwrap();
+    write_xb3_manifest(
+        &paths.manifest,
+        &xb3_manifest_with(UpdatePolicy::LatestCompatible),
+    )
+    .unwrap();
+
+    let releases = vec![release(
+        "V0.6.0",
+        vec![
+            GithubAsset {
+                name: "Xenoblade-3-Unburger-SW1-0-6.0.zip".into(),
+                size: 4280761,
+                browser_download_url: "https://example.invalid/sw1.zip".into(),
+                digest: None,
+                content_type: Some("application/zip".into()),
+            },
+            GithubAsset {
+                name: "Xenoblade-3-Unburger-SW2-0-6.0.zip".into(),
+                size: 4295370,
+                browser_download_url: "https://example.invalid/sw2.zip".into(),
+                digest: None,
+                content_type: Some("application/zip".into()),
+            },
+        ],
+    )];
+    let provider = Xb3Provider::with_io(
+        paths,
+        "python3",
+        root.join("payload"),
+        Box::new(StubHttp::online(releases, None)),
+        Box::new(ScriptedRunner::new(Vec::new())),
+    );
+    let check = provider.check_update(true, 10);
+    assert_eq!(check.update_tag(), Some("V0.6.0"));
+    assert!(check.error.is_none());
+    assert!(check.update_available());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -668,14 +743,22 @@ fn xb3_check_update_follows_the_stored_policy() {
         paths.clone(),
         "python3",
         root.join("payload"),
-        Box::new(StubHttp::offline()),
+        Box::new(StubHttp::online(
+            vec![release("v0.5.1", vec![xb3_translation_asset("v0.5.1")])],
+            None,
+        )),
         Box::new(ScriptedRunner::new(Vec::new())),
     );
     let check = provider.check_update(true, 100);
     assert!(matches!(
         check.availability,
-        UpdateAvailability::LocalArchive { .. }
+        UpdateAvailability::LocalArchive {
+            latest: Some(_),
+            ..
+        }
     ));
+    assert_eq!(check.latest.as_deref(), Some("v0.5.1"));
+    assert!(!check.update_available());
     assert!(check.error.is_none());
     assert_eq!(
         read_xb3_manifest(&paths.manifest)
@@ -763,7 +846,8 @@ fn xc2_update_checks_fetch_only_when_the_cache_cannot_answer() {
     assert!(failed.from_cache);
     assert!(failed.error.is_some());
 
-    // A pinned installation is answered from its record, with no request.
+    // A pinned installation reports the newer release but never offers it, and a fresh cache can
+    // answer without another request.
     let manifest_path = paths.manifest.clone();
     let mut manifest = read_unburger(&manifest_path);
     manifest.installed.as_mut().unwrap().update_policy = UpdatePolicy::Pinned("v0.9.4".into());
@@ -775,7 +859,8 @@ fn xc2_update_checks_fetch_only_when_the_cache_cannot_answer() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    // A local archive is answered from its record, with no request.
+    // A local archive reports the newer release but never offers it, with the fresh cache still
+    // answering without another request.
     manifest.installed.as_mut().unwrap().update_policy = UpdatePolicy::LocalArchive;
     write_unburger(&manifest_path, &manifest).unwrap();
     let local = provider.check_update(false, 150 + CACHE_TTL_SECS + 4);
@@ -867,5 +952,223 @@ fn xb3_update_checks_fetch_only_when_the_cache_cannot_answer() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn xc2_official_asset(tag: &str, name: &str, bytes: &[u8]) -> GithubAsset {
+    GithubAsset {
+        name: name.into(),
+        size: bytes.len() as u64,
+        browser_download_url: format!(
+            "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/{tag}/{name}"
+        ),
+        digest: None,
+        content_type: Some("application/zip".into()),
+    }
+}
+
+fn xc2_cached_download_path(install: &Path, tag: &str, asset: &str) -> PathBuf {
+    UnburgerPaths::new(install, install.join("payload"))
+        .work
+        .join("downloads")
+        .join(tag)
+        .join(asset)
+}
+
+#[test]
+fn xc2_force_select_bypasses_discovery_and_download_caches_for_a_replaced_asset() {
+    let root = temp_root("force-cache-bypass");
+    let install = root.join("game");
+    let payload_root = root.join("payload");
+    let archives = root.join("archives");
+    fs::create_dir_all(&payload_root).unwrap();
+    fs::create_dir_all(&archives).unwrap();
+    let bid = format!("{TARGET_BUILD_ID_40}aabbccddeeff001122334455");
+    write_nso_main(&install.join("exefs"), &bid);
+    fs::write(install.join("nxrt.ini"), "[system]\nlanguage = auto\n").unwrap();
+
+    let old = build_archive_with_bdat(&archives, "old.zip", b"BDAT-OLD", &[0xaa, 0xbb]);
+    let new = build_archive_with_bdat(&archives, "new.zip", b"BDAT-NEW", &[0xaa, 0xbb]);
+    let old_bytes = fs::read(&old).unwrap();
+    let new_bytes = fs::read(&new).unwrap();
+    let asset_name = "Xenoblade-2-Unburger-SW2-0-9-4.zip";
+    let cached = xc2_cached_download_path(&install, "v0.9.4", asset_name);
+    fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    fs::write(&cached, &old_bytes).unwrap();
+
+    let asset = xc2_official_asset("v0.9.4", asset_name, &new_bytes);
+    let releases = vec![release("v0.9.4", vec![asset.clone()])];
+    let (http, calls) = StubHttp::online_counted(releases, None);
+    let downloads = http.download_counter();
+    let mut catalog = BTreeMap::new();
+    catalog.insert(asset.browser_download_url.clone(), new_bytes.clone());
+    let http = http.with_archives(catalog);
+    let provider = UnburgerProvider::with_io(
+        UnburgerPaths::new(&install, &payload_root),
+        "python3",
+        Box::new(http),
+        Box::new(ScriptedRunner::new(Vec::new())),
+        true,
+    );
+    let ctx = CompatibilityContext::xc2_301(&bid);
+    let selected = provider
+        .select(&TranslationChoice::ForceLatest, &ctx)
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "discovery cache was used");
+    assert_eq!(
+        downloads.load(Ordering::SeqCst),
+        1,
+        "download cache was used"
+    );
+    assert_eq!(fs::read(&selected.path).unwrap(), new_bytes);
+    assert_ne!(fs::read(&selected.path).unwrap(), old_bytes);
+    assert!(selected
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .contains("force-"));
+    assert_eq!(selected.release.unwrap().tag_name, "v0.9.4");
+    assert_eq!(selected.update_policy, UpdatePolicy::LatestCompatible);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn xc2_force_update_repairs_a_corrupt_install_and_reuses_unchanged_ips() {
+    let root = temp_root("force-repair");
+    let install = root.join("game");
+    let payload_root = root.join("payload");
+    let archives = root.join("archives");
+    fs::create_dir_all(&payload_root).unwrap();
+    fs::create_dir_all(&archives).unwrap();
+    let bid = format!("{TARGET_BUILD_ID_40}aabbccddeeff001122334455");
+    write_nso_main(&install.join("exefs"), &bid);
+    fs::write(install.join("nxrt.ini"), "[system]\nlanguage = auto\n").unwrap();
+
+    let old = build_archive_with_bdat(&archives, "old.zip", b"BDAT-OLD", &[0xaa, 0xbb]);
+    let new = build_archive_with_bdat(&archives, "new.zip", b"BDAT-NEW", &[0xaa, 0xbb]);
+    let new_bytes = fs::read(&new).unwrap();
+    let mut provider = UnburgerProvider::with_io(
+        UnburgerPaths::new(&install, &payload_root),
+        "python3",
+        Box::new(StubHttp::online(Vec::new(), None)),
+        Box::new(ScriptedRunner::new(vec![ScriptedRunner::ok("hash1")])),
+        true,
+    );
+    provider.set_native_zig_available(true);
+    provider
+        .install(
+            &package(
+                &old,
+                &bid,
+                Some(release("v0.9.4", Vec::new())),
+                UpdatePolicy::LatestCompatible,
+            ),
+            true,
+        )
+        .unwrap();
+    write_state(&install, "hash1");
+
+    // A corrupt payload is repaired by the same fresh package without changing the IPS set.
+    let paths = UnburgerPaths::new(&install, &payload_root);
+    fs::write(paths.mod_dir.join("romfs/ub/a_ms.bdat"), b"CORRUPT").unwrap();
+    let asset_name = "Xenoblade-2-Unburger-SW2-0-9-4.zip";
+    let asset = xc2_official_asset("v0.9.4", asset_name, &new_bytes);
+    let releases = vec![release("v0.9.4", vec![asset.clone()])];
+    let (http, _calls) = StubHttp::online_counted(releases, None);
+    let mut catalog = BTreeMap::new();
+    catalog.insert(asset.browser_download_url.clone(), new_bytes.clone());
+    let provider = UnburgerProvider::with_io(
+        paths.clone(),
+        "python3",
+        Box::new(http.with_archives(catalog)),
+        Box::new(ScriptedRunner::new(Vec::new())),
+        true,
+    );
+    let ctx = CompatibilityContext::xc2_301(&bid);
+    let selected = provider
+        .select(&TranslationChoice::ForceLatest, &ctx)
+        .unwrap();
+    let outcome = provider.update(&selected, true, true).unwrap();
+    assert_eq!(
+        fs::read(paths.mod_dir.join("romfs/ub/a_ms.bdat")).unwrap(),
+        b"BDAT-NEW"
+    );
+    assert!(outcome.changed_modules.is_empty());
+    assert_eq!(
+        outcome.installed.compile_state,
+        launcher_unburger::manifest::CompileState::NotRequired
+    );
+    assert_eq!(
+        outcome.installed.link_state,
+        launcher_unburger::manifest::LinkState::NotRequired
+    );
+    assert!(outcome.installed.enabled);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn xc2_force_update_of_identical_content_does_not_require_recompile() {
+    let root = temp_root("force-identical");
+    let install = root.join("game");
+    let payload_root = root.join("payload");
+    let archives = root.join("archives");
+    fs::create_dir_all(&payload_root).unwrap();
+    fs::create_dir_all(&archives).unwrap();
+    let bid = format!("{TARGET_BUILD_ID_40}aabbccddeeff001122334455");
+    write_nso_main(&install.join("exefs"), &bid);
+    fs::write(install.join("nxrt.ini"), "[system]\nlanguage = auto\n").unwrap();
+
+    let archive = build_archive_with_bdat(&archives, "same.zip", b"BDAT-SAME", &[0xaa, 0xbb]);
+    let same_bytes = fs::read(&archive).unwrap();
+    let mut provider = UnburgerProvider::with_io(
+        UnburgerPaths::new(&install, &payload_root),
+        "python3",
+        Box::new(StubHttp::online(Vec::new(), None)),
+        Box::new(ScriptedRunner::new(vec![ScriptedRunner::ok("hash1")])),
+        true,
+    );
+    provider.set_native_zig_available(true);
+    provider
+        .install(
+            &package(
+                &archive,
+                &bid,
+                Some(release("v0.9.4", Vec::new())),
+                UpdatePolicy::LatestCompatible,
+            ),
+            true,
+        )
+        .unwrap();
+    write_state(&install, "hash1");
+
+    let asset_name = "Xenoblade-2-Unburger-SW2-0-9-4.zip";
+    let asset = xc2_official_asset("v0.9.4", asset_name, &same_bytes);
+    let releases = vec![release("v0.9.4", vec![asset.clone()])];
+    let (http, _calls) = StubHttp::online_counted(releases, None);
+    let mut catalog = BTreeMap::new();
+    catalog.insert(asset.browser_download_url.clone(), same_bytes);
+    let provider = UnburgerProvider::with_io(
+        UnburgerPaths::new(&install, &payload_root),
+        "python3",
+        Box::new(http.with_archives(catalog)),
+        Box::new(ScriptedRunner::new(Vec::new())),
+        true,
+    );
+    let ctx = CompatibilityContext::xc2_301(&bid);
+    let selected = provider
+        .select(&TranslationChoice::ForceLatest, &ctx)
+        .unwrap();
+    let outcome = provider.update(&selected, true, true).unwrap();
+    assert!(outcome.changed_modules.is_empty());
+    assert_eq!(outcome.installed.version, "v0.9.4");
+    assert_eq!(
+        outcome.installed.compile_state,
+        launcher_unburger::manifest::CompileState::NotRequired
+    );
+    assert_eq!(
+        outcome.installed.link_state,
+        launcher_unburger::manifest::LinkState::NotRequired
+    );
     let _ = fs::remove_dir_all(&root);
 }

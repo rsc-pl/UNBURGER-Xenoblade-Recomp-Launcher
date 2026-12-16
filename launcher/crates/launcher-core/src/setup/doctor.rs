@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::cache::lift_is_reusable;
+use super::host_env::HostEnvironment;
 use super::native_link::is_elf;
 use super::orchestrator::SetupFailure;
 use super::GameInput;
@@ -64,6 +65,9 @@ pub struct DoctorInputs<'a> {
     pub game: crate::game::GameKind,
     pub python: Option<&'a Path>,
     pub search_python: bool,
+    /// A bundled managed payload or existing managed venv interpreter considered only when no
+    /// host interpreter was configured or found on PATH. An explicit override never uses it.
+    pub fallback_python: Option<&'a Path>,
     /// Titles whose Setup never runs the upstream engine or a Python lifter do not need a native
     /// interpreter; the check still records it as not required instead of failing the machine.
     pub python_required: bool,
@@ -83,6 +87,8 @@ pub struct DoctorInputs<'a> {
     pub jobs_override: u32,
     pub min_free_bytes: u64,
     pub memory_limit_gb: Option<u64>,
+    /// Test hook: use this discovery result instead of inspecting the host environment.
+    pub host_env: Option<&'a HostEnvironment>,
 }
 
 impl<'a> DoctorInputs<'a> {
@@ -93,6 +99,7 @@ impl<'a> DoctorInputs<'a> {
             game: crate::game::GameKind::Xc2,
             python: None,
             search_python: true,
+            fallback_python: None,
             python_required: true,
             zig: None,
             search_zig: true,
@@ -107,23 +114,21 @@ impl<'a> DoctorInputs<'a> {
             jobs_override: 0,
             min_free_bytes: MIN_FREE_BYTES,
             memory_limit_gb: None,
+            host_env: None,
         }
     }
 }
 
-/// Find a native Linux Python. An explicitly configured Windows `python.exe` is rejected and the
-/// search continues because a host `python3` is the legitimate native interpreter.
+/// Find a native Linux Python. An explicit interpreter is authoritative: a missing file or a
+/// Windows `python.exe` is rejected without falling back to PATH.
 pub fn find_native_python(explicit: Option<&Path>, search_path: bool) -> Option<PathBuf> {
     if let Some(path) = explicit {
-        if path.is_file() && is_elf(path) {
-            return Some(path.to_path_buf());
-        }
+        return (path.is_file() && is_elf(path)).then(|| path.to_path_buf());
     }
     if !search_path {
         return None;
     }
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    for dir in super::host_env::process_path_dirs() {
         for name in ["python3", "python"] {
             let candidate = dir.join(name);
             if candidate.is_file() && is_elf(&candidate) {
@@ -134,18 +139,16 @@ pub fn find_native_python(explicit: Option<&Path>, search_path: bool) -> Option<
     None
 }
 
-/// Find a native Linux Zig. A PE `zig.exe` is not a candidate and is never returned.
+/// Find a native Linux Zig. An explicit path is authoritative, and a PE `zig.exe` is never
+/// substituted by a PATH search.
 pub fn find_native_zig(explicit: Option<&Path>, search_path: bool) -> Option<PathBuf> {
     if let Some(path) = explicit {
-        if path.is_file() && is_elf(path) {
-            return Some(path.to_path_buf());
-        }
+        return (path.is_file() && is_elf(path)).then(|| path.to_path_buf());
     }
     if !search_path {
         return None;
     }
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
+    for dir in super::host_env::process_path_dirs() {
         let candidate = dir.join("zig");
         if candidate.is_file() && is_elf(&candidate) {
             return Some(candidate);
@@ -273,14 +276,6 @@ pub fn free_bytes(_path: &Path) -> Option<u64> {
     None
 }
 
-fn dump_root(input: &GameInput) -> Option<PathBuf> {
-    match input {
-        GameInput::Dump(path) => Some(path.clone()),
-        GameInput::Exefs { exefs, .. } => exefs.parent().map(Path::to_path_buf),
-        GameInput::Nup(_) => None,
-    }
-}
-
 fn exefs_and_romfs(input: &GameInput) -> Option<(PathBuf, PathBuf)> {
     match input {
         GameInput::Exefs { exefs, romfs } => Some((exefs.clone(), romfs.clone())),
@@ -404,70 +399,91 @@ fn check_dump(input: &GameInput, exefs: &Path, romfs: &Path, install_root: &Path
     }
 }
 
+#[cfg(test)]
 fn executable_on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join(name);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            candidate.is_file()
-                && std::fs::metadata(&candidate)
-                    .map(|meta| meta.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
-        }
-        #[cfg(not(unix))]
-        {
-            candidate.is_file()
-        }
-    })
+    super::host_env::resolve_on_effective_path(name).is_some()
 }
 
 /// The host tools and development packages the shared runtime build needs. Detected before the
 /// lift so a missing CMake, Ninja, compiler or media decoder header stops Setup with a concrete
 /// message instead of failing after a long recompile.
-fn check_native_runtime_tools() -> DoctorCheck {
+fn check_native_runtime_tools(host: &HostEnvironment) -> DoctorCheck {
     let mut missing: Vec<String> = Vec::new();
-    for tool in ["cmake", "ninja", "pkg-config"] {
-        if !executable_on_path(tool) {
+    for tool in ["cmake", "ninja"] {
+        if host.resolve_tool(tool).is_none() {
             missing.push(tool.to_string());
         }
     }
-    let cxx = std::env::var_os("CXX")
-        .map(|value| value.to_string_lossy().into_owned())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "clang++".to_string());
-    if !executable_on_path(&cxx) {
-        missing.push(cxx);
+    if host.resolved_cc.is_none() {
+        missing.push(host.missing_tool_label(host.snapshot.cc.as_deref(), "cc"));
     }
-    if executable_on_path("pkg-config") {
-        for lib in ["opus", "vpx", "vorbis", "ogg", "dav1d"] {
-            let found = std::process::Command::new("pkg-config")
-                .args(["--exists", lib])
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false);
-            if !found {
-                missing.push(format!("{lib} development files"));
-            }
-        }
+    if host.resolved_cxx.is_none() {
+        missing.push(host.missing_tool_label(host.snapshot.cxx.as_deref(), "clang++"));
+    }
+    if host.pkg_config.is_none() {
+        missing.push(host.missing_tool_label(host.snapshot.pkg_config.as_deref(), "pkg-config"));
+    }
+    for package in &host.missing_packages {
+        missing.push(format!("{package} development files"));
     }
     let ok = missing.is_empty();
+    let pkg_config = match (&host.pkg_config, &host.pkg_config_error) {
+        (Some(path), _) => path.display().to_string(),
+        (None, Some(error)) => error.clone(),
+        (None, None) => "not found".to_string(),
+    };
+    let search = host.pkg_config_search_display();
+    let detail = if ok {
+        let mut parts = vec![format!(
+            "CMake, Ninja, the C/C++ compiler and the media decoder development packages are available (pkg-config {pkg_config}; search path {search})"
+        )];
+        if let Some(prefix) = &host.homebrew {
+            if host.uses_homebrew {
+                parts.push(format!(
+                    "the media packages resolve from Homebrew at {}",
+                    prefix.root.display()
+                ));
+            } else {
+                parts.push(format!(
+                    "Homebrew at {} is available for missing host tools",
+                    prefix.root.display()
+                ));
+            }
+        }
+        parts.join("; ")
+    } else {
+        let mut parts = vec![format!("missing {}", missing.join(", "))];
+        parts.push(format!("pkg-config: {pkg_config}"));
+        parts.push(format!("search path: {search}"));
+        if !host.tool_errors.is_empty() {
+            parts.push(host.tool_errors.join("; "));
+        }
+        if !host.rejected_prefixes.is_empty() {
+            let reasons = host
+                .rejected_prefixes
+                .iter()
+                .map(|rejected| format!("{} ({})", rejected.path.display(), rejected.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            parts.push(format!("unusable Homebrew prefix: {reasons}"));
+        } else if host.homebrew.is_none() {
+            parts.push(
+                "no supported Homebrew prefix was found (the standard Linux Homebrew locations or ~/.linuxbrew)"
+                    .into(),
+            );
+        }
+        parts.push(
+            "install them (for example the CMake, Ninja, clang and libopus/libvpx/libvorbis/libogg/libdav1d development packages) and run Setup again"
+                .into(),
+        );
+        parts.join("; ")
+    };
     DoctorCheck {
         id: "native-runtime",
         title: "Native runtime build tools",
         ok,
         warning: false,
-        detail: if ok {
-            "CMake, Ninja, the C++ compiler and the media decoder development packages are available".into()
-        } else {
-            format!(
-                "missing {}; install them (for example the CMake, Ninja, clang and libopus/libvpx/libvorbis/libogg/libdav1d development packages) and run Setup again",
-                missing.join(", ")
-            )
-        },
+        detail,
     }
 }
 
@@ -496,18 +512,20 @@ fn check_dlc(
     if game == crate::game::GameKind::Xcx {
         return check_xcx_dlc(input, install_root);
     }
-    let found = dump_root(input)
-        .map(|root| root.join("dlc").is_dir())
-        .unwrap_or(false);
+    let found = crate::setup::addon_dirs_for_input(input, install_root)
+        .into_iter()
+        .find(|dir| dir.is_dir());
     DoctorCheck {
         id: "dlc",
         title: "Add-on content",
         ok: true,
-        warning: !found,
-        detail: if found {
-            "dlc/ was found in the dump and will be linked when present".into()
-        } else {
-            "no dlc/ folder was found; add-on content is optional".into()
+        warning: found.is_none(),
+        detail: match found {
+            Some(dir) => format!(
+                "add-on content was found at {} and will be linked when present",
+                dir.display()
+            ),
+            None => "no add-on content folder was found; add-on content is optional".into(),
         },
     }
 }
@@ -517,19 +535,9 @@ fn check_dlc(
 /// root, the extracted `base/` folder, or the resumed install-root ExeFS view. The runtime reads
 /// that folder through `NXRT_AOC_DIR`; this check only reports it.
 fn check_xcx_dlc(input: &GameInput, install_root: &Path) -> DoctorCheck {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(root) = dump_root(input) {
-        candidates.push(root.join("dlc"));
-        if root.file_name().and_then(|name| name.to_str()) == Some("base") {
-            if let Some(parent) = root.parent() {
-                candidates.push(parent.join("dlc"));
-            }
-        }
-    }
-    candidates.push(install_root.join("nup_dump").join("dlc"));
-    candidates.push(install_root.join("dump").join("dlc"));
-    candidates.push(install_root.join("game").join("dlc-301"));
-    let found = candidates.into_iter().find(|dir| dir.is_dir());
+    let found = crate::setup::addon_dirs_for_input(input, install_root)
+        .into_iter()
+        .find(|dir| dir.is_dir());
     DoctorCheck {
         id: "dlc",
         title: "Add-on content",
@@ -551,27 +559,45 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
     let mut warnings = Vec::new();
     let mut reason = None;
 
-    let python = find_native_python(inputs.python, inputs.search_python);
+    let configured_python = inputs.python.filter(|path| !path.as_os_str().is_empty());
+    let host_python = find_native_python(configured_python, inputs.search_python);
+    let fallback_python = configured_python
+        .is_none()
+        .then_some(inputs.fallback_python)
+        .flatten()
+        .filter(|path| !path.as_os_str().is_empty() && path.is_file() && is_elf(path));
+    let python_from_fallback = host_python.is_none() && fallback_python.is_some();
+    let python = host_python.or_else(|| fallback_python.map(Path::to_path_buf));
     let python_ok = inputs.host_is_linux && (python.is_some() || !inputs.python_required);
     checks.push(DoctorCheck {
         id: "python",
         title: "Native Python",
         ok: python_ok,
         warning: false,
-        detail: match (&python, inputs.host_is_linux, inputs.python_required) {
-            (Some(path), true, _) => format!("{} is a native Linux executable", path.display()),
-            (None, true, false) => {
+        detail: match (&python, configured_python, inputs.host_is_linux, inputs.python_required) {
+            (Some(path), _, true, _) if python_from_fallback => format!(
+                "{} is a verified managed Python interpreter candidate for the native Linux payload",
+                path.display()
+            ),
+            (Some(path), _, true, _) => format!("{} is a native Linux executable", path.display()),
+            (None, Some(path), true, true) => format!(
+                "the configured interpreter {} is missing or not a native Linux ELF executable; a Windows python.exe is not executed under Proton and PATH is not searched over an explicit override",
+                path.display()
+            ),
+            (None, None, true, false) | (None, Some(_), true, false) => {
                 "not required: this title's Setup does not run the upstream engine or a Python lifter".into()
             }
-            (None, true, true) => "no native Linux Python (python3) was found; a Windows python.exe is not executed under Proton".into(),
-            (_, false, _) => "the native setup engine requires a Linux host".into(),
+            (None, None, true, true) => "no native Linux Python (python3) was found and no managed Python payload is available; a Windows python.exe is not executed under Proton".into(),
+            (_, _, false, _) => "the native setup engine requires a Linux host".into(),
         },
     });
     if !python_ok && reason.is_none() {
-        reason = Some(if inputs.host_is_linux {
-            SetupFailure::PythonMissing
-        } else {
+        reason = Some(if !inputs.host_is_linux {
             SetupFailure::UnsupportedHost
+        } else if configured_python.is_some_and(|path| path.exists()) {
+            SetupFailure::NotElf
+        } else {
+            SetupFailure::PythonMissing
         });
     }
 
@@ -620,7 +646,16 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
     // Every native Linux target compiles the shared runtime, so the host C++ toolchain and its
     // codec development files are a Setup prerequisite for each of them, XB1 included.
     if inputs.build_target == crate::runtime::BuildTarget::LinuxGnu && inputs.host_is_linux {
-        let check = check_native_runtime_tools();
+        let detected = if inputs.host_env.is_none() {
+            Some(HostEnvironment::detect())
+        } else {
+            None
+        };
+        let host = inputs
+            .host_env
+            .or(detected.as_ref())
+            .expect("doctor host environment is present");
+        let check = check_native_runtime_tools(host);
         let ok = check.ok;
         checks.push(check);
         if !ok && reason.is_none() {
@@ -735,6 +770,17 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
     } else {
         auto_jobs(Some(budget))
     };
+    let cpu_available = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1).max(1))
+        .unwrap_or(1);
+    let jobs_reason = if inputs.jobs_override > 0 {
+        format!("explicit --jobs {}", inputs.jobs_override)
+    } else {
+        format!(
+            "auto: {cpu_available} available CPU(s) minus one, capped by the {:.1} GiB memory budget at 2 GiB/job",
+            budget as f64 / (1024.0 * 1024.0 * 1024.0)
+        )
+    };
     if let Some(available) = available_memory {
         let needed = jobs as u64 * MEMORY_PER_JOB_BYTES;
         if needed > budget || needed > available {
@@ -751,10 +797,7 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
         title: "Parallel jobs",
         ok: true,
         warning: false,
-        detail: format!(
-            "{jobs} compile job(s) (auto is CPU count minus one, capped by the {:.1} GiB memory budget; adjustable with --jobs)",
-            budget as f64 / (1024.0 * 1024.0 * 1024.0)
-        ),
+        detail: format!("{jobs} compile job(s) selected ({jobs_reason}); adjustable with --jobs"),
     });
 
     let ok = reason.is_none();
@@ -968,6 +1011,43 @@ mod tests {
     }
 
     #[test]
+    fn a_bundled_python_fallback_satisfies_the_doctor_without_a_host_interpreter() {
+        let root = TempDir::new("python-fallback");
+        let (python, zig, dump) = fixture(&root.0);
+        let input = GameInput::Dump(dump);
+        let mut d = inputs(&root.0, &input, &python, &zig);
+        d.python = None;
+        d.search_python = false;
+        d.fallback_python = Some(&python);
+        let report = evaluate_doctor(&d);
+        assert!(report.ok, "{:?}", report.checks);
+        assert_eq!(report.python.as_deref(), Some(python.as_path()));
+        let check = report
+            .checks
+            .iter()
+            .find(|check| check.id == "python")
+            .expect("python check");
+        assert!(check
+            .detail
+            .contains("managed Python interpreter candidate"));
+    }
+
+    #[test]
+    fn an_explicit_python_override_is_not_replaced_by_the_bundled_payload_fallback() {
+        let root = TempDir::new("python-fallback-override");
+        let (python, zig, dump) = fixture(&root.0);
+        let input = GameInput::Dump(dump);
+        let explicit = root.0.join("explicit-python");
+        fs::write(&explicit, b"MZ\x90\x00").unwrap();
+        let mut d = inputs(&root.0, &input, &explicit, &zig);
+        d.search_python = true;
+        d.fallback_python = Some(&python);
+        let report = evaluate_doctor(&d);
+        assert_eq!(report.reason, Some(SetupFailure::NotElf));
+        assert_eq!(report.python, None);
+    }
+
+    #[test]
     fn xb1_checks_the_native_runtime_build_tools() {
         let root = TempDir::new("xb1-native-tools");
         let (python, zig, dump) = fixture(&root.0);
@@ -1007,6 +1087,45 @@ mod tests {
             .expect("python check");
         assert!(check.ok);
         assert!(check.detail.contains("not required"), "{}", check.detail);
+    }
+
+    #[test]
+    fn an_explicit_python_or_zig_override_is_not_replaced_by_path_search() {
+        let root = TempDir::new("explicit-tools");
+        let (_, _, dump) = fixture(&root.0);
+        let pe_python = root.0.join("python.exe");
+        fs::write(&pe_python, b"MZ\x90\x00windows").unwrap();
+        assert_eq!(find_native_python(Some(&pe_python), true), None);
+        let pe_zig = root.0.join("zig.exe");
+        fs::write(&pe_zig, b"MZ\x90\x00windows").unwrap();
+        assert_eq!(find_native_zig(Some(&pe_zig), true), None);
+
+        let input = GameInput::Dump(dump);
+        let mut d = inputs(&root.0, &input, &pe_python, &pe_zig);
+        d.search_python = true;
+        d.search_zig = true;
+        let report = evaluate_doctor(&d);
+        assert_eq!(report.python, None);
+        assert_eq!(report.reason, Some(SetupFailure::NotElf));
+        let python_check = report
+            .checks
+            .iter()
+            .find(|check| check.id == "python")
+            .expect("python check");
+        assert!(
+            python_check
+                .detail
+                .contains(&pe_python.display().to_string()),
+            "{}",
+            python_check.detail
+        );
+        assert!(
+            python_check
+                .detail
+                .contains("PATH is not searched over an explicit override"),
+            "{}",
+            python_check.detail
+        );
     }
 
     #[test]
@@ -1141,6 +1260,82 @@ mod tests {
         assert_eq!(report.jobs, cpu.min(12).clamp(1, 32));
         d.jobs_override = 3;
         assert_eq!(evaluate_doctor(&d).jobs, 3);
+    }
+
+    #[test]
+    fn a_selected_base_dump_reports_the_sibling_addon_folder() {
+        let root = TempDir::new("base-dlc");
+        let (python, zig, _) = fixture(&root.0);
+        let dump = root.0.join("nup_dump");
+        let base = dump.join("base");
+        fs::create_dir_all(base.join("exefs")).unwrap();
+        fs::create_dir_all(base.join("romfs")).unwrap();
+        nso(&base.join("exefs").join("main"));
+        let addon = dump.join("dlc").join("0100E95004038000").join("romfs");
+        fs::create_dir_all(&addon).unwrap();
+        fs::write(addon.join("bf2.ard"), b"addon").unwrap();
+        let input = GameInput::Dump(base);
+        let mut d = inputs(&root.0, &input, &python, &zig);
+        d.game = crate::game::GameKind::Xc2;
+        let report = evaluate_doctor(&d);
+        let dlc = report
+            .checks
+            .iter()
+            .find(|check| check.id == "dlc")
+            .expect("dlc check");
+        assert!(!dlc.warning, "{}", dlc.detail);
+        assert!(
+            dlc.detail.contains(&dump.join("dlc").display().to_string()),
+            "{}",
+            dlc.detail
+        );
+    }
+
+    #[test]
+    fn native_runtime_diagnostics_name_the_missing_inputs_exe_and_search_paths() {
+        let unusable_prefix =
+            std::env::temp_dir().join(format!("xc2-doctor-unusable-prefix-{}", std::process::id()));
+        let host = HostEnvironment {
+            snapshot: crate::setup::host_env::HostEnvSnapshot {
+                pkg_config_path: vec![PathBuf::from("/explicit/pkgconfig")],
+                ..Default::default()
+            },
+            pkg_config: None,
+            pkg_config_path: vec![PathBuf::from("/explicit/pkgconfig")],
+            pkg_config_error: Some(
+                "PKG_CONFIG=/missing/pkg-config is not an executable on PATH".into(),
+            ),
+            tool_errors: vec!["CXX=/missing/clang++ is not an executable on PATH".into()],
+            missing_packages: vec!["opus".into(), "dav1d".into()],
+            rejected_prefixes: vec![crate::setup::host_env::RejectedPrefix {
+                path: unusable_prefix,
+                reason: "ELF machine 183 (aarch64), expected 62 (x86_64)".into(),
+            }],
+            ..Default::default()
+        };
+        let check = check_native_runtime_tools(&host);
+        assert!(!check.ok);
+        assert!(
+            check.detail.contains("opus development files"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("dav1d development files"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("PKG_CONFIG=/missing/pkg-config"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("search path: /explicit/pkgconfig"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("ELF machine 183"), "{}", check.detail);
     }
 
     #[test]

@@ -61,6 +61,11 @@
 
 using Microsoft::WRL::ComPtr;
 
+#if defined(__MINGW32__)
+// MinGW-w64 headers omit this Media Foundation entry point; mfplat exports it with this signature.
+extern "C" HRESULT WINAPI MFCreateMFByteStreamOnStream(IStream* stream, IMFByteStream** out);
+#endif
+
 namespace nxrt::media {
 namespace {
 

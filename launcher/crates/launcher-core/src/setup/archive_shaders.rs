@@ -99,7 +99,10 @@ impl ArchiveShaderTools {
             program: python.to_path_buf(),
             args: full,
             cwd: self.payload_root.clone(),
-            env: vec![("XC2_PYTHON".into(), python.to_string_lossy().into_owned())],
+            env: vec![
+                ("XC2_PYTHON".into(), python.to_string_lossy().into_owned()),
+                ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
+            ],
         }
     }
 
@@ -1828,6 +1831,7 @@ pub fn native_runtime_environment(
     for (key, value) in crate::backend::native_linux::NATIVE_BASE_ENV {
         env.insert(key.to_string(), value.to_string());
     }
+    crate::setup::host_env::HostEnvironment::apply_runtime_env(&mut env);
     if let Some(shared) = crate::backend::proton::read_launch_env(&install_root.join("launch.env"))
     {
         for (key, value) in shared {
@@ -1944,6 +1948,7 @@ pub fn xb3_native_run_command(
         env.insert("NXRT_NVN_DS_DEBUG".into(), "1".into());
         env.insert("NXRT_AUDIO_SINK".into(), "paced".into());
     }
+    crate::setup::host_env::HostEnvironment::apply_runtime_env(&mut env);
     let mut args = vec![
         "--exefs".into(),
         paths.patched_exefs.to_string_lossy().into_owned(),

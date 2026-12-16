@@ -41,6 +41,11 @@ fn write_native_install(root: &Path) {
         std::fs::create_dir_all(build.join("exefs-patched")).unwrap();
         std::fs::write(build.join("exefs-patched").join(module), b"module").unwrap();
     }
+    std::fs::write(
+        build.join("exefs-patched").join("m3_state.json"),
+        br#"{"active":true}"#,
+    )
+    .unwrap();
     let lift = launcher_core::setup::native_build::native_lift(root)
         .expect("the fixture lift inputs are complete");
     std::fs::write(

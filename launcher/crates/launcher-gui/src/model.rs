@@ -145,6 +145,17 @@ pub const UNBURGER_UPDATE_IDLE_REASON: &str =
     "No compatible newer UNBURGER release is offered; check again first.";
 pub const UNBURGER_UPDATE_PINNED_REASON: &str =
     "This installation is pinned or came from a local archive; choose another release explicitly to change it.";
+pub const UNBURGER_FORCE_INSTALL_REASON: &str = "Install UNBURGER before forcing a fresh download.";
+pub const UNBURGER_FORCE_TOOLTIP: &str =
+    "Re-fetches metadata and the newest compatible SW2 archive, even at the same version. Keeps settings and repairs a corrupt payload.";
+
+/// Replacing a pinned or local installation needs the explicit Force Update confirmation.
+pub fn force_update_needs_confirmation(policy: &launcher_unburger::UpdatePolicy) -> bool {
+    matches!(
+        policy,
+        launcher_unburger::UpdatePolicy::Pinned(_) | launcher_unburger::UpdatePolicy::LocalArchive
+    )
+}
 
 /// User-facing names. The internal crate/provider name stays `launcher-unburger`; every label
 /// shown to a player uses these two names.
@@ -407,6 +418,23 @@ impl InstallationReadiness {
     }
 }
 
+/// Launcher-image update facts shared by the Overview notification and the Updates page. Both
+/// pages read the one [`crate::app::App::launcher_release`] page and its session, so a check,
+/// download or rollback shown on one page is the same operation on the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LauncherUpdateSummary {
+    pub installed_version: String,
+    pub available_version: Option<String>,
+    pub managed: bool,
+    pub checking: bool,
+    pub error: Option<String>,
+    /// Official AppImage URL when a release with a compatible, digest-verified asset was found.
+    pub download_url: Option<String>,
+    /// Release page for notes. Falls back to the repository's releases page on an unmanaged
+    /// build, where the launcher cannot replace itself safely.
+    pub release_page_url: Option<String>,
+}
+
 /// Read-only summary rendered on the Overview page. Built only from cached App state; the view
 /// never calls this with filesystem work pending.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -424,6 +452,7 @@ pub struct OverviewView {
     pub translation: String,
     pub voice: String,
     pub updates: String,
+    pub launcher_update: LauncherUpdateSummary,
     pub install_root: PathBuf,
 }
 
@@ -647,6 +676,8 @@ pub struct UnburgerDownloadAvailability {
     pub check: DownloadAvailability,
     /// Apply an available update; enabled only when the check actually found one.
     pub update: DownloadAvailability,
+    /// Fresh metadata and a fresh archive download; available even when up to date.
+    pub force_update: DownloadAvailability,
 }
 
 impl UnburgerDownloadAvailability {
@@ -686,6 +717,7 @@ impl UnburgerDownloadAvailability {
                 DownloadAvailability::enabled()
             },
             update: DownloadAvailability::unavailable(UNBURGER_UPDATE_IDLE_REASON),
+            force_update: DownloadAvailability::unavailable(UNBURGER_FORCE_INSTALL_REASON),
         }
     }
 
@@ -696,6 +728,17 @@ impl UnburgerDownloadAvailability {
             Some(reason) => DownloadAvailability::unavailable(reason),
             None if update_available => DownloadAvailability::enabled(),
             None => DownloadAvailability::unavailable(UNBURGER_UPDATE_IDLE_REASON),
+        };
+        self
+    }
+
+    /// Force Update depends on an installed payload, not on a discovery result. It is available
+    /// while the installed release is up to date.
+    pub fn with_force(mut self, installed: bool, blocked: Option<&str>) -> Self {
+        self.force_update = match blocked {
+            Some(reason) => DownloadAvailability::unavailable(reason),
+            None if installed => DownloadAvailability::enabled(),
+            None => DownloadAvailability::unavailable(UNBURGER_FORCE_INSTALL_REASON),
         };
         self
     }
@@ -728,7 +771,6 @@ impl UnburgerUpdateView {
         let notes_url = check
             .latest
             .as_ref()
-            .filter(|_| available)
             .map(|tag| format!("https://github.com/{}/releases/tag/{tag}", check.repo));
         Self {
             status: check.status_line(),
@@ -903,6 +945,11 @@ pub fn page_actions_with_downloads(
                 "Update UNBURGER Re-translation Mod",
                 &unburger.update,
             ));
+            actions.push(action_for(
+                "mods.unburger_force_update",
+                "Force UNBURGER update",
+                &unburger.force_update,
+            ));
         }
         Tab::Compatibility => {
             actions.retain(|action| action.id != "compat.proton_install");
@@ -967,6 +1014,14 @@ pub fn page_actions_with_downloads(
                     "mods.unburger_update",
                     "Update UNBURGER Re-translation Mod",
                     &unburger.update,
+                ),
+            );
+            actions.insert(
+                position + 4,
+                action_for(
+                    "mods.unburger_force_update",
+                    "Force UNBURGER update",
+                    &unburger.force_update,
                 ),
             );
         }
@@ -2849,6 +2904,34 @@ pub fn setting_def(id: &str) -> Option<&'static setting_model::SettingDef> {
     setting_model::find(id)
 }
 
+/// The settings rows shown on the Graphics page, in display order.
+pub fn graphics_setting_ids() -> &'static [&'static str] {
+    &[
+        "settings.resolution",
+        "settings.operation_mode",
+        "settings.upscaler",
+        "settings.lock_render_size",
+        "settings.prep_mode",
+        "settings.fsr_dll",
+        "settings.frame_gen",
+        "settings.present_mode",
+        "settings.hwdec_backend",
+        "settings.fps",
+        "settings.vsync_cap",
+        "settings.ultrawide",
+    ]
+}
+
+/// The persisted value for a select option's display label. The labels come from
+/// `launcher_core::config::model::option_label`; an unrecognised label is kept as the value.
+pub fn selected_option_value(id: &str, options: &[String], label: &str) -> String {
+    options
+        .iter()
+        .find(|value| launcher_core::config::model::option_label(id, value) == label)
+        .cloned()
+        .unwrap_or_else(|| label.to_string())
+}
+
 /// The settings rows shown on the In-Game Features page for one title. Voice-subtitle rows are
 /// listed only for a title whose runtime implements the overlay; every other title keeps the
 /// shared language and navigation rows without an unavailable voice section.
@@ -3364,7 +3447,7 @@ impl LauncherReleasePage {
             "No launcher update check has run in this session.".to_string()
         } else {
             format!(
-                "No launcher release index is configured. Set {RELEASE_INDEX_ENV} to an HTTPS index or a local JSON file."
+                "No launcher update source is configured. Set {RELEASE_INDEX_ENV} to an HTTPS index or a local JSON file."
             )
         };
         Self {
@@ -3435,6 +3518,26 @@ impl LauncherReleasePage {
         })
     }
 
+    /// The release the Overview notification refers to. A checked list always selects the newest
+    /// available release, so this is normally the same release the Updates page shows.
+    pub fn available_release(&self) -> Option<&LauncherRelease> {
+        self.snapshot
+            .available_version()
+            .and_then(|version| {
+                self.snapshot
+                    .releases
+                    .iter()
+                    .find(|release| release.version == version)
+            })
+            .or_else(|| self.snapshot.latest())
+    }
+
+    /// The verified official AppImage URL, when discovery produced one.
+    pub fn download_url(&self) -> Option<&str> {
+        self.available_release()
+            .map(|release| release.appimage.url.as_str())
+    }
+
     pub fn installed_version(&self) -> &str {
         &self.snapshot.installed_version
     }
@@ -3469,7 +3572,7 @@ impl LauncherReleasePage {
         }
         if !self.snapshot.endpoint_configured {
             return Some(format!(
-                "No launcher release index is configured. Set {RELEASE_INDEX_ENV} to an HTTPS index or a local JSON file."
+                "No launcher update source is configured. Set {RELEASE_INDEX_ENV} to an HTTPS index or a local JSON file."
             ));
         }
         if let Some(reason) = self.snapshot.mode.manual_instructions() {

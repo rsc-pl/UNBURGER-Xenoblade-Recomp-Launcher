@@ -53,7 +53,7 @@ const game::Info& data_info() {
     static const game::Info info = [] {
         game::Info g;
         g.id = "xcxns2";
-        g.title = "Xenoblade Chronicles X: Definitive Edition (Switch 2 Edition)";
+        g.title = "Xenoblade X Definitive Edition (Switch 2 Edition)";
         g.product = "Xenoblade X NS2 PC";
         g.short_title = "Xenoblade X";
         // The runtime program id is the base application title; the recompiler config title id is

@@ -6,6 +6,7 @@ namespace nxrt::detail {
 
 namespace {
 
+#ifdef _WIN32
 bool stack_readable(DWORD64 addr, size_t bytes) {
     if (addr < 0x10000 || (addr & 7) != 0) return false;
     MEMORY_BASIC_INFORMATION mbi{};
@@ -18,6 +19,17 @@ bool stack_readable(DWORD64 addr, size_t bytes) {
     const DWORD64 region_end = static_cast<DWORD64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)) + mbi.RegionSize;
     return addr + bytes <= region_end;
 }
+#else
+// Reads the two words of a frame-pointer record without touching the page directly. A host stack lies outside the
+// runtime's region table, so VirtualQuery would fall through to /proc/self/maps on every call, allocate and take the
+// region-table lock while the sampled thread is suspended. process_vm_readv answers an unreadable address without a
+// fault and without an allocation or the region-table lock.
+bool read_frame_pair(DWORD64 rbp, uint64_t* pair) {
+    if (rbp < 0x10000 || (rbp & 7) != 0) return false;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(static_cast<uintptr_t>(rbp)), pair,
+                             2 * sizeof(uint64_t), nullptr) == 2 * sizeof(uint64_t);
+}
+#endif
 
 }  // namespace
 
@@ -48,21 +60,21 @@ size_t capture_stack(const CONTEXT* ctx, uint64_t* frames, size_t max) {
     }
 #else
     // Linux: walk the frame-pointer chain (rbp -> {next_rbp, return_address}). The runtime keeps frame pointers
-    // (see the CMake Linux flags); a fault in the walk is caught by the NX_TRY emulation, like the SEH above.
-    NX_TRY {
-        while (n < max && c.Rip) {
-            frames[n++] = c.Rip;
-            if (!stack_readable(c.Rbp, 16)) break;
-            uint64_t* fp = reinterpret_cast<uint64_t*>(c.Rbp);
-            uint64_t next = fp[0], ret = fp[1];
-            if (ret <= 0x10000 || next <= c.Rbp) break;   // corrupted or top-of-stack: stop, keep what we have
-            if (!stack_readable(next, 16)) break;
-            c.Rbp = next;
-            c.Rip = ret;
-        }
-    } NX_CATCH {
-        // faulted mid-walk (stale frame pointer): keep the frames collected so far.
-    } NX_END_TRY;
+    // (see the CMake Linux flags). Each record is read through ReadProcessMemory, so a stale frame pointer stops the
+    // walk without a fault and capture stays allocation-free while another thread is suspended.
+    uint64_t pair[2];
+    bool have_pair = false;
+    while (n < max && c.Rip) {
+        frames[n++] = c.Rip;
+        if (!have_pair && !read_frame_pair(c.Rbp, pair)) break;
+        have_pair = false;
+        const uint64_t next = pair[0], ret = pair[1];
+        if (ret <= 0x10000 || next <= c.Rbp) break;   // corrupted or top-of-stack: stop, keep what we have
+        if (!read_frame_pair(next, pair)) break;
+        have_pair = true;
+        c.Rbp = next;
+        c.Rip = ret;
+    }
 #endif
     return n;
 }

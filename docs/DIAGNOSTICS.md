@@ -88,7 +88,7 @@ shader logs below are available to the same `read_log_tail` when a caller suppli
 | `work/native/logs/discovery.log` | the opt-in scripted pass's runtime log (`NXRT_LOG`); its `result.json` and shots are under `work/native/discovery/out/` |
 | `work/native/logs/prepare.log` | `nvn.gpl: key file...`, `prepare: key file covers...`, `nvn.gpl: raster states from the key file...`, pipeline preparation timing |
 | `work/setup.log` | orchestrator progress, including `discovery: running... up to 90 s`, `discovery: ended...`, `discovery:... (non-fatal)`, and `pipeline: precompiled...` |
-| `work/native/logs/play-<stamp>.log` | with `[nvn] rt_readback_log = 1`: `rt_cpu_readback: texture... copy N: value (low..., high...)` (the CPU-visible 1x1 luminance values) |
+| `work/native/logs/play-<stamp>.log` | `nvn.gpl: prep mode:...` (the effective `[nvn] prep_mode` at boot; a later F1 change logs `prep mode -> ... (live; queued work kept)`); with `[nvn] rt_readback_log = 1`: `rt_cpu_readback: texture... copy N: value (low..., high...)` (the CPU-visible 1x1 luminance values) |
 
 Every row above names a path under the installation's `work/` directory. The runtime rows use the
 path the launcher and the Setup engine pass as `NXRT_LOG`; `work/setup.log` is the engine's own
@@ -101,8 +101,8 @@ the key-file records/programs/raster states, `prepare: key file covers...` names
 were prepared at recorded states versus the default, and
 `nvn.gpl: raster states from the key file:...` confirms the Play-side seed when the file adds a
 state beyond the default. With no key file the seed and coverage lines are absent and preparation
-keeps the default state only (`prepare.state` has `keyrecords=0`); that is a valid configuration,
-not an error. When an optional prewarm exits non-zero or times out,
+keeps the default state only (`prepare.state` then counts the static program list at that state);
+that is a valid configuration, not an error. When an optional prewarm exits non-zero or times out,
 `shader_cache/prepare.failure.json` records the reason and the inputs; the next line says
 `pipeline: ... (non-fatal; the runtime prepares on launch)`. The coverage and seeding semantics are
 in [`SETUP_PIPELINE.md`](SETUP_PIPELINE.md#pipeline-key-prepare-coverage). Diagnostics only reads

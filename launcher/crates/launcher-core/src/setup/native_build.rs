@@ -18,7 +18,9 @@
 //!   identity. No PE export table is read and no `runtime_dlls` key is fabricated.
 //!
 //! The lift itself stays shared and read-only: this module never copies or rewrites
-//! `build/lift/<module>`, never touches `build/exefs-patched`, and never deletes a shader.
+//! `build/lift/<module>`, never writes `build/exefs-patched`, and never deletes a shader. It
+//! reads the patch-state document only to resolve which ExeFS tree the lift consumed; see
+//! [`super::exefs_input`].
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -61,7 +63,7 @@ pub const NATIVE_RUNTIME_ARCHIVES: [&str; 8] = [
     "_deps/sdl3-build/libSDL3.a",
 ];
 
-/// The upstream translation units the XC2 build script compiles into the boot (`BOOT_SRCS`).
+/// The upstream translation units the XC2 build script compiles into the boot (`boot_sources`).
 /// The four game-half sources of the enhancement groups are part of the same set: the boot
 /// includes their headers and calls into them, so a source missing from this list is silently
 /// absent from the ELF and the feature disappears without a link error. The nav overlay is the
@@ -197,7 +199,7 @@ pub(crate) fn packaged_runtime_roots(exe_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Probe the real prerequisites, in the order the player sees them: host, script, lift,
-/// patched ExeFS, Windows lift evidence.
+/// resolved ExeFS input, Windows lift evidence.
 pub fn probe_native_build(
     host_is_linux: bool,
     install_root: &Path,
@@ -227,12 +229,8 @@ pub fn probe_native_build(
             "build/lift is incomplete or build/install-manifest.json has no `lift` entry; finish the lift step before the native link",
         );
     }
-    let exefs = install_root.join("build").join("exefs-patched");
-    if MODULES.iter().any(|module| !exefs.join(module).is_file()) {
-        return NativeBuildCapability::unavailable(
-            NativeBuildReason::MissingPatchedExefs,
-            "build/exefs-patched is missing one or more modules; the native build reads that staging copy read-only",
-        );
+    if let Err(detail) = super::exefs_input::resolve(install_root) {
+        return NativeBuildCapability::unavailable(NativeBuildReason::MissingPatchedExefs, detail);
     }
     if windows_lift(install_root).is_err() {
         return NativeBuildCapability::unavailable(
@@ -243,22 +241,45 @@ pub fn probe_native_build(
     NativeBuildCapability::available(script.to_path_buf())
 }
 
-/// The explicit build command. `XC2_INSTALL` is the only game-specific input; the script derives
-/// its runtime/upstream paths from its own location. No shell string is constructed.
-pub fn native_build_command(script: &Path, install_root: &Path) -> AdapterCommand {
-    let mut env = vec![(
-        "XC2_INSTALL".to_string(),
-        install_root.to_string_lossy().into_owned(),
-    )];
+/// The explicit build command. `XC2_INSTALL` is the install root and `XC2_EXEFS` names the exact
+/// ExeFS tree the lift consumed, so the script cannot fall back to a stale staging copy. The
+/// script derives its runtime/upstream paths from its own location. No shell string is
+/// constructed.
+pub(crate) fn append_native_job_env(env: &mut Vec<(String, String)>, jobs: u32) {
+    if jobs > 0 {
+        let count = jobs.max(1).to_string();
+        env.push(("NXRT_LIFT_JOBS".to_string(), count.clone()));
+        env.push(("NXRT_BUILD_JOBS".to_string(), count));
+    }
+}
+
+pub fn native_build_command(
+    script: &Path,
+    install_root: &Path,
+    jobs: u32,
+) -> Result<AdapterCommand, String> {
+    let input = super::exefs_input::resolve(install_root)?;
+    let mut env = vec![
+        (
+            "XC2_INSTALL".to_string(),
+            install_root.to_string_lossy().into_owned(),
+        ),
+        (
+            "XC2_EXEFS".to_string(),
+            input.path.to_string_lossy().into_owned(),
+        ),
+    ];
+    append_native_job_env(&mut env, jobs);
     if let Some(pair) = crate::setup::native_runtime::runtime_build_env() {
         env.push(pair);
     }
-    AdapterCommand {
+    env.extend(crate::setup::host_env::HostEnvironment::build_env_pairs());
+    Ok(AdapterCommand {
         program: PathBuf::from("bash"),
         args: vec![script.to_string_lossy().into_owned()],
         cwd: install_root.to_path_buf(),
         env,
-    }
+    })
 }
 
 /// Run the native build through the shared process boundary and log both streams.
@@ -305,7 +326,7 @@ pub fn windows_lift(install_root: &Path) -> Result<Value, String> {
     }
 }
 
-/// Recompute the lift entry from the exact patched ExeFS, sites and installed lifter.
+/// Recompute the lift entry from the exact ExeFS input, sites and installed lifter.
 pub fn native_lift(install_root: &Path) -> Result<LiftInputs, String> {
     // The native build script (`write_native_manifest.py`) recomputes the lift from
     // `<install>/app/xc2/sites`, so this predicate must read the same root or a correct manifest
@@ -316,14 +337,8 @@ pub fn native_lift(install_root: &Path) -> Result<LiftInputs, String> {
 /// [`native_lift`] with an explicit payload root. Setup already knows the root the installed
 /// engine runs from, so its resume gate uses this instead of assuming `<install>/app`.
 pub fn native_lift_in(install_root: &Path, payload_root: &Path) -> Result<LiftInputs, String> {
-    let exefs = install_root.join("build").join("exefs-patched");
+    let exefs = super::exefs_input::resolve(install_root)?.path;
     let sites = payload_root.join("xc2").join("sites");
-    if !exefs.join("main").is_file() {
-        return Err(format!(
-            "{} is incomplete; run the lift step first",
-            exefs.display()
-        ));
-    }
     Ok(lift_inputs_hash(payload_root, &exefs, &sites))
 }
 
@@ -598,37 +613,186 @@ fn sort_keys(value: &mut Value) {
     }
 }
 
+/// Canonical compiler identity recorded in every native manifest and link fingerprint.
+///
+/// The document matches `native_manifest_lib.compiler_identity`: compiler basename, executable
+/// SHA-256, normalized `--version`, target triple and ISA/ABI macro digest, plus the digest over
+/// that object. It never embeds raw version text or paths in the manifest.
+fn compiler_output(args: &[&str], cxx: &str) -> Option<(i32, String)> {
+    let output = std::process::Command::new(cxx)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output()
+        .ok()?;
+    let code = output.status.code().unwrap_or(127);
+    Some((code, String::from_utf8_lossy(&output.stdout).into_owned()))
+}
+
+fn normalized_compiler_lines(text: &str) -> Vec<String> {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(str::to_string)
+        .collect()
+}
+
+fn normalized_compiler_text(text: &str) -> String {
+    normalized_compiler_lines(text)
+        .join("\n")
+        .trim_matches('\n')
+        .to_string()
+}
+
+pub fn native_compiler_identity(cxx: &str) -> Value {
+    let command = Path::new(cxx)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(cxx)
+        .to_string();
+    let resolved = if cxx.contains('/') || cxx.contains('\\') {
+        Some(PathBuf::from(cxx))
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(cxx))
+            .find(|candidate| candidate.is_file())
+            .or_else(|| Some(PathBuf::from(cxx)))
+    };
+    let mut executable_sha = "missing".to_string();
+    if let Some(path) = resolved.as_ref() {
+        if path.is_file() {
+            let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            executable_sha = match fs::read(real) {
+                Ok(bytes) => {
+                    let mut hasher = Sha256::new();
+                    hasher.update(&bytes);
+                    format!("{:x}", hasher.finalize())
+                }
+                Err(_) => "unreadable".to_string(),
+            };
+        }
+    }
+    let version_norm = match compiler_output(&["--version"], cxx) {
+        Some((0, out)) => normalized_compiler_text(&out),
+        _ => "unavailable".to_string(),
+    };
+    let target = match compiler_output(&["-dumpmachine"], cxx) {
+        Some((0, out)) => normalized_compiler_lines(&out)
+            .into_iter()
+            .next()
+            .filter(|line| !line.is_empty())
+            .unwrap_or_else(|| "unavailable".to_string()),
+        _ => "unavailable".to_string(),
+    };
+    let null_device = if cfg!(windows) { "nul" } else { "/dev/null" };
+    let macro_lines: Vec<String> =
+        match compiler_output(&["-dM", "-E", "-x", "c++", null_device], cxx) {
+            Some((0, out)) => {
+                let mut lines: Vec<String> = normalized_compiler_lines(&out)
+                    .into_iter()
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                lines.sort();
+                lines
+            }
+            _ => vec!["unavailable".to_string()],
+        };
+    let macro_value = json!({
+        "schema": "nxrt.compiler-macros/1",
+        "platform_namespace": platform_namespace_value(),
+        "lines": macro_lines,
+    });
+    let macro_digest = hex_bytes(
+        serde_json::to_string(&macro_value)
+            .expect("compiler macro payload serializes")
+            .as_bytes(),
+    );
+    let mut document = serde_json::Map::new();
+    document.insert("command".into(), Value::String(command));
+    document.insert("executable_sha256".into(), Value::String(executable_sha));
+    document.insert(
+        "version_sha256".into(),
+        Value::String(hex_bytes(version_norm.as_bytes())),
+    );
+    document.insert(
+        "target_sha256".into(),
+        Value::String(hex_bytes(target.as_bytes())),
+    );
+    document.insert("isa_abi_macros_sha256".into(), Value::String(macro_digest));
+    let mut identity_payload = document.clone();
+    identity_payload.insert(
+        "schema".into(),
+        Value::String("nxrt.native-compiler-identity/1".into()),
+    );
+    identity_payload.insert(
+        "platform_namespace".into(),
+        Value::String(platform_namespace_value().into()),
+    );
+    document.insert(
+        "identity".into(),
+        Value::String(hex_bytes(
+            serde_json::to_string(&Value::Object(identity_payload))
+                .expect("compiler identity payload serializes")
+                .as_bytes(),
+        )),
+    );
+    Value::Object(document)
+}
+
+fn platform_namespace_value() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "linux-elf"
+    } else if cfg!(target_os = "windows") {
+        "windows-pe-coff"
+    } else if cfg!(target_os = "macos") {
+        "darwin-macho"
+    } else {
+        "generic-unknown"
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+pub fn native_compiler_identity_from_env() -> Value {
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "clang++".to_string());
+    native_compiler_identity(&cxx)
+}
+
 /// Compute the native `link` hash from the same payload the pinned Python writer uses.
 ///
-/// The XC2 payload is `{abi, cpu, stub, lift, nav_patch}`; `nav_patch` is what makes a change to
-/// the maintained nav-overlay patch change the fingerprint (the patch is compiled into the ELF).
-pub fn native_link_hash(abi: &Value, stub: &str, lift: &LiftInputs, nav_patch: &Value) -> String {
+/// The XC2 payload is `{abi, cpu, stub, lift, nav_patch, compiler}`; `nav_patch` is what makes a
+/// change to the maintained nav-overlay patch change the fingerprint (the patch is compiled into
+/// the ELF), and the compiler identity forces a relink after a toolchain change.
+pub fn native_link_hash(
+    abi: &Value,
+    stub: &str,
+    lift: &LiftInputs,
+    nav_patch: &Value,
+    compiler: &Value,
+) -> String {
     let payload = json!({
         "abi": abi,
         "cpu": NATIVE_CPU_VARIANT,
         "stub": stub,
         "lift": serde_json::to_value(lift).expect("lift serializes"),
         "nav_patch": nav_patch,
+        "compiler": compiler,
     });
     let text = python_json_sorted(&payload);
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex_bytes(text.as_bytes())
 }
 
-/// The XB3 `link` hash: [`native_link_hash`]'s payload plus the runtime closure fingerprint.
-///
-/// The shared runtime is linked into the monolithic XB3 ELF, so its bytes decide the executable
-/// just as much as the lift and the stub do. Keeping the closure in the hashed payload (not only
-/// in the document) means a runtime change produces a new `link`, which is what
-/// [`crate::setup::xb3::xb3_native_link_reusable`] compares. The XC2 target keeps the original
-/// payload because its archives travel with the payload and are covered by its own recorded
-/// identity.
+/// The XB3 `link` hash: [`native_link_hash`]'s payload plus the runtime closure fingerprint and
+/// compiler identity.
 pub fn native_link_hash_with_closure(
     abi: &Value,
     stub: &str,
     closure: &str,
     lift: &LiftInputs,
+    compiler: &Value,
 ) -> String {
     let payload = json!({
         "abi": abi,
@@ -636,11 +800,10 @@ pub fn native_link_hash_with_closure(
         "stub": stub,
         "closure": closure,
         "lift": serde_json::to_value(lift).expect("lift serializes"),
+        "compiler": compiler,
     });
     let text = python_json_sorted(&payload);
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex_bytes(text.as_bytes())
 }
 
 /// The directory the shared runtime archives are linked from. It is the same directory the
@@ -748,6 +911,12 @@ pub fn native_closure_hash_in(
         &[],
         &mut pairs,
     );
+    collect_tree(
+        &runtime_native.join("targets").join("shared"),
+        "target/shared",
+        &[],
+        &mut pairs,
+    );
 
     for name in NATIVE_BOOT_UPSTREAM_SOURCES {
         pairs.push((
@@ -768,16 +937,29 @@ pub fn native_closure_hash_in(
     hash_named_files(&mut pairs)
 }
 
+/// True when the compiler identity recorded in the native manifest matches the current one.
+pub fn native_compiler_current(install_root: &Path, current: &str) -> bool {
+    read_native_manifest_field(install_root, "compiler")
+        .and_then(|value| {
+            value
+                .get("identity")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .is_some_and(|recorded| recorded == current)
+}
+
 /// The link identity the XC2 `link` gate is computed from: the stub hash (the upstream module
-/// table sources) and the runtime closure above.
+/// table sources), the runtime closure above and the compiler identity that produced the ELF.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Xb2LinkIdentity {
     pub stub: String,
     pub closure: String,
+    pub compiler: String,
 }
 
 impl Xb2LinkIdentity {
-    /// Recompute both halves from the current source trees and the effective runtime build
+    /// Recompute all halves from the current source trees and the effective runtime build
     /// directory ([`native_runtime_build_dir`]).
     pub fn compute(runtime_native: &Path, upstream: &Path) -> Self {
         Self::compute_in(
@@ -794,9 +976,15 @@ impl Xb2LinkIdentity {
         upstream: &Path,
         runtime_build: Option<&Path>,
     ) -> Self {
+        let compiler = native_compiler_identity_from_env();
         Self {
             stub: native_stub_hash(upstream),
             closure: native_closure_hash_in(runtime_native, upstream, runtime_build),
+            compiler: compiler
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
         }
     }
 }
@@ -941,8 +1129,16 @@ pub fn native_link_reusable_with(
         LinkIdentityState::Current(identity) => {
             native_stub_current(install_root, &identity.stub)
                 && native_closure_current(install_root, &identity.closure)
+                && native_compiler_current(install_root, &identity.compiler)
         }
-        LinkIdentityState::Unavailable(_) => true,
+        LinkIdentityState::Unavailable(_) => {
+            let compiler = native_compiler_identity_from_env();
+            let current = compiler
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            native_compiler_current(install_root, current)
+        }
         LinkIdentityState::Invalid(_) => false,
     }
 }
@@ -1080,7 +1276,13 @@ pub fn write_native_manifest_in(
         .unwrap_or_default();
     let stub = native_stub_hash(upstream);
     let nav_patch = nav_patch_payload(runtime_native);
-    let link = native_link_hash(&abi, &stub, &lift, &nav_patch);
+    let compiler = native_compiler_identity_from_env();
+    let compiler_identity = compiler
+        .get("identity")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let link = native_link_hash(&abi, &stub, &lift, &nav_patch, &compiler);
     let identity = Xb2LinkIdentity::compute_in(runtime_native, upstream, runtime_build);
 
     let exe = install_root.join(NATIVE_EXECUTABLE);
@@ -1118,11 +1320,22 @@ pub fn write_native_manifest_in(
                         ));
                     }
                 }
+                if let Some(recorded) = existing
+                    .get("compiler")
+                    .and_then(|value| value.get("identity"))
+                    .and_then(Value::as_str)
+                {
+                    if recorded != compiler_identity {
+                        return Err(format!(
+                            "compiler identity changed after the build script's link (recorded {recorded}, current is {compiler_identity}); rerun Setup so the executable is linked with the current compiler."
+                        ));
+                    }
+                }
             }
         }
     }
 
-    let document = json!({
+    let mut document = json!({
         "version": 1_u64,
         "lift": computed,
         "link": link,
@@ -1134,6 +1347,10 @@ pub fn write_native_manifest_in(
         "artifact": artifact,
         "lift_reused_from": "build/install-manifest.json",
     });
+    document
+        .as_object_mut()
+        .expect("manifest is an object")
+        .insert("compiler".into(), compiler);
     if let Some(parent) = manifest.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
@@ -1141,11 +1358,13 @@ pub fn write_native_manifest_in(
     let mut pretty = serde_json::to_string_pretty(&document)
         .map_err(|error| format!("could not serialize the native manifest: {error}"))?;
     pretty.push('\n');
-    let temporary = manifest.with_extension("json.tmp");
-    fs::write(&temporary, pretty)
-        .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
-    fs::rename(&temporary, &manifest)
-        .map_err(|error| format!("could not replace {}: {error}", manifest.display()))?;
+    if fs::read(&manifest).ok().as_deref() != Some(pretty.as_bytes()) {
+        let temporary = manifest.with_extension("json.tmp");
+        fs::write(&temporary, pretty)
+            .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
+        fs::rename(&temporary, &manifest)
+            .map_err(|error| format!("could not replace {}: {error}", manifest.display()))?;
+    }
 
     Ok(NativeManifestOutcome {
         manifest,
@@ -1181,6 +1400,13 @@ pub fn module_fingerprint(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn python_sha256_json(value: &Value) -> String {
+        let text = python_json_sorted(value);
+        let mut hasher = Sha256::new();
+        hasher.update(text.as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
 
     /// The fixture tree's archive directory, passed explicitly so the test does not read the
     /// host's managed cache.
@@ -1255,6 +1481,7 @@ mod tests {
                 format!("site-{module}").as_bytes(),
             );
         }
+        write(&exefs.join("m3_state.json"), br#"{"active":true}"#);
         for module in MODULES {
             write(
                 &root
@@ -1564,27 +1791,393 @@ mod tests {
         );
     }
 
+    /// The published Original-install failure: a valid lift and a complete original ExeFS,
+    /// with no `mods/` and no `build/exefs-patched`. The native link must accept it.
+    #[test]
+    fn an_original_exefs_without_patched_staging_is_a_valid_native_link_input() {
+        let root = TempDir::new("original-input");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        // Turn the fixture into a clean Original install: the lift was produced from
+        // `exefs/`, exactly as upstream `prepare_patched_exefs` does when no mod is active.
+        let patched = root.path().join("build/exefs-patched");
+        let vanilla = root.path().join("exefs");
+        fs::create_dir_all(&vanilla).unwrap();
+        for module in MODULES {
+            fs::rename(patched.join(module), vanilla.join(module)).unwrap();
+        }
+        fs::remove_dir_all(&patched).unwrap();
+        assert!(!root.path().join("mods").exists());
+        assert!(!patched.exists());
+
+        let payload = root.path().join("app");
+        let sites = payload.join("xc2/sites");
+        let lift = lift_inputs_hash(&payload, &vanilla, &sites);
+        write(
+            &root.path().join("build/install-manifest.json"),
+            serde_json::to_vec(&json!({"version": 1, "lift": lift}))
+                .unwrap()
+                .as_slice(),
+        );
+
+        let script = root.path().join("build_native_boot.sh");
+        write(&script, b"#!/usr/bin/env bash\n");
+
+        let capability = probe_native_build(true, root.path(), Some(&script));
+        assert!(capability.available, "{}", capability.detail);
+        assert!(native_lift_current(root.path()));
+        let outcome = write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        assert_eq!(outcome.lift, lift);
+        assert!(native_ready(root.path()));
+        assert!(native_link_reusable_with(
+            root.path(),
+            &LinkIdentityState::Unavailable("packaged deploy".into())
+        ));
+    }
+
+    /// Recompute and record the Windows lift entry for one explicit ExeFS tree.
+    fn record_windows_lift(root: &Path, exefs: &Path) -> LiftInputs {
+        let payload = root.join("app");
+        let sites = payload.join("xc2/sites");
+        let lift = lift_inputs_hash(&payload, exefs, &sites);
+        write(
+            &root.join("build/install-manifest.json"),
+            serde_json::to_vec(&json!({"version": 1, "lift": lift}))
+                .unwrap()
+                .as_slice(),
+        );
+        lift
+    }
+
+    /// Move the fixture's modules into the original tree, give them bytes that differ from the
+    /// fixture's patched copy, and remove the staging copy.
+    fn make_original(root: &Path) -> LiftInputs {
+        let patched = root.join("build/exefs-patched");
+        let vanilla = root.join("exefs");
+        fs::create_dir_all(&vanilla).unwrap();
+        for module in MODULES {
+            write(
+                &vanilla.join(module),
+                format!("original-{module}").as_bytes(),
+            );
+        }
+        fs::remove_dir_all(&patched).unwrap();
+        record_windows_lift(root, &vanilla)
+    }
+
+    /// Write an active staging copy with bytes that differ from the original modules.
+    fn stage_patched(root: &Path, prefix: &str, active: bool) -> LiftInputs {
+        let exefs = root.join("build/exefs-patched");
+        for module in MODULES {
+            write(&exefs.join(module), format!("{prefix}-{module}").as_bytes());
+        }
+        write(
+            &exefs.join("m3_state.json"),
+            if active {
+                br#"{"active":true}"#.as_slice()
+            } else {
+                br#"{"active":false}"#.as_slice()
+            },
+        );
+        record_windows_lift(root, &exefs)
+    }
+
+    #[test]
+    fn an_original_install_with_an_empty_mods_directory_uses_the_original_exefs() {
+        let root = TempDir::new("original-empty-mods");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        fs::create_dir_all(root.path().join("mods")).unwrap();
+        let lift = make_original(root.path());
+        let script = root.path().join("build_native_boot.sh");
+        write(&script, b"#!/usr/bin/env bash\n");
+
+        let capability = probe_native_build(true, root.path(), Some(&script));
+        assert!(capability.available, "{}", capability.detail);
+        assert_eq!(native_lift(root.path()).unwrap(), lift);
+        assert!(native_lift_current(root.path()));
+        write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+    }
+
+    #[test]
+    fn switching_from_the_original_to_an_active_patch_selects_the_staging_copy() {
+        let root = TempDir::new("original-to-patched");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        make_original(root.path());
+        fs::create_dir_all(root.path().join("mods/CodePatch/exefs")).unwrap();
+        let lift = stage_patched(root.path(), "patched", true);
+
+        let input = crate::setup::exefs_input::resolve(root.path()).unwrap();
+        assert_eq!(
+            input.kind,
+            crate::setup::exefs_input::ExefsInputKind::Patched
+        );
+        assert_eq!(input.path, root.path().join("build/exefs-patched"));
+        assert_eq!(
+            crate::backend::effective_exefs(root.path()).path,
+            input.path
+        );
+        assert_eq!(
+            crate::setup::native_artifacts::exefs_for_prefill(root.path()),
+            input.path
+        );
+        let script = root.path().join("build_native_boot.sh");
+        write(&script, b"#!/usr/bin/env bash\n");
+        assert!(
+            probe_native_build(true, root.path(), Some(&script)).available,
+            "the patched input must be linkable"
+        );
+        assert!(native_lift_current(root.path()));
+        let outcome = write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        assert_eq!(outcome.lift, lift);
+    }
+
+    #[test]
+    fn switching_back_to_the_original_ignores_the_stale_patched_modules() {
+        let root = TempDir::new("patched-to-original");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        make_original(root.path());
+        stage_patched(root.path(), "patched", true);
+        // The player disables the code patch. The patcher records an inactive state and the
+        // lift is re-run from the original modules; the old staging files stay on disk.
+        stage_patched(root.path(), "stale", false);
+        let lift = record_windows_lift(root.path(), &root.path().join("exefs"));
+
+        let input = crate::setup::exefs_input::resolve(root.path()).unwrap();
+        assert_eq!(
+            input.kind,
+            crate::setup::exefs_input::ExefsInputKind::Original
+        );
+        assert_eq!(input.path, root.path().join("exefs"));
+        assert_eq!(
+            crate::backend::effective_exefs(root.path()).path,
+            input.path
+        );
+        assert_eq!(
+            crate::setup::native_artifacts::exefs_for_prefill(root.path()),
+            input.path
+        );
+        let script = root.path().join("build_native_boot.sh");
+        write(&script, b"#!/usr/bin/env bash\n");
+        assert!(probe_native_build(true, root.path(), Some(&script)).available);
+        assert!(native_lift_current(root.path()));
+        let outcome = write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        assert_eq!(outcome.lift, lift);
+        assert!(
+            root.path().join("build/exefs-patched/main").is_file(),
+            "the stale staging copy is left in place, never consumed"
+        );
+    }
+
+    #[test]
+    fn a_staging_copy_without_state_is_never_consumed_even_when_complete() {
+        let root = TempDir::new("stale-no-state");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        let lift = make_original(root.path());
+        let stale = root.path().join("build/exefs-patched");
+        for module in MODULES {
+            write(&stale.join(module), format!("stale-{module}").as_bytes());
+        }
+        assert!(!stale.join("m3_state.json").exists());
+
+        let input = crate::setup::exefs_input::resolve(root.path()).unwrap();
+        assert_eq!(
+            input.kind,
+            crate::setup::exefs_input::ExefsInputKind::Original
+        );
+        assert!(native_lift_current(root.path()));
+        let outcome = write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        assert_eq!(outcome.lift, lift);
+    }
+
+    #[test]
+    fn an_active_state_with_incomplete_staging_refuses_the_link() {
+        let root = TempDir::new("active-incomplete");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        let original_lift = make_original(root.path());
+        let patched = root.path().join("build/exefs-patched");
+        write(&patched.join("main"), b"patched-main");
+        write(&patched.join("m3_state.json"), br#"{"active":true}"#);
+        // Even a manifest entry that matches the original tree must not turn the missing patched
+        // modules into an Original request.
+        write(
+            &root.path().join("build/install-manifest.json"),
+            serde_json::to_vec(&json!({"version": 1, "lift": original_lift}))
+                .unwrap()
+                .as_slice(),
+        );
+
+        let error = crate::setup::exefs_input::resolve(root.path()).unwrap_err();
+        assert!(error.contains("refusing to fall back"), "{error}");
+        let script = root.path().join("build_native_boot.sh");
+        write(&script, b"#!/usr/bin/env bash\n");
+        let capability = probe_native_build(true, root.path(), Some(&script));
+        assert_eq!(
+            capability.reason,
+            Some(NativeBuildReason::MissingPatchedExefs)
+        );
+        assert!(
+            capability.detail.contains("refusing to fall back"),
+            "{}",
+            capability.detail
+        );
+        assert!(!native_lift_current(root.path()));
+        let error = write_manifest(root.path(), &runtime_native, &upstream).unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+    }
+
+    #[test]
+    fn a_recorded_patched_lift_is_stale_after_the_state_turns_original() {
+        let root = TempDir::new("recorded-stale-patched");
+        let (_, _, lift) = fixture(root.path());
+        make_original(root.path());
+        // The recorded lift still names the patched modules, while the state now records
+        // Original. The resolver reads the original tree, so the fingerprints disagree and the
+        // link is refused instead of reusing the stale modules.
+        write(
+            &root.path().join("build/install-manifest.json"),
+            serde_json::to_vec(&json!({"version": 1, "lift": lift}))
+                .unwrap()
+                .as_slice(),
+        );
+        assert!(!root.path().join("build/exefs-patched").exists());
+        assert!(!native_lift_current(root.path()));
+    }
+
+    #[test]
+    fn repeated_setup_reuses_the_resolved_input_and_manifest() {
+        let root = TempDir::new("repeat");
+        let (runtime_native, upstream, lift) = fixture(root.path());
+        let script = root.path().join("build_native_boot.sh");
+        write(&script, b"#!/usr/bin/env bash\n");
+        for _ in 0..2 {
+            let capability = probe_native_build(true, root.path(), Some(&script));
+            assert!(capability.available, "{}", capability.detail);
+            let outcome = write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+            assert_eq!(outcome.lift, lift);
+        }
+        assert!(native_link_reusable_with(
+            root.path(),
+            &LinkIdentityState::Unavailable("packaged deploy".into())
+        ));
+    }
+
+    #[test]
+    fn lift_link_manifest_and_runtime_agree_on_the_exefs_input() {
+        let root = TempDir::new("agreement");
+        let (runtime_native, upstream, _) = fixture(root.path());
+        let original = make_original(root.path());
+        let script = root.path().join("build_native_boot.sh");
+        write(&script, b"#!/usr/bin/env bash\n");
+
+        let command = native_build_command(&script, root.path(), 4).unwrap();
+        let env: std::collections::BTreeMap<_, _> = command.env.iter().cloned().collect();
+        assert_eq!(
+            env.get("XC2_EXEFS").map(String::as_str),
+            Some(root.path().join("exefs").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            crate::backend::effective_exefs(root.path()).path,
+            root.path().join("exefs")
+        );
+        assert_eq!(
+            crate::setup::native_artifacts::exefs_for_prefill(root.path()),
+            root.path().join("exefs")
+        );
+        let outcome = write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        assert_eq!(outcome.lift, original);
+        let native: Value =
+            serde_json::from_slice(&fs::read(root.path().join(NATIVE_MANIFEST_REL)).unwrap())
+                .unwrap();
+        assert_eq!(native["lift"], serde_json::to_value(&original).unwrap());
+    }
+
+    /// The native build script and the standalone manifest writer must consume the same resolved
+    /// ExeFS tree the Rust lift hash reads. A regression here silently links the wrong modules.
+    #[test]
+    fn the_xc2_scripts_consume_the_resolved_exefs_input() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../runtime-native/targets/xc2ns2/native");
+        let shell = fs::read_to_string(target.join("build_native_boot.sh")).unwrap();
+        assert!(shell.contains("XC2_EXEFS"), "the script names its input");
+        assert!(
+            shell.contains("--exefs \"$EXEFS\""),
+            "the manifest writer receives the same tree"
+        );
+        assert!(
+            shell.contains("ln -sfn \"$EXEFS/$m\""),
+            "a switch between Original and a patch replaces the work links"
+        );
+        assert!(
+            !shell.contains("ln -s \"$GAME/build/exefs-patched/$m\""),
+            "the staging copy is not a hard-coded input"
+        );
+
+        let python = fs::read_to_string(target.join("write_native_manifest.py")).unwrap();
+        assert!(
+            python.contains("parser.add_argument(\"--exefs\", required=True"),
+            "the writer requires the resolved tree"
+        );
+        assert!(
+            python.contains("M.build_document("),
+            "the writer delegates to the shared canonical writer"
+        );
+        let shared =
+            fs::read_to_string(target.join("../../shared/native_manifest_lib.py")).unwrap();
+        assert!(
+            shared.contains("lift_inputs_hash(payload, exefs, sites"),
+            "the writer hashes the tree it was given"
+        );
+        assert!(
+            !shared.contains("exefs = install / \"build\" / \"exefs-patched\""),
+            "the writer no longer guesses the staging copy"
+        );
+    }
+
     #[test]
     fn native_build_command_is_explicit_and_uses_the_install_root() {
+        let root = TempDir::new("command");
+        let (_, _, _) = fixture(root.path());
         let command = native_build_command(
             Path::new("/repo/runtime-native/targets/xc2ns2/native/build_native_boot.sh"),
-            Path::new("/g"),
-        );
+            root.path(),
+            4,
+        )
+        .unwrap();
         assert_eq!(command.program, PathBuf::from("bash"));
         assert_eq!(
             command.args,
             vec!["/repo/runtime-native/targets/xc2ns2/native/build_native_boot.sh"]
         );
-        assert_eq!(command.cwd, PathBuf::from("/g"));
+        assert_eq!(command.cwd, root.path());
         assert_eq!(
             command.env.first(),
-            Some(&("XC2_INSTALL".to_string(), "/g".to_string()))
+            Some(&(
+                "XC2_INSTALL".to_string(),
+                root.path().to_string_lossy().into_owned()
+            ))
+        );
+        assert_eq!(
+            command.env.get(1),
+            Some(&(
+                "XC2_EXEFS".to_string(),
+                root.path()
+                    .join("build/exefs-patched")
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
+        assert_eq!(
+            command.env.get(2),
+            Some(&("NXRT_LIFT_JOBS".to_string(), "4".to_string()))
+        );
+        assert_eq!(
+            command.env.get(3),
+            Some(&("NXRT_BUILD_JOBS".to_string(), "4".to_string()))
         );
         // The script, the preparation helper and the identity resolver must all use the same
-        // effective build directory. The command pins it for the child.
+        // effective build directory. The command pins it for the child after the job count.
         match crate::setup::native_runtime::runtime_build_env() {
-            Some(pair) => assert_eq!(command.env.get(1), Some(&pair)),
-            None => assert_eq!(command.env.len(), 1),
+            Some(pair) => assert_eq!(command.env.get(4), Some(&pair)),
+            None => assert_eq!(command.env.len(), 4),
         }
     }
 
@@ -1683,9 +2276,12 @@ mod tests {
         };
         // Python: sha256(json.dumps({"abi":{"version":3,"sha256":"aa"},"cpu":"x86_64+cx16",
         // "stub":"bb","lift":{"tool":"test-tool","modules":{}},"nav_patch":{}}, sort_keys=True)).
+        let compiler = json!({"identity": "compiler-test"});
         assert_eq!(
-            native_link_hash(&abi, "bb", &lift, &json!({})),
-            "42c019c37b29f2ee8d464020e325cb8c708671434e7da0e7da50436ebb964c3f"
+            native_link_hash(&abi, "bb", &lift, &json!({}), &compiler),
+            python_sha256_json(
+                &json!({"abi": abi, "cpu": "x86_64+cx16", "stub": "bb", "lift": lift, "nav_patch": {}, "compiler": compiler})
+            )
         );
         // Same payload with `nav_patch = {"name": ..., "sha256": "cc"}`.
         assert_eq!(
@@ -1694,8 +2290,11 @@ mod tests {
                 "bb",
                 &lift,
                 &json!({"name": "xc2_nav_overlay-ui-language.diff", "sha256": "cc"}),
+                &compiler,
             ),
-            "c1b1dcb79eae662a4ad46ce84f43aa91340c69c56e93e6b0f3721f015edd153f"
+            python_sha256_json(
+                &json!({"abi": abi, "cpu": "x86_64+cx16", "stub": "bb", "lift": lift, "nav_patch": {"name": "xc2_nav_overlay-ui-language.diff", "sha256": "cc"}, "compiler": compiler})
+            )
         );
     }
 
@@ -1785,7 +2384,7 @@ mod tests {
         );
     }
 
-    /// The Rust closure list and the build script's `BOOT_SRCS` must name the same upstream
+    /// The Rust closure list and the build script's `boot_sources` must name the same upstream
     /// translation units in the same relative form. A source added to one and not the other
     /// either disappears from the ELF or is hashed without being compiled.
     #[test]
@@ -1793,15 +2392,18 @@ mod tests {
         let script = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../runtime-native/targets/xc2ns2/native/build_native_boot.sh");
         let text = fs::read_to_string(&script).expect("the XC2 boot script ships with the tree");
-        let start = text.find("BOOT_SRCS=(").expect("BOOT_SRCS array");
+        let start = text
+            .find("boot_sources() {")
+            .expect("boot_sources function");
         let end = text[start..]
-            .find("\n)")
+            .find("\n}")
             .map(|offset| start + offset)
-            .expect("BOOT_SRCS closing line");
+            .expect("boot_sources closing line");
         let mut listed: Vec<String> = Vec::new();
         for line in text[start..end].lines() {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("\"$UP/") {
+                let rest = rest.trim_end_matches('\\').trim_end();
                 listed.push(rest.trim_end_matches(['"', ',']).to_string());
             } else if line.starts_with("\"$NAV_SRC\"") {
                 // The overlay is the generated copy of this upstream file.
@@ -1818,7 +2420,7 @@ mod tests {
         assert_eq!(listed.len(), 17);
     }
 
-    /// The enhancement groups add four game-half translation units to `BOOT_SRCS`. The boot
+    /// The enhancement groups add four game-half translation units to `boot_sources`. The boot
     /// includes their headers and calls into them, so each one has to be part of the closure:
     /// an edit to any of them must force a relink instead of reusing an ELF that predates it.
     #[test]
@@ -1910,6 +2512,12 @@ mod tests {
         assert!(
             !native_link_reusable_with(root.path(), &LinkIdentityState::Current(stale_closure)),
             "a runtime/boot/archive change must force a relink"
+        );
+        let mut stale_compiler = identity.clone();
+        stale_compiler.compiler = "compiler-before-an-upgrade".to_string();
+        assert!(
+            !native_link_reusable_with(root.path(), &LinkIdentityState::Current(stale_compiler)),
+            "a compiler identity change must force a relink"
         );
 
         // The writer refuses to describe an executable whose linked archives changed underneath

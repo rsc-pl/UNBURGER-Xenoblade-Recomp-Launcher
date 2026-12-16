@@ -41,7 +41,7 @@ bool table_has_key(const nxrt::game::IniDefault* table, const char* section, con
 NXTEST(identity_matches_the_recorded_facts) {
     const nxrt::game::Info& g = data_info();
     CHECK(str_eq(g.id, "xcxns2"));
-    CHECK(str_eq(g.title, "Xenoblade Chronicles X: Definitive Edition (Switch 2 Edition)"));
+    CHECK(str_eq(g.title, "Xenoblade X Definitive Edition (Switch 2 Edition)"));
     CHECK(str_eq(g.product, "Xenoblade X NS2 PC"));
     CHECK(str_eq(g.short_title, "Xenoblade X"));
     CHECK_EQ(g.program_id, 0x0100453019AA8000ull);

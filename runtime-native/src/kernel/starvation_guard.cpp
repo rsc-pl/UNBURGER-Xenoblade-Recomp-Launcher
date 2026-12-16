@@ -9,7 +9,10 @@
 // Windows' own remedy, a boost to 15 for two time slices once a thread has waited four seconds, is too slow for that.
 //
 // This guard asks the system which of our threads are in the Ready state (NtQuerySystemInformation: thread state and context-switch count).
-// A guest thread that was ready at several polls in a row without a single context switch in between gets Windows' top normal priority for
+// On Linux the same records come from /proc, and a ready sample alone is not enough: a presenting thread is runnable while it records
+// and asleep between frames, and a slow /proc walk can sample it on the same side of that cycle every time. There the guard also
+// requires schedstat's cumulative runqueue delay to grow over the window. A guest thread that was ready at several polls in a row
+// without a single context switch in between (or, on Linux, with that runqueue delay) gets Windows' top normal priority for
 // 450 ms (and its yields stop handing the processor over, which cost it most of a boost: a yield gives a time slice to any ready thread, a lower
 // priority one included), then goes back to its band. Healthy runs never starve for that long, so nothing changes for them: it is an escape from
 // starvation, not a second scheduler. Under [sched] affinity = strict the boost also widens the thread's affinity to the whole processor pool
@@ -49,7 +52,7 @@ namespace {
 // The parts of the NtQuerySystemInformation(SystemProcessInformation) records that are used (stable since Windows Vista, x64 layout).
 struct ThreadRec {
     LARGE_INTEGER kernel_time, user_time, create_time;
-    ULONG wait_time;
+    ULONG wait_time;      // Linux: cumulative runqueue delay in ms (schedstat); UINT32_MAX when the kernel does not export it
     PVOID start_address;
     PVOID unique_process, unique_thread;
     LONG priority, base_priority;
@@ -63,6 +66,7 @@ struct ProcRec {
 static_assert(sizeof(ProcRec) == 0x100, "SYSTEM_PROCESS_INFORMATION");
 constexpr ULONG kStateReady = 1;
 constexpr ULONG kStateStandby = 3;
+constexpr ULONG kRunDelayUnknown = 0xffffffffu;
 constexpr int kSystemProcessInformation = 5;
 
 using NtQuery = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
@@ -92,6 +96,7 @@ constexpr int kBoostMs = 450;      // a boost lasts this long (rounded up to who
 // poll at which the starved thread was first seen ready with the poll that boosts it, which names who had the processor meanwhile.
 struct CpuSnap {
     std::unordered_map<uint32_t, uint64_t> mine;              // host tid -> kernel + user time
+    std::unordered_map<uint32_t, uint64_t> runq;              // Linux: host tid -> cumulative runqueue delay (ms; UINT32_MAX unknown)
     std::unordered_map<uint64_t, uint64_t> procs;             // pid -> kernel + user time (other processes)
     std::unordered_map<uint64_t, std::wstring> names;         // pid -> image name
 };
@@ -205,9 +210,11 @@ void loop(Guard* g, int poll_ms, int need_polls) {
             off += p->next_entry_offset;
         }
         if (!mine) continue;
-        for (ULONG i = 0; i < nthreads; i++)
-            snap.mine[static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mine[i].unique_thread))] =
-                static_cast<uint64_t>(mine[i].kernel_time.QuadPart) + static_cast<uint64_t>(mine[i].user_time.QuadPart);
+        for (ULONG i = 0; i < nthreads; i++) {
+            const uint32_t tid = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mine[i].unique_thread));
+            snap.mine[tid] = static_cast<uint64_t>(mine[i].kernel_time.QuadPart) + static_cast<uint64_t>(mine[i].user_time.QuadPart);
+            snap.runq[tid] = mine[i].wait_time;
+        }
         hist.push_back(std::move(snap));
         while (hist.size() > static_cast<size_t>(need_polls)) hist.pop_front();
         std::unordered_map<uint32_t, const ThreadRec*> by_tid;
@@ -227,10 +234,8 @@ void loop(Guard* g, int poll_ms, int need_polls) {
             else s.ready_polls = ready ? 1 : 0;
 #else
             // Linux: a runnable thread is state R whether it is on a processor or only queued, and CFS is
-            // proportional rather than strict-priority - a thread in a low band still gets a slice of a busy
-            // processor, so its context-switch count keeps moving even while it starves. Its Ready-without-
-            // running state shows up as little CPU time over the kept window (checked below), not as a frozen
-            // switch count.
+            // proportional rather than strict-priority, so its context-switch count keeps moving even while it
+            // waits. schedstat's runqueue delay, checked below, is the measurement of that wait.
             if (ready) s.ready_polls++;
             else s.ready_polls = 0;
 #endif
@@ -238,17 +243,29 @@ void loop(Guard* g, int poll_ms, int need_polls) {
 #ifdef _WIN32
             const bool starved_now = s.ready_polls >= need_polls;
 #else
-            // The same "ready for (need - 1) polls without running" test on the CPU counters instead: ready at
-            // every poll of the window, and under a quarter of the window's wall time actually used. A thread
-            // that shares its processor fairly uses most of the window; the starved loader uses a few percent.
+            // A ready sample only says the thread was runnable at that instant. A presenting thread is runnable
+            // while it records a frame and asleep between frames, and a slow /proc walk can sample it on the same
+            // side of that cycle every time. Requiring untouched CPU time for the window then boosts a healthy
+            // thread and makes its yields spin. schedstat's runqueue delay is cumulative proof that the thread
+            // waited for a processor: require that it grew by the window's length. A kernel without schedstat
+            // reports UINT32_MAX, and the CPU-time test remains the fallback there.
             bool starved_now = s.ready_polls >= need_polls && hist.size() >= 2;
             if (starved_now) {
-                const auto fnd_f = hist.front().mine.find(t->host_tid);
-                const auto fnd_b = hist.back().mine.find(t->host_tid);
-                starved_now = fnd_f != hist.front().mine.end() && fnd_b != hist.back().mine.end() &&
-                              fnd_b->second >= fnd_f->second &&
-                              fnd_b->second - fnd_f->second <
-                                  static_cast<uint64_t>((hist.size() - 1) * poll_ms) * 10000ull / 4;
+                const auto fnd_q = hist.front().runq.find(t->host_tid);
+                const auto bnd_q = hist.back().runq.find(t->host_tid);
+                const bool have_runq = fnd_q != hist.front().runq.end() && bnd_q != hist.back().runq.end() &&
+                                       fnd_q->second != kRunDelayUnknown && bnd_q->second != kRunDelayUnknown;
+                if (have_runq) {
+                    const uint64_t need_delay = static_cast<uint64_t>((hist.size() - 1) * poll_ms);
+                    starved_now = bnd_q->second >= fnd_q->second && bnd_q->second - fnd_q->second >= need_delay;
+                } else {
+                    const auto fnd_f = hist.front().mine.find(t->host_tid);
+                    const auto fnd_b = hist.back().mine.find(t->host_tid);
+                    starved_now = fnd_f != hist.front().mine.end() && fnd_b != hist.back().mine.end() &&
+                                  fnd_b->second >= fnd_f->second &&
+                                  fnd_b->second - fnd_f->second <
+                                      static_cast<uint64_t>((hist.size() - 1) * poll_ms) * 10000ull / 4;
+                }
             }
 #endif
             HANDLE h = static_cast<HANDLE>(t->host_handle);

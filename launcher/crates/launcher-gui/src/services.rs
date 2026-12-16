@@ -25,7 +25,9 @@ use launcher_core::config::PlatformSettings;
 use launcher_core::game::GameKind;
 use launcher_core::proton_manager::UreqTransport;
 use launcher_core::proton_manager::{ProtonPaths, UpdateMode, XdgRoots};
-use launcher_core::setup::{find_native_python, SetupRequest, TranslationHook};
+use launcher_core::setup::{
+    bundled_managed_python, find_native_python, SetupRequest, TranslationHook,
+};
 use launcher_core::storage::StorageLayout;
 use launcher_core::voice::{
     fetch_and_install, VoiceDownloadConfig, VoiceManager, OFFICIAL_VOICE_URL,
@@ -398,8 +400,12 @@ impl GuiServices {
             .unwrap_or_else(|| {
                 launcher_core::setup::InstallLayout::resolve(&install_root).payload_root
             });
-        let configured_python = env::var_os("XC2_PYTHON").map(PathBuf::from);
-        let python = find_native_python(configured_python.as_deref(), true).unwrap_or_default();
+        let python = match env::var_os("XC2_PYTHON").filter(|value| !value.is_empty()) {
+            Some(value) => PathBuf::from(value),
+            None => bundled_managed_python()
+                .or_else(|| find_native_python(None, true))
+                .unwrap_or_default(),
+        };
         // The interpreter is unused by `ui_model`; the read-only UI never installs or patches.
         let unburger_paths = UnburgerPaths::new(&install_root, payload_root.clone());
         let unburger_manifest = unburger_paths.manifest.clone();

@@ -120,6 +120,22 @@ enum class NvnSource : uint8_t {
     SamplerPoolArray, // the sampler pool as an array indexed by sampler id (handle >> 20)
 };
 
+// Resolve the NVN storage-buffer slot from its shader stage and c[0] descriptor offset.
+inline int storage_slot_for(int nvn_stage, int c0_offset) {
+    int base = 0;
+    switch (nvn_stage) {
+        case 0: base = 0x110; break;      // vertex
+        case 1: base = 0x510; break;      // fragment
+        case 2: base = 0x410; break;      // geometry
+        case 3: base = 0x210; break;      // tessellation control
+        case 4: base = 0x310; break;      // tessellation evaluation
+        case 5: base = 0x310; break;      // compute
+        default: return 0;
+    }
+    if (c0_offset < base) return 0;
+    return (c0_offset - base) / 0x10;
+}
+
 struct NvnMeaning {
     NvnSource source = NvnSource::Unknown;
     int index = -1;      // the NVN binding n (uniform block, storage buffer, sampler, image)

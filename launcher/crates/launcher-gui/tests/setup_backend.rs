@@ -58,6 +58,11 @@ fn write_shared(root: &Path) {
         )
         .unwrap();
     }
+    std::fs::write(
+        root.join("build/exefs-patched/m3_state.json"),
+        br#"{"active":true}"#,
+    )
+    .unwrap();
     let spirv = root.join("shader_cache").join("spirv");
     std::fs::create_dir_all(&spirv).unwrap();
     std::fs::write(spirv.join("prefill.spv"), b"spirv").unwrap();

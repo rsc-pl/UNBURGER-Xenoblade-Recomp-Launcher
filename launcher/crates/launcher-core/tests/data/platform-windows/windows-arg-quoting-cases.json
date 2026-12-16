@@ -1,0 +1,21 @@
+{
+  "schema": "p32r2.windows-arg-quoting-cases/1",
+  "description": "CreateProcessW / CommandLineToArgvW-compatible argument quoting vectors for direct process spawn (no shell). Every case must round-trip through the reference parser and match the canonical always-quoted string.",
+  "cases": [
+    {"name": "empty", "args": [""], "expected": ["\"\""]},
+    {"name": "plain", "args": ["plain"], "expected": ["\"plain\""]},
+    {"name": "spaces", "args": ["two words"], "expected": ["\"two words\""]},
+    {"name": "embedded_quote", "args": ["quote\"inside"], "expected": ["\"quote\\\"inside\""]},
+    {"name": "trailing_backslash", "args": ["trailing slash \\"], "expected": ["\"trailing slash \\\\\""]},
+    {"name": "program_files_trailing_backslash", "args": ["C:\\Program Files\\Xenoblade 2\\"], "expected": ["\"C:\\Program Files\\Xenoblade 2\\\\\""]},
+    {"name": "double_trailing_backslash", "args": ["C:\\path with\\trailing\\\\"], "expected": ["\"C:\\path with\\trailing\\\\\\\\\""]},
+    {"name": "backslash_before_quote", "args": ["a\\\"b"], "expected": ["\"a\\\\\\\"b\""]},
+    {"name": "tab", "args": ["tab\there"], "expected": ["\"tab\there\""]},
+    {"name": "unicode_path", "args": ["日本語 パス\\ファイル.exe"], "expected": ["\"日本語 パス\\ファイル.exe\""]},
+    {"name": "cmd_metacharacters_without_shell", "args": ["a&b|c<d>e^f"], "expected": ["\"a&b|c<d>e^f\""]},
+    {"name": "percent_sign_not_expanded", "args": ["%TEMP%"], "expected": ["\"%TEMP%\""]},
+    {"name": "extended_prefix_literal", "args": ["\\\\?\\C:\\very\\long\\path"], "expected": ["\"\\\\?\\C:\\very\\long\\path\""]},
+    {"name": "newline", "args": ["line\nbreak"], "expected": ["\"line\nbreak\""]},
+    {"name": "multiple_args_mixed", "args": ["--exefs", "C:\\Games\\Xenoblade 2\\exefs\\", "α β", "trailing\\"], "expected": ["\"--exefs\"", "\"C:\\Games\\Xenoblade 2\\exefs\\\\\"", "\"α β\"", "\"trailing\\\\\""]}
+  ]
+}

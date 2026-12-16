@@ -929,6 +929,78 @@ mod tests {
     }
 
     #[test]
+    fn prep_mode_round_trips_through_the_nvn_section() {
+        let root = temp_root("prep-mode");
+        fs::create_dir_all(&root).unwrap();
+        let paths = SettingsPaths::from_install_root(&root);
+        // A missing file and a missing key both show the runtime default.
+        assert_eq!(
+            read_settings(&paths).value("settings.prep_mode"),
+            Some("balanced")
+        );
+        assert!(!paths.nxrt_ini.exists());
+
+        // The write appends the key to the existing [nvn] section and leaves its other keys alone.
+        fs::write(&paths.nxrt_ini, "[nvn]\ngpl_async = 1\n").unwrap();
+        let report =
+            write_settings(&paths, &[SettingEdit::new("settings.prep_mode", "smooth")]).unwrap();
+        assert_eq!(report.changed, vec!["settings.prep_mode".to_string()]);
+        let ini = Ini::parse(&fs::read_to_string(&paths.nxrt_ini).unwrap());
+        assert_eq!(ini.get("nvn", "prep_mode").as_deref(), Some("smooth"));
+        assert_eq!(ini.get("nvn", "gpl_async").as_deref(), Some("1"));
+        assert_eq!(
+            read_settings(&paths).value("settings.prep_mode"),
+            Some("smooth")
+        );
+
+        // A value the runtime does not know is shown as the default, matching prep_mode_from_string.
+        fs::write(&paths.nxrt_ini, "[nvn]\nprep_mode = something\n").unwrap();
+        assert_eq!(
+            read_settings(&paths).value("settings.prep_mode"),
+            Some("balanced")
+        );
+
+        // The writer applies the same normalisation, so a hand-typed unknown value becomes balanced
+        // instead of persisting a key the runtime would ignore.
+        let report =
+            write_settings(&paths, &[SettingEdit::new("settings.prep_mode", "fast")]).unwrap();
+        assert_eq!(report.changed, vec!["settings.prep_mode".to_string()]);
+        let ini = Ini::parse(&fs::read_to_string(&paths.nxrt_ini).unwrap());
+        assert_eq!(ini.get("nvn", "prep_mode").as_deref(), Some("balanced"));
+        assert_eq!(
+            read_settings(&paths).value("settings.prep_mode"),
+            Some("balanced")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prep_mode_is_stored_per_install_root() {
+        let first = temp_root("prep-mode-first");
+        let second = temp_root("prep-mode-second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let first_paths = SettingsPaths::from_install_root(&first);
+        let second_paths = SettingsPaths::from_install_root(&second);
+        write_settings(
+            &first_paths,
+            &[SettingEdit::new("settings.prep_mode", "smooth")],
+        )
+        .unwrap();
+        assert_eq!(
+            read_settings(&first_paths).value("settings.prep_mode"),
+            Some("smooth")
+        );
+        assert_eq!(
+            read_settings(&second_paths).value("settings.prep_mode"),
+            Some("balanced")
+        );
+        assert!(!second_paths.nxrt_ini.exists());
+        let _ = fs::remove_dir_all(&first);
+        let _ = fs::remove_dir_all(&second);
+    }
+
+    #[test]
     fn write_settings_preserves_unknown_lines_and_applies_known_values() {
         let root = temp_root("preserve");
         fs::create_dir_all(&root).unwrap();

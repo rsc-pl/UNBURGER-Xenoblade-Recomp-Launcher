@@ -268,6 +268,7 @@ fn options(install: &Path, resume: bool, translation: bool, harness: &Path) -> S
         bootstrap: BootstrapSource::None,
         bootstrap_expected_sha256: None,
         managed_venv: true,
+        managed_python_payload: None,
         tools_root: None,
         shader_harness: Some(harness.to_path_buf()),
         allow_proton_shader_fallback: false,

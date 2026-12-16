@@ -1,0 +1,127 @@
+{
+  "schema": "p32r2.windows-roots-cases/1",
+  "description": "Windows HostDirs mapping and explicit override cases. Expected paths use the Windows layout contract in INTERFACE-CONTRACTS.md section 2.",
+  "cases": [
+    {
+      "name": "normal_unicode_profile",
+      "env": {
+        "APPDATA": "C:\\Users\\Tëst\\AppData\\Roaming",
+        "LOCALAPPDATA": "C:\\Users\\Tëst\\AppData\\Local",
+        "USERPROFILE": "C:\\Users\\Tëst"
+      },
+      "known": {},
+      "overrides": {},
+      "expected": {
+        "home": "C:\\Users\\Tëst",
+        "launcher_config": "C:\\Users\\Tëst\\AppData\\Roaming\\xenoblade-launcher",
+        "launcher_data": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher",
+        "launcher_cache": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\cache",
+        "launcher_state": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher",
+        "launcher_logs": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\log",
+        "tools_root": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\tools",
+        "runtime_build_root": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\runtime-build",
+        "shader_harness_root": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\shader-harness",
+        "launcher_release_root": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\launcher-release"
+      },
+      "warnings": []
+    },
+    {
+      "name": "known_folder_fallback",
+      "env": {},
+      "known": {
+        "RoamingAppData": "C:\\Users\\Käse\\AppData\\Roaming",
+        "LocalAppData": "C:\\Users\\Käse\\AppData\\Local",
+        "Profile": "C:\\Users\\Käse"
+      },
+      "overrides": {},
+      "expected": {
+        "home": "C:\\Users\\Käse",
+        "launcher_config": "C:\\Users\\Käse\\AppData\\Roaming\\xenoblade-launcher",
+        "launcher_data": "C:\\Users\\Käse\\AppData\\Local\\xenoblade-launcher",
+        "launcher_cache": "C:\\Users\\Käse\\AppData\\Local\\xenoblade-launcher\\cache",
+        "launcher_state": "C:\\Users\\Käse\\AppData\\Local\\xenoblade-launcher",
+        "launcher_logs": "C:\\Users\\Käse\\AppData\\Local\\xenoblade-launcher\\log",
+        "tools_root": "C:\\Users\\Käse\\AppData\\Local\\xenoblade-launcher\\tools",
+        "runtime_build_root": "C:\\Users\\Käse\\AppData\\Local\\xenoblade-launcher\\runtime-build",
+        "shader_harness_root": "C:\\Users\\Käse\\AppData\\Local\\xenoblade-launcher\\shader-harness",
+        "launcher_release_root": "C:\\Users\\Käse\\AppData\\Local\\xenoblade-launcher\\launcher-release"
+      },
+      "warnings": []
+    },
+    {
+      "name": "absolute_overrides_win",
+      "env": {
+        "APPDATA": "C:\\Users\\Tëst\\AppData\\Roaming",
+        "LOCALAPPDATA": "C:\\Users\\Tëst\\AppData\\Local",
+        "USERPROFILE": "C:\\Users\\Tëst"
+      },
+      "known": {},
+      "overrides": {
+        "XC2_LAUNCHER_CONFIG_DIR": "D:\\Task Root\\cfg",
+        "XC2_LAUNCHER_DATA_DIR": "D:\\Task Root\\data",
+        "XC2_LAUNCHER_CACHE_DIR": "D:\\Task Root\\cache",
+        "XC2_LAUNCHER_STATE_DIR": "D:\\Task Root\\state"
+      },
+      "expected": {
+        "home": "C:\\Users\\Tëst",
+        "launcher_config": "D:\\Task Root\\cfg",
+        "launcher_data": "D:\\Task Root\\data",
+        "launcher_cache": "D:\\Task Root\\cache",
+        "launcher_state": "D:\\Task Root\\state",
+        "launcher_logs": "D:\\Task Root\\state\\log",
+        "tools_root": "D:\\Task Root\\data\\tools",
+        "runtime_build_root": "D:\\Task Root\\data\\runtime-build",
+        "shader_harness_root": "D:\\Task Root\\data\\shader-harness",
+        "launcher_release_root": "D:\\Task Root\\data\\launcher-release"
+      },
+      "warnings": []
+    },
+    {
+      "name": "relative_override_is_ignored",
+      "env": {
+        "APPDATA": "C:\\Users\\Tëst\\AppData\\Roaming",
+        "LOCALAPPDATA": "C:\\Users\\Tëst\\AppData\\Local",
+        "USERPROFILE": "C:\\Users\\Tëst"
+      },
+      "known": {},
+      "overrides": {
+        "XC2_LAUNCHER_CONFIG_DIR": "relative\\cfg",
+        "XC2_LAUNCHER_DATA_DIR": "..\\data"
+      },
+      "expected": {
+        "home": "C:\\Users\\Tëst",
+        "launcher_config": "C:\\Users\\Tëst\\AppData\\Roaming\\xenoblade-launcher",
+        "launcher_data": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher",
+        "launcher_cache": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\cache",
+        "launcher_state": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher",
+        "launcher_logs": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\log",
+        "tools_root": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\tools",
+        "runtime_build_root": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\runtime-build",
+        "shader_harness_root": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\shader-harness",
+        "launcher_release_root": "C:\\Users\\Tëst\\AppData\\Local\\xenoblade-launcher\\launcher-release"
+      },
+      "warnings": [
+        "ignored-relative:XC2_LAUNCHER_CONFIG_DIR",
+        "ignored-relative:XC2_LAUNCHER_DATA_DIR"
+      ]
+    },
+    {
+      "name": "missing_local_base_is_error",
+      "env": {
+        "APPDATA": "C:\\Users\\Tëst\\AppData\\Roaming"
+      },
+      "known": {},
+      "overrides": {},
+      "expected_error": "missing_local_base"
+    },
+    {
+      "name": "missing_config_base_is_error",
+      "env": {
+        "LOCALAPPDATA": "C:\\Users\\Tëst\\AppData\\Local"
+      },
+      "known": {},
+      "overrides": {},
+      "expected_error": "missing_config_base"
+    }
+  ]
+}

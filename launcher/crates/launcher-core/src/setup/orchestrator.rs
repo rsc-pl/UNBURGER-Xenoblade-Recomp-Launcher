@@ -38,12 +38,17 @@ use super::bootstrap::{
     BootstrapProgress, BootstrapSource, InstallLayout, PayloadIdentity, BOOTSTRAP_VERSION,
 };
 use super::cache::lift_is_reusable;
-use super::doctor::{evaluate_doctor, DoctorCheck, DoctorInputs, DoctorReport, MIN_FREE_BYTES};
+use super::doctor::{
+    evaluate_doctor, find_native_python, DoctorCheck, DoctorInputs, DoctorReport, MIN_FREE_BYTES,
+};
 use super::native_link::{
     base_script_path, link_command, prepare_adapter, probe_native_link, AdapterCommand,
     AdapterError, CommandOutput, CommandRunner, NativeLinkProbe, NativeLinuxSetup,
 };
-use super::venv::{ensure_venv, VenvOptions};
+use super::venv::{
+    ensure_venv, managed_payload_python_path, managed_payload_roots, VenvError, VenvLayout,
+    VenvOptions, VenvSource,
+};
 use super::{
     pipeline_steps, setup_log_path, setup_status_path, upstream_steps, CancelToken, GameInput,
     SetupEngine, SetupMode, SetupRequest, SetupStepSpec, UpstreamPythonSetup, BOOTSTRAP_STEP,
@@ -62,6 +67,18 @@ pub enum SetupFailure {
     DiskSpace,
     Interrupted,
     PythonMissing,
+    /// A native interpreter exists but its version, ABI, architecture or venv support is not usable.
+    PythonUnsupported,
+    /// Creating the managed virtual environment failed.
+    VenvCreateFailed,
+    /// Installing the pinned dependencies into the managed virtual environment failed.
+    VenvDependencyFailed,
+    /// The managed virtual environment was created but its imports failed.
+    VenvImportFailed,
+    /// A bundled Python payload directory exists but carries no manifest.
+    PythonPayloadMissing,
+    /// A bundled upstream or managed Python payload failed validation or is unusable.
+    PythonPayloadInvalid,
     UnsupportedHost,
     ConsentRequired,
     TranslationUnavailable,
@@ -97,6 +114,12 @@ impl SetupFailure {
             SetupFailure::DiskSpace => "DiskSpace",
             SetupFailure::Interrupted => "Interrupted",
             SetupFailure::PythonMissing => "PythonMissing",
+            SetupFailure::PythonUnsupported => "PythonUnsupported",
+            SetupFailure::VenvCreateFailed => "VenvCreateFailed",
+            SetupFailure::VenvDependencyFailed => "VenvDependencyFailed",
+            SetupFailure::VenvImportFailed => "VenvImportFailed",
+            SetupFailure::PythonPayloadMissing => "PythonPayloadMissing",
+            SetupFailure::PythonPayloadInvalid => "PythonPayloadInvalid",
             SetupFailure::UnsupportedHost => "UnsupportedHost",
             SetupFailure::ConsentRequired => "ConsentRequired",
             SetupFailure::TranslationUnavailable => "TranslationUnavailable",
@@ -489,6 +512,9 @@ pub struct SetupRunOptions {
     /// **package** payload. Production runs set this; hermetic tests disable it so `cargo test`
     /// never calls pip. Checkout mode ignores it and keeps the host interpreter.
     pub managed_venv: bool,
+    /// Explicit launcher-bundled managed Python payload root. `None` resolves the payload beside
+    /// the launcher resources (`<exe_dir>/../share/xenoblade-launcher/python-payload`).
+    pub managed_python_payload: Option<PathBuf>,
     /// Shared, versioned tools root. `None` derives it from XDG data.
     pub tools_root: Option<PathBuf>,
     /// Explicit native shader-harness override (an ELF). `None` uses the install/tools paths.
@@ -532,6 +558,7 @@ impl Default for SetupRunOptions {
             bootstrap: BootstrapSource::None,
             bootstrap_expected_sha256: None,
             managed_venv: true,
+            managed_python_payload: None,
             tools_root: None,
             shader_harness: None,
             allow_proton_shader_fallback: false,
@@ -548,6 +575,28 @@ impl Default for SetupRunOptions {
 /// `third_party/` in its own `sources` step, so it keeps the host interpreter.
 fn venv_for(mode: SetupMode, managed_venv: bool) -> bool {
     managed_venv && mode == SetupMode::Package
+}
+
+fn venv_failure(error: &VenvError) -> SetupFailure {
+    match error {
+        VenvError::InterpreterMissing(_) => SetupFailure::PythonMissing,
+        VenvError::NotNative { .. }
+        | VenvError::ProbeFailed { .. }
+        | VenvError::UnsupportedInterpreter { .. } => SetupFailure::PythonUnsupported,
+        VenvError::CreateFailed(_) | VenvError::MissingSitePackages(_) | VenvError::Io(_) => {
+            SetupFailure::VenvCreateFailed
+        }
+        VenvError::MissingGameConfig(_) => SetupFailure::InvalidLayout,
+        VenvError::PipFailed(_) => SetupFailure::VenvDependencyFailed,
+        VenvError::ValidationFailed(_) | VenvError::PayloadImportsFailed { .. } => {
+            SetupFailure::VenvImportFailed
+        }
+        VenvError::PayloadMissing(_) => SetupFailure::PythonPayloadMissing,
+        VenvError::PayloadInvalid { .. }
+        | VenvError::PayloadLicenseMissing(_)
+        | VenvError::PayloadGlibcTooNew { .. } => SetupFailure::PythonPayloadInvalid,
+        VenvError::ProvisioningDisabled => SetupFailure::ProcessFailed,
+    }
 }
 
 fn xdg_dir(env: &str, home_suffix: &[&str]) -> PathBuf {
@@ -822,6 +871,15 @@ fn staged_translation_payload_complete(install_root: &Path) -> bool {
     bdat && ips
 }
 
+/// True when the current enabled ExeFS code patches still match the applied patch set. A changed
+/// mod order, a disabled patch or a removed code patch makes the lift input different even though
+/// the old staging copy and its lift are still on disk. The comparison is read-only and uses the
+/// same scanner the Mods page reports.
+fn xb2_patch_set_current(install_root: &Path) -> bool {
+    let paths = crate::mods::ModsPaths::for_root_for(install_root, crate::game::GameKind::Xc2);
+    !crate::mods::rebuild_plan(&paths).needs_rebuild()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_artifact_complete(
     install_root: &Path,
@@ -883,8 +941,11 @@ fn step_artifact_complete(
                 crate::runtime::BuildTarget::LinuxGnu => {
                     // The native build script reads the installed payload from `<install>/app`;
                     // comparing against any other root would mark a correct manifest stale.
+                    // A changed enabled patch set reruns the lift even while the previous
+                    // staging copy and its fingerprints are still present.
                     lift_is_reusable(install_root)
                         && crate::setup::native_build::native_lift_current(install_root)
+                        && xb2_patch_set_current(install_root)
                 }
                 crate::runtime::BuildTarget::WindowsGnu => lift_is_reusable(install_root),
             },
@@ -933,17 +994,21 @@ fn step_artifact_complete(
                 match current_xb2_identity {
                     Some(state) => {
                         ngx_link_ready()
+                            && xb2_patch_set_current(install_root)
                             && crate::setup::native_build::native_link_reusable_with(
                                 install_root,
                                 state,
                             )
                     }
-                    None => crate::setup::native_build::native_link_reusable_with(
-                        install_root,
-                        &crate::setup::native_build::LinkIdentityState::Unavailable(
-                            "the caller did not recompute the XB2 link identity".into(),
-                        ),
-                    ),
+                    None => {
+                        xb2_patch_set_current(install_root)
+                            && crate::setup::native_build::native_link_reusable_with(
+                                install_root,
+                                &crate::setup::native_build::LinkIdentityState::Unavailable(
+                                    "the caller did not recompute the XB2 link identity".into(),
+                                ),
+                            )
+                    }
                 }
             }
             (crate::runtime::BuildTarget::LinuxGnu, crate::game::GameKind::Xc1) => {
@@ -2015,9 +2080,49 @@ impl SetupOrchestrator<'_> {
         inputs.host_is_linux = self.native.host_is_linux;
         inputs.build_target = options.build_target;
         inputs.game = options.game;
-        inputs.python =
-            (!request.python.as_os_str().is_empty()).then_some(request.python.as_path());
-        inputs.search_python = true;
+        let env_python = std::env::var_os("XC2_PYTHON")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let managed_payload_root = if venv_for(options.mode, options.managed_venv) {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf));
+            managed_payload_roots(
+                options.managed_python_payload.as_deref(),
+                exe_dir.as_deref(),
+            )
+            .into_iter()
+            .next()
+        } else {
+            None
+        };
+        let request_is_payload = managed_payload_root.as_ref().is_some_and(|root| {
+            let payload_python = managed_payload_python_path(root);
+            request.python == payload_python
+                || (fs::canonicalize(&payload_python).ok()
+                    == fs::canonicalize(&request.python).ok())
+        });
+        let configured_python = env_python.clone().or_else(|| {
+            (!request.python.as_os_str().is_empty() && !request_is_payload)
+                .then(|| request.python.clone())
+        });
+        let fallback_python: Option<PathBuf> =
+            if configured_python.is_none() && venv_for(options.mode, options.managed_venv) {
+                let payload_python = managed_payload_root
+                    .as_ref()
+                    .map(|root| managed_payload_python_path(root))
+                    .filter(|path| path.is_file() && super::native_link::is_elf(path));
+                payload_python.or_else(|| {
+                    let venv_python = VenvLayout::for_install(&request.install_root).python;
+                    (venv_python.is_file() && super::native_link::is_elf(&venv_python))
+                        .then_some(venv_python)
+                })
+            } else {
+                None
+            };
+        inputs.python = configured_python.as_deref();
+        inputs.search_python = configured_python.is_none();
+        inputs.fallback_python = fallback_python.as_deref();
         inputs.python_required = true;
         inputs.zig = self.native.zig.as_deref();
         inputs.search_zig = self.native.search_path;
@@ -2060,57 +2165,68 @@ impl SetupOrchestrator<'_> {
                 log_path: setup_log_path(&request.install_root),
             });
         }
-        let host_python = match report.python.clone() {
-            Some(path) => path,
-            None => {
-                return Err(SetupError {
-                    step: "doctor",
-                    reason: SetupFailure::PythonMissing,
-                    detail: "no native Python was resolved after the doctor passed".into(),
-                    log_path: setup_log_path(&request.install_root),
-                })
-            }
-        };
+        let selected_host_python = configured_python
+            .clone()
+            .or_else(|| find_native_python(None, true));
         let python = if venv_for(options.mode, options.managed_venv) {
             if cancel.is_cancelled() {
                 return Err(interrupted(
                     "doctor",
                     &request.install_root,
-                    "cancelled before the managed Python venv",
+                    "cancelled before the managed Python environment",
                 ));
             }
+            let explicit_python = env_python.is_some();
             let venv = ensure_venv(
                 self.runner,
                 &VenvOptions {
                     install_root: &request.install_root,
                     payload_root: &request.payload_root,
-                    host_python: &host_python,
+                    host_python: selected_host_python.as_deref(),
                     allow_provision: true,
+                    alternatives: None,
+                    allow_alternatives: !explicit_python,
+                    use_payload: !explicit_python,
+                    managed_payload: managed_payload_root.as_deref(),
+                    managed_payload_digest: None,
+                    explicit_override: explicit_python,
                 },
                 cancel,
                 log,
             )
             .map_err(|error| SetupError {
                 step: "doctor",
-                reason: SetupFailure::PythonMissing,
+                reason: venv_failure(&error),
                 detail: error.to_string(),
                 log_path: setup_log_path(&request.install_root),
             })?;
-            let detail = if venv.reused {
-                format!(
+            let detail = match (venv.source, venv.reused) {
+                (VenvSource::Payload, _) => format!(
+                    "using the verified upstream payload Python at {} (CPython {}; capstone/lz4/zstandard/nxrecomp importable; offline, no venv or pip)",
+                    venv.layout.python.display(),
+                    venv.python_version
+                ),
+                (VenvSource::ManagedPayload, _) => format!(
+                    "using the verified managed Python payload at {} (CPython {}; capstone/lz4/zstandard/nxrecomp importable; offline, no venv or pip)",
+                    venv.layout.python.display(),
+                    venv.python_version
+                ),
+                (VenvSource::Venv, true) => format!(
                     "reusing the managed venv at {} (capstone/lz4/zstandard/nxrecomp importable)",
                     venv.layout.python.display()
-                )
-            } else {
-                format!(
-                    "provisioned the managed venv at {} with capstone, lz4 and zstandard (nxrecomp from the payload)",
-                    venv.layout.python.display()
-                )
+                ),
+                (VenvSource::Venv, false) => format!(
+                    "provisioned the managed venv at {} with CPython {} from {} and the pinned packages {} (nxrecomp from the payload)",
+                    venv.layout.python.display(),
+                    venv.python_version,
+                    venv.host_python.display(),
+                    venv.packages.join(", ")
+                ),
             };
-            let _ = writeln!(log, "doctor [ok] Managed Python venv: {detail}");
+            let _ = writeln!(log, "doctor [ok] Managed Python environment: {detail}");
             report.checks.push(DoctorCheck {
                 id: "python-venv",
-                title: "Managed Python venv",
+                title: "Managed Python environment",
                 ok: true,
                 warning: false,
                 detail,
@@ -2118,7 +2234,17 @@ impl SetupOrchestrator<'_> {
             report.python = Some(venv.layout.python.clone());
             venv.layout.python
         } else {
-            host_python
+            match report.python.clone() {
+                Some(path) => path,
+                None => {
+                    return Err(SetupError {
+                        step: "doctor",
+                        reason: SetupFailure::PythonMissing,
+                        detail: "no native Python was resolved after the doctor passed".into(),
+                        log_path: setup_log_path(&request.install_root),
+                    })
+                }
+            }
         };
 
         // One toolchain status surface, shared by the doctor report, the GUI and the
@@ -2671,13 +2797,31 @@ impl SetupOrchestrator<'_> {
             )
         })?;
         let command = if xb3 {
-            crate::setup::xb3::xb3_native_build_command(&script, &request.install_root)
+            crate::setup::xb3::xb3_native_build_command(
+                &script,
+                &request.install_root,
+                request.jobs,
+            )
+            .map_err(|detail| fail(SetupFailure::NativeBuild, detail))?
         } else if xb1 {
-            crate::setup::xb1::xb1_native_build_command(&script, &request.install_root)
+            crate::setup::xb1::xb1_native_build_command(
+                &script,
+                &request.install_root,
+                request.jobs,
+            )
         } else if xcx {
-            crate::setup::xcx::xcx_native_build_command(&script, &request.install_root)
+            crate::setup::xcx::xcx_native_build_command(
+                &script,
+                &request.install_root,
+                request.jobs,
+            )
         } else {
-            crate::setup::native_build::native_build_command(&script, &request.install_root)
+            crate::setup::native_build::native_build_command(
+                &script,
+                &request.install_root,
+                request.jobs,
+            )
+            .map_err(|detail| fail(SetupFailure::NativeBuild, detail))?
         };
         let output = self.run_command("link", &command, cancel, log, tracker)?;
         if output.status != 0 {
@@ -5285,6 +5429,19 @@ impl SetupOrchestrator<'_> {
                 });
             }
         }
+        // The upstream patcher returns the vanilla ExeFS early when `mods/` does not exist, which
+        // would leave a staging copy and its active state from an earlier install in place. Give
+        // it the player's (possibly empty) mods root so its own cleanup runs: with no enabled
+        // patch it removes `build/exefs-patched` and the lift records the original modules.
+        if id == "lift" && options.game == crate::game::GameKind::Xc2 {
+            let mods = request.install_root.join("mods");
+            fs::create_dir_all(&mods).map_err(|error| SetupError {
+                step: "lift",
+                reason: SetupFailure::Io,
+                detail: format!("could not create {}: {error}", mods.display()),
+                log_path: setup_log_path(&request.install_root),
+            })?;
+        }
         let skip = skip_list(id, options.mode);
         let mut step_request = request.clone();
         if jobs > 0 {
@@ -5378,6 +5535,17 @@ impl SetupOrchestrator<'_> {
                 })?;
             }
         }
+        let xb2_provenance_modules = if id == "lift"
+            && options.game == crate::game::GameKind::Xc2
+            && options.build_target == crate::runtime::BuildTarget::LinuxGnu
+        {
+            Some(crate::game::GameKind::Xc2.profile().modules)
+        } else {
+            None
+        };
+        let xb2_provenance_before = xb2_provenance_modules.and_then(|modules| {
+            crate::setup::provenance::snapshot_lift_tree(&request.install_root, modules)
+        });
         let output = self.invoke_upstream(
             id,
             &step_request,
@@ -5401,6 +5569,27 @@ impl SetupOrchestrator<'_> {
                 reason,
                 "the upstream step failed; the setup log has the exact child output",
             ));
+        }
+        if let Some(modules) = xb2_provenance_modules {
+            match crate::setup::provenance::record_xb2_lift_provenance(
+                &request.install_root,
+                xb2_provenance_before.as_ref(),
+                modules,
+            ) {
+                Ok(true) => {
+                    let _ = writeln!(
+                        log,
+                        "provenance: recorded generated-source provenance after the upstream XB2 lift"
+                    );
+                }
+                Ok(false) => {}
+                Err(detail) => {
+                    let _ = writeln!(
+                        log,
+                        "warning: could not record XB2 lift provenance: {detail}"
+                    );
+                }
+            }
         }
         match id {
             "ingest" if !ingest_complete(&request.install_root, options.game) => Err(SetupError {
@@ -6447,6 +6636,78 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             managed_venv: false,
             ..SetupRunOptions::default()
         }
+    }
+
+    #[test]
+    fn venv_errors_map_to_distinct_setup_failure_classes() {
+        assert_eq!(
+            venv_failure(&VenvError::NotNative {
+                path: PathBuf::from("/missing/python3")
+            }),
+            SetupFailure::PythonUnsupported
+        );
+        assert_eq!(
+            venv_failure(&VenvError::UnsupportedInterpreter {
+                path: PathBuf::from("/usr/bin/python3.15"),
+                version: "3.15".into(),
+                reason: "no validated wheel".into(),
+            }),
+            SetupFailure::PythonUnsupported
+        );
+        assert_eq!(
+            venv_failure(&VenvError::CreateFailed("venv exited 1".into())),
+            SetupFailure::VenvCreateFailed
+        );
+        assert_eq!(
+            venv_failure(&VenvError::PipFailed("pip exited 1".into())),
+            SetupFailure::VenvDependencyFailed
+        );
+        assert_eq!(
+            venv_failure(&VenvError::ValidationFailed("import failed".into())),
+            SetupFailure::VenvImportFailed
+        );
+        assert_eq!(
+            venv_failure(&VenvError::ProvisioningDisabled),
+            SetupFailure::ProcessFailed
+        );
+        assert_eq!(
+            venv_failure(&VenvError::InterpreterMissing("no interpreter".into())),
+            SetupFailure::PythonMissing
+        );
+        assert_eq!(
+            venv_failure(&VenvError::PayloadMissing(PathBuf::from(
+                "/opt/share/xenoblade-launcher/python-payload/manifest.json"
+            ))),
+            SetupFailure::PythonPayloadMissing
+        );
+        assert_eq!(
+            venv_failure(&VenvError::PayloadInvalid {
+                path: PathBuf::from("/opt/app/tools/python/bin/python3"),
+                reason: "wrong arch".into(),
+            }),
+            SetupFailure::PythonPayloadInvalid
+        );
+        assert_eq!(
+            venv_failure(&VenvError::PayloadLicenseMissing(PathBuf::from(
+                "/opt/app/tools/python/LICENSE.txt"
+            ))),
+            SetupFailure::PythonPayloadInvalid
+        );
+        assert_eq!(
+            venv_failure(&VenvError::PayloadGlibcTooNew {
+                path: PathBuf::from("/opt/app/tools/python/bin/python3"),
+                required: "2.39".into(),
+                ceiling: "2.35",
+            }),
+            SetupFailure::PythonPayloadInvalid
+        );
+        assert_eq!(
+            venv_failure(&VenvError::PayloadImportsFailed {
+                path: PathBuf::from("/opt/app/tools/python/bin/python3"),
+                detail: "import failed".into(),
+            }),
+            SetupFailure::VenvImportFailed
+        );
     }
 
     #[test]
@@ -8030,6 +8291,34 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
     }
 
     #[test]
+    fn a_stale_applied_patch_set_forces_the_lift_and_a_verified_original_link_clears_it() {
+        let root = TempDir::new("patch-set-current");
+        let install = &root.0;
+        fs::create_dir_all(install.join("exefs")).unwrap();
+        for module in crate::setup::native_artifacts::MODULES {
+            fs::write(install.join("exefs").join(module), b"NSO0-original").unwrap();
+            let lifted = install.join("build/lift").join(module);
+            fs::create_dir_all(&lifted).unwrap();
+            fs::write(lifted.join(format!("module_{module}.cpp")), b"// lifted\n").unwrap();
+        }
+        fs::write(
+            install.join("build/m3_applied.json"),
+            r#"{"active":true,"modules":{"main":"unburger","sdk":"unburger"},"applied":[],"unmatched":[]}"#,
+        )
+        .unwrap();
+        assert!(
+            !xb2_patch_set_current(install),
+            "a patched applied set with no enabled code patch must rerun the lift"
+        );
+
+        crate::setup::finalize::finalize_link_state_with(install, true).unwrap();
+        assert!(
+            xb2_patch_set_current(install),
+            "a verified Original link reconciles the applied set"
+        );
+    }
+
+    #[test]
     fn link_without_a_reusable_lift_fails_before_the_runner() {
         let (root, engine, hook, runner) = full_fixture("link-no-lift");
         fs::remove_dir_all(root.0.join("build").join("lift")).unwrap();
@@ -8054,6 +8343,116 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         assert_eq!(error.reason, SetupFailure::IncompleteLift);
         assert!(error.detail.contains("before linking"), "{}", error.detail);
         assert!(runner.calls().is_empty(), "the adapter must not start");
+    }
+
+    #[test]
+    fn a_fresh_original_install_links_natively_without_patched_staging() {
+        // The published issue #4 shape: package mode, Original selected, every NSO module lifted,
+        // no `mods/` and no `build/exefs-patched`. The native link must consume `exefs/`.
+        let root = TempDir::new("original-native-link");
+        let install = &root.0;
+        payload(install);
+        let dump = install.join("dump");
+        fs::create_dir_all(dump.join("exefs")).unwrap();
+        fs::create_dir_all(dump.join("romfs")).unwrap();
+        let mut nso = vec![0u8; 0x60];
+        nso[..4].copy_from_slice(b"NSO0");
+        fs::write(dump.join("exefs").join("main"), nso).unwrap();
+        fs::create_dir_all(install.join("exefs")).unwrap();
+        for module in crate::setup::native_artifacts::MODULES {
+            fs::write(
+                install.join("exefs").join(module),
+                format!("original-{module}").as_bytes(),
+            )
+            .unwrap();
+            let lifted = install.join("build").join("lift").join(module);
+            fs::create_dir_all(&lifted).unwrap();
+            fs::write(lifted.join(format!("module_{module}.cpp")), b"// lifted\n").unwrap();
+        }
+        fs::create_dir_all(install.join("romfs")).unwrap();
+        fs::write(install.join("romfs/bf2.ard"), b"ard-fixture").unwrap();
+        let lift = crate::setup::native_build::native_lift(install).unwrap();
+        fs::create_dir_all(install.join("build")).unwrap();
+        fs::write(
+            install.join("build/install-manifest.json"),
+            serde_json::to_string(&serde_json::json!({"version": 1, "lift": lift})).unwrap(),
+        )
+        .unwrap();
+
+        let runtime_native = install.join("runtime-native");
+        let write = |path: PathBuf, bytes: &[u8]| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        write(
+            runtime_native.join("recomp/include/nxrecomp/ctx.h"),
+            b"#define NXRECOMP_ABI_VERSION 3\n",
+        );
+        write(
+            runtime_native.join("include/nxrt/abi.h"),
+            b"constexpr uint32_t kAbiVersion = 3;\n",
+        );
+        let upstream = runtime_native.join("vendor/xc2");
+        write(upstream.join("src/xc2_stub.cpp"), b"// stub\n");
+        write(upstream.join("src/xc2_modules.h"), b"// modules\n");
+        let script = runtime_native.join("targets/xc2ns2/native/build_native_boot.sh");
+        write(script.clone(), b"#!/bin/sh\nexit 0\n");
+
+        let exe = install.join("xc2_boot");
+        let exe_for_runner = exe.clone();
+        let install_for_runner = install.clone();
+        let runner = FakeRunner::new(move |command| {
+            let exefs = command
+                .env
+                .iter()
+                .find(|(key, _)| key == "XC2_EXEFS")
+                .map(|(_, value)| PathBuf::from(value))
+                .expect("the native build names its ExeFS input");
+            assert_eq!(exefs, install_for_runner.join("exefs"));
+            assert_eq!(command.cwd, install_for_runner);
+            assert!(!install_for_runner.join("build/exefs-patched").exists());
+            native_elf_with_build_id(&exe_for_runner, b"original");
+            Ok(CommandOutput {
+                status: 0,
+                stdout: "native compile 1/109\nnative compile 109/109\n".into(),
+                stderr: String::new(),
+            })
+        });
+        let orch = SetupOrchestrator {
+            runner: &runner,
+            native: NativeLinuxSetup::with_zig(install.join("zig")),
+            translation: None,
+            observer: None,
+            bootstrap_http: None,
+        };
+        let mut opts = options(false);
+        opts.build_target = crate::runtime::BuildTarget::LinuxGnu;
+        opts.native_build_script = Some(script);
+        opts.native_runtime_root = Some(runtime_native);
+        opts.native_upstream_root = Some(upstream);
+        let mut log = Vec::new();
+        let mut tracker = ProgressTracker::default();
+        let detail = orch
+            .run_native_elf_link(
+                &request(install),
+                &opts,
+                &CancelToken::new(),
+                &mut log,
+                &mut tracker,
+            )
+            .expect("a fresh Original install links without a staging copy");
+        assert!(detail.contains("native ELF link completed"), "{detail}");
+        assert!(crate::setup::native_build::native_ready(install));
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &fs::read(install.join("build/native/install-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest["lift"],
+            serde_json::to_value(&lift).expect("lift serializes")
+        );
+        assert!(!install.join("build/exefs-patched").exists());
+        assert!(!install.join("mods").exists());
     }
 
     #[test]
@@ -8555,6 +8954,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             fs::create_dir_all(&lift).unwrap();
             fs::write(lift.join(format!("module_{module}.cpp")), b"// lifted").unwrap();
         }
+        fs::write(exefs.join("m3_state.json"), br#"{"active":true}"#).unwrap();
         let write_lift = || {
             fs::write(
                 root.0.join("build/install-manifest.json"),
@@ -8632,6 +9032,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             )
             .unwrap();
         }
+        fs::write(exefs.join("m3_state.json"), br#"{"active":true}"#).unwrap();
         let lift = crate::setup::native_artifacts::lift_inputs_hash(&app, &exefs, &sites);
         let boot = root.0.join("xc3_boot");
         fs::write(
@@ -8640,6 +9041,12 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 "version": 1,
                 "link": "0123456789abcdef",
                 "lift": lift,
+                "compiler": {
+                    "identity": crate::setup::native_build::native_compiler_identity_from_env()
+                        .get("identity")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default(),
+                },
                 "artifact": {
                     "size": fs::metadata(&boot).unwrap().len(),
                     "sha256": crate::setup::native_artifacts::sha256_of_file(&boot),
@@ -8722,11 +9129,17 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             )
             .unwrap();
         }
+        fs::write(exefs.join("m3_state.json"), br#"{"active":true}"#).unwrap();
         let lift = crate::setup::native_artifacts::lift_inputs_hash(&app, &exefs, &sites);
         let closure = "closure-of-the-current-runtime";
         let identity = crate::setup::xb3::Xb3LinkIdentity {
             stub: "stub-of-the-current-headers".to_string(),
             closure: closure.to_string(),
+            compiler: crate::setup::native_build::native_compiler_identity_from_env()
+                .get("identity")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
         };
         let mut stale_stub = identity.clone();
         stale_stub.stub = "stub-before-play-defaults-revision".to_string();
@@ -8740,6 +9153,7 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 "lift": lift,
                 "stub": identity.stub,
                 "closure": closure,
+                "compiler": {"identity": identity.compiler},
                 "artifact": {
                     "size": fs::metadata(root.0.join("xc3_boot")).unwrap().len(),
                     "sha256": crate::setup::native_artifacts::sha256_of_file(

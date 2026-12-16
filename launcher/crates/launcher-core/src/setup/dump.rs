@@ -309,6 +309,22 @@ fn has_romfs(addon: &Path) -> bool {
     false
 }
 
+/// Folders that can hold the add-on titles for a scanned dump path. A selected extraction root
+/// keeps `dlc/` beside `base/`; a caller that selected the `base/` folder directly still resolves
+/// the sibling `dlc/` instead of losing the add-on content.
+fn dlc_search_dirs(path: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![path.join("dlc")];
+    if path.file_name().and_then(|name| name.to_str()) == Some("base") {
+        if let Some(parent) = path.parent() {
+            let sibling = parent.join("dlc");
+            if !dirs.contains(&sibling) {
+                dirs.push(sibling);
+            }
+        }
+    }
+    dirs
+}
+
 fn scan_dlc(dlc: &Path) -> Vec<String> {
     let mut out: Vec<String> = fs::read_dir(dlc)
         .map(|entries| {
@@ -468,10 +484,15 @@ fn scan_inner(
         .iter()
         .find(|candidate| candidate.ok)
         .cloned();
-    report.dlc = scan_dlc(&path.join("dlc"));
-    if !report.dlc.is_empty() {
-        report.dlc_dir = Some(path.join("dlc"));
-    } else {
+    for dir in dlc_search_dirs(path) {
+        let found = scan_dlc(&dir);
+        if !found.is_empty() {
+            report.dlc = found;
+            report.dlc_dir = Some(dir);
+            break;
+        }
+    }
+    if report.dlc.is_empty() {
         let root_dlc = scan_dlc(path);
         if !root_dlc.is_empty() {
             report.dlc = root_dlc;
@@ -1659,7 +1680,7 @@ fn extract_nup_with_layout_for(
                 let id = format!("{:016X}", nup.packages[index].title_id);
                 let relative = PathBuf::from("dlc").join(&id).join("romfs");
                 let target = staging.join(&relative);
-                if std::os::unix::fs::symlink(&relative, &link).is_err() {
+                if crate::platform::fs::link_relative_dir(&relative, &link).is_err() {
                     copy_tree(&target, &link, cancel)?;
                 }
             }
@@ -1837,6 +1858,20 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_base_folder_keeps_the_sibling_addons_visible() {
+        let root = temp("base-sibling-dlc");
+        let dump = root.join("nup_dump");
+        write_dump(&dump.join("base"), TARGET_MAIN_BUILD_ID_40);
+        fs::write(dump.join("base/romfs/bf2.ard"), b"archive").unwrap();
+        fs::create_dir_all(dump.join("dlc/04007EF01F8AF001/romfs")).unwrap();
+        let report = scan_for_game(&dump.join("base"), GameKind::Xc2);
+        assert!(report.usable(), "{:?}", report.errors);
+        assert_eq!(report.dlc, vec!["04007EF01F8AF001".to_string()]);
+        assert_eq!(report.dlc_dir.as_deref(), Some(dump.join("dlc").as_path()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn save_dump_path_merges_launcher_json() {
         let root = temp("save-dump");
         fs::write(
@@ -1929,6 +1964,22 @@ mod tests {
         // second call is a no-op reuse (no deletion error)
         assert_eq!(extract_nup(&nup, &out, &|| false).unwrap(), out);
         assert_eq!(fs::read(out.join("base/exefs/main")).unwrap(), b"NSO0");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_reused_extraction_keeps_the_existing_addon_tree() {
+        let root = temp("nup-dlc-reuse");
+        let nup = synthetic_nup(&root, b"NSO0");
+        let out = root.join("nup_dump");
+        extract_nup(&nup, &out, &|| false).unwrap();
+        let addon = out.join("dlc/0100E95004038000/romfs");
+        fs::create_dir_all(&addon).unwrap();
+        fs::write(addon.join("bf2.ard"), b"addon").unwrap();
+        let marker = fs::read_to_string(out.join(".nup_done")).unwrap();
+        assert_eq!(extract_nup(&nup, &out, &|| false).unwrap(), out);
+        assert_eq!(fs::read_to_string(out.join(".nup_done")).unwrap(), marker);
+        assert_eq!(fs::read(addon.join("bf2.ard")).unwrap(), b"addon");
         let _ = fs::remove_dir_all(root);
     }
 

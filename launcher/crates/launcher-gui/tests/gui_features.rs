@@ -107,6 +107,48 @@ fn every_page_maps_to_an_upstream_shell_section() {
 }
 
 #[test]
+fn graphics_settings_include_background_preparation_mode() {
+    let ids = launcher_gui::model::graphics_setting_ids();
+    assert!(ids.contains(&"settings.prep_mode"));
+    for id in ids {
+        assert!(
+            launcher_gui::model::setting_def(id).is_some(),
+            "Graphics lists a setting without a definition: {id}"
+        );
+    }
+    let def = launcher_gui::model::setting_def("settings.prep_mode").unwrap();
+    assert_eq!(def.section, "nvn");
+    assert_eq!(def.key, "prep_mode");
+    assert_eq!(def.default, "balanced");
+    assert!(def.options() == ["balanced", "smooth"]);
+    assert!(def.restart_required);
+    assert_eq!(def.restart_scope, Some("game"));
+
+    // The display labels map back to the values the writer persists.
+    let options = vec!["balanced".to_string(), "smooth".to_string()];
+    assert_eq!(
+        launcher_gui::model::selected_option_value(
+            "settings.prep_mode",
+            &options,
+            "Balanced (existing behavior, default)"
+        ),
+        "balanced"
+    );
+    assert_eq!(
+        launcher_gui::model::selected_option_value(
+            "settings.prep_mode",
+            &options,
+            "Smooth (gameplay responsiveness over speculative prep)"
+        ),
+        "smooth"
+    );
+    assert_eq!(
+        launcher_gui::model::selected_option_value("settings.fps", &["60".to_string()], "60"),
+        "60"
+    );
+}
+
+#[test]
 fn a_dropped_mod_zip_is_imported_through_the_core_service() {
     let root = temp("drop");
     let mut app = app(&root);

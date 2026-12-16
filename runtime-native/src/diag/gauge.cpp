@@ -21,7 +21,11 @@
 
 #include "nxrt/config.h"
 #include "nxrt/diag.h"
+#include "nxrt/kernel.h"
 #include "nxrt/log.h"
+#include "nxrt/module.h"
+#include "nxrt/render_stats.h"
+#include "nxrt/svc.h"
 
 namespace nxrt {
 namespace {
@@ -52,7 +56,7 @@ double qpc_freq() {
 }
 
 // ---- hitch log -------------------------------------------------------------------------------------------------------------
-constexpr size_t kMaxSources = 32;
+constexpr size_t kMaxSources = 64;
 struct Source {
     const char* label = nullptr;
     uint64_t (*counter)() = nullptr;     // cumulative; shown as growth during the frame
@@ -74,6 +78,22 @@ std::atomic<uint64_t> g_game_gap_max{0};          // longest gap between two gam
 thread_local bool t_render_thread = false;
 thread_local bool t_game_present_thread = false;  // this thread has called hitch_note_game_present
 
+// Bounded ring of the presenting thread's slow system calls: one fixed slot per call, appended only for calls
+// that reached the caller's threshold, scanned only when a frame over the hitch threshold is logged. No allocation.
+struct GuestWaitRecord {
+    uint64_t start_ticks = 0, end_ticks = 0, duration_ns = 0, req_ns = 0;
+    uint64_t caller = 0, caller2 = 0;
+    uint32_t svc = 0;
+    char thread[32] = {};
+    char target[112] = {};
+    kernel::WaitCause cause;
+    bool has_cause = false;
+};
+constexpr size_t kGuestWaitRing = 128;
+GuestWaitRecord g_guest_waits[kGuestWaitRing];
+size_t g_guest_wait_next = 0;
+std::mutex g_guest_wait_mu;
+
 struct HitchEvent {
     double ms = 0;
     uint64_t frame = 0;
@@ -81,6 +101,8 @@ struct HitchEvent {
     int64_t val[kMaxSources] = {};
     uint64_t phase[kHpCount] = {};                // ticks of each phase inside the frame
     uint64_t game_gap = 0;                        // ticks: longest gap between the game's present calls
+    GuestWaitRecord wait;
+    bool has_wait = false;                        // a slow guest system call overlapped this frame
 };
 std::mutex g_ev_mu;                               // taken by the presenting thread only for a frame over the limit
 std::vector<HitchEvent> g_pending;
@@ -103,6 +125,16 @@ void hitch_on_frame(uint64_t t, uint64_t prev_t, uint64_t n) {
         for (size_t i = 0; i < ns; i++) ev.val[i] = g_src[i].counter ? (int64_t)(cur[i] - g_prev_val[i]) : (int64_t)cur[i];
         for (int i = 0; i < kHpCount; i++) ev.phase[i] = curp[i] - g_prev_phase[i];
         ev.game_gap = gap;
+        {
+            std::lock_guard<std::mutex> lk(g_guest_wait_mu);
+            for (const GuestWaitRecord& w : g_guest_waits) {
+                if (!w.duration_ns || !nvn::wait_overlaps_frame(w.start_ticks, w.end_ticks, prev_t, t)) continue;
+                if (!ev.has_wait || w.duration_ns > ev.wait.duration_ns) {
+                    ev.wait = w;
+                    ev.has_wait = true;
+                }
+            }
+        }
         std::lock_guard<std::mutex> lk(g_ev_mu);
         if (g_pending.size() < 256) g_pending.push_back(ev);
     }
@@ -131,6 +163,148 @@ FrameStats stats_of(std::vector<double>& dt) {
     st.worst_ms = dt.back();
     for (double d : dt) if (d > 2.0 * st.median_ms) st.over2x++;
     return st;
+}
+
+std::string short_site(uint64_t addr) {
+    if (!addr) return "-";
+    std::string s = module_describe(addr);
+    const size_t sp = s.find(' ');
+    if (sp != std::string::npos) s.resize(sp);
+    return s;
+}
+
+std::string who_text(const char* name, uint64_t id) {
+    return std::string(name && name[0] ? name : "?") + "#" + std::to_string(static_cast<unsigned long long>(id));
+}
+
+std::string ms_text(uint64_t ns) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.2f", static_cast<double>(ns) / 1e6);
+    return b;
+}
+
+std::string format_producer(const char* tag, const kernel::ProducerCause& p) {
+    if (!p.valid) return {};
+    std::string s = std::string("prod(") + tag + ") wall " + ms_text(p.wall_ns) + " cpu " + ms_text(p.cpu_ns) + " blk " + ms_text(p.blocked_ns);
+    std::string svc = "svc " + ms_text(p.svc_ns);
+    std::string parts;
+    auto add = [&](const char* name, uint64_t ns) {
+        if (!ns) return;
+        if (!parts.empty()) parts += ", ";
+        parts += name;
+        parts += ' ';
+        parts += ms_text(ns);
+    };
+    add("ipc", p.svc_ipc_ns);
+    if (p.svc_wait_ns) {
+        if (!parts.empty()) parts += ", ";
+        parts += "wait " + ms_text(p.svc_wait_ns);
+        std::string kinds;
+        auto addk = [&](const char* name, uint64_t ns) {
+            if (!ns) return;
+            if (!kinds.empty()) kinds += ", ";
+            kinds += name;
+            kinds += ' ';
+            kinds += ms_text(ns);
+        };
+        addk("slp", p.svc_sleep_ns);
+        addk("syn", p.svc_sync_ns);
+        addk("lck", p.svc_lock_ns);
+        addk("cv", p.svc_cv_ns);
+        addk("adr", p.svc_addr_ns);
+        if (!kinds.empty()) parts += " (" + kinds + ")";
+    }
+    add("oth", p.svc_other_ns);
+    if (!parts.empty()) svc += " [" + parts + "]";
+    s += "; " + svc;
+    if (p.max_svc_ns >= 500000ull) {
+        s += "; max " + std::string(svc_name(p.max_svc)) + " " + ms_text(p.max_svc_ns) + "@" + short_site(p.max_svc_lr);
+        if (p.max_svc_lr2) s += "<-" + short_site(p.max_svc_lr2);
+    }
+    if (p.wait_ns) {
+        s += "; wait " + std::string(svc_name(p.wait_svc)) + " " + ms_text(p.wait_ns) + "@" + short_site(p.wait_lr);
+        if (p.wait_lr2) s += "<-" + short_site(p.wait_lr2);
+        if (p.wait_kind) {
+            if (p.wait_peer[0] || p.wait_peer_lr) {
+                s += " <- " + who_text(p.wait_peer, p.wait_peer_id) + "@" + short_site(p.wait_peer_lr);
+            }
+            if (p.wait_kind == 4) {
+                s += "; sync handles " + std::to_string(p.wait_sync_handles) + " object " + std::to_string(static_cast<int>(p.wait_sync_object)) +
+                     " result " + std::to_string(p.wait_sync_result) + " index " + std::to_string(p.wait_sync_index);
+                if (p.wait_sync_timeout_ns > 0)
+                    s += " timeout " + ms_text(static_cast<uint64_t>(p.wait_sync_timeout_ns)) + " overshoot " + ms_text(p.wait_sync_overshoot_ns);
+            }
+        }
+    }
+    if (p.host_waits) {
+        s += "; host " + ms_text(p.host_wait_ns) + " (" + std::to_string(p.host_waits) + " waits, max " + ms_text(p.host_max_ns) + "@" +
+             short_site(p.host_max_lr) + ")";
+    }
+    return s;
+}
+
+std::string wait_cause_text(const kernel::WaitCause& w) {
+    std::string s;
+    if (w.have_signal) {
+        s += "reg->sig " + ms_text(w.reg_to_signal_ns) + " ms (" + who_text(w.signal_thread, w.signal_thread_id) + "@" + short_site(w.signal_lr) +
+             ", count " + std::to_string(static_cast<unsigned long long>(w.signal_count)) + ")";
+    }
+    if (w.have_handover) {
+        if (!s.empty()) s += "; ";
+        s += (w.have_signal ? "sig->ho " : "reg->ho ") + ms_text(w.have_signal ? w.signal_to_handover_ns : w.reg_to_handover_ns) + " ms (" +
+             who_text(w.handover_thread, w.handover_thread_id) + "@" + short_site(w.handover_lr);
+        if (w.have_signal && w.mutex_queued) s += ", queued";
+        s += ")";
+        if (w.handover_mutex_word) {
+            char m[32];
+            std::snprintf(m, sizeof m, " 0x%08x", static_cast<unsigned>(w.handover_mutex_word));
+            s += " mutex";
+            s += m;
+        }
+    } else if (w.mutex_queued) {
+        if (!s.empty()) s += "; ";
+        s += "signal queued on a busy mutex (no handover yet)";
+    } else if (w.have_signal && w.handover_mutex_word) {
+        char m[32];
+        std::snprintf(m, sizeof m, " 0x%08x", static_cast<unsigned>(w.handover_mutex_word));
+        s += "; direct ho";
+        s += m;
+    }
+    if (w.have_wake) {
+        if (!s.empty()) s += "; ";
+        s += "wake " + ms_text(w.handover_to_wake_ns) + " ms; run " + ms_text(w.wake_to_run_ns) + " ms";
+    } else {
+        if (!s.empty()) s += "; ";
+        s += "no wake";
+    }
+    char entry[360];
+    if (w.kind == 2)
+        std::snprintf(entry, sizeof entry, "; total %.2f ms; entry mutex 0x%08x key 0x%x", static_cast<double>(w.total_ns) / 1e6,
+                      static_cast<unsigned>(w.entry_mutex_word), static_cast<unsigned>(w.entry_key_word));
+    else if (w.kind == 4)
+        std::snprintf(entry, sizeof entry, "; total %.2f ms; sync handles %u object %u handle 0x%llx gen %llu timeout %.2f ms deadline %llu ns overshoot %.2f ms result %u index %d",
+                      static_cast<double>(w.total_ns) / 1e6, w.sync_handles, w.sync_object_type,
+                      static_cast<unsigned long long>(w.sync_object_handle), static_cast<unsigned long long>(w.sync_object_generation),
+                      static_cast<double>(w.sync_timeout_ns) / 1e6, static_cast<unsigned long long>(w.sync_deadline_ns),
+                      static_cast<double>(w.sync_overshoot_ns) / 1e6, w.sync_result, w.sync_index);
+    else
+        std::snprintf(entry, sizeof entry, "; total %.2f ms; entry mutex 0x%08x", static_cast<double>(w.total_ns) / 1e6,
+                      static_cast<unsigned>(w.entry_mutex_word));
+    s += entry;
+    if (w.kind == 4 && (w.sync_notify_thread[0] || w.sync_notify_thread_id))
+        s += "; notify " + who_text(w.sync_notify_thread, w.sync_notify_thread_id);
+    if (w.kind == 4) {
+        s += "; signal op " + std::to_string(w.sync_signal_op);
+        if (w.sync_signal_op_lr) s += "@" + short_site(w.sync_signal_op_lr);
+        s += "; notify seq " + std::to_string(w.sync_notify_seq);
+        s += "; spurious " + std::to_string(w.sync_spurious_wakes);
+        if (w.sync_ambiguous_signal) s += "; ambiguous signal";
+    }
+    if (w.signal_prod.valid) s += "; " + format_producer("sig", w.signal_prod);
+    if (w.handover_prod.valid &&
+        (!w.signal_prod.valid || w.handover_prod.wall_ns >= 100000ull || w.handover_prod.svc_calls || w.handover_prod.host_waits))
+        s += "; " + format_producer("ho", w.handover_prod);
+    return s;
 }
 
 std::string format_event(const HitchEvent& ev, size_t others) {
@@ -163,7 +337,11 @@ std::string format_event(const HitchEvent& ev, size_t others) {
     part(rep, "pipeline creation", kHpRenderPipeline);
     part(rep, "lock waits", kHpRenderLockWait);
     part(pre, "limiter", kHpRenderLimiter);
-    part(pre, "acquire", kHpRenderAcquire);
+    if (ms(kHpRenderAcquire) >= 0.05) {
+        snprintf(b, sizeof b, "%sacquire %.1f (slot fence %.1f, image acquire %.1f)", pre.empty() ? "" : ", ",
+                 ms(kHpRenderAcquire), ms(kHpRenderAcquireFence), ms(kHpRenderAcquireImage));
+        pre += b;
+    }
     part(pre, "end/queue present", kHpRenderPresentEnd);
     const double other = ev.ms - ms(kHpRenderIdle) - ms(kHpRenderReplay) - ms(kHpRenderPresent);
     snprintf(b, sizeof b, "; render thread ms: idle %.1f, replay %.1f%s%s%s, present %.1f%s%s%s, other %.1f", ms(kHpRenderIdle), ms(kHpRenderReplay),
@@ -174,6 +352,7 @@ std::string format_event(const HitchEvent& ev, size_t others) {
     game = b;
     part(game, "present back pressure", kHpGameBackpressure);
     part(game, "GPU sync waits (all threads)", kHpGameSyncWait);
+    part(game, "host lock waits", kHpGameHostWait);
     {   // the presenting game thread's system calls (IPC = services and file reads, waits); the rest of its gap is guest code on the CPU
         std::string sv;
         part(sv, "IPC", kHpGameIpc);
@@ -185,6 +364,59 @@ std::string format_event(const HitchEvent& ev, size_t others) {
         }
     }
     out += game;
+    {
+        std::string wb;
+        part(wb, "sleep", kHpGameWaitSleep);
+        part(wb, "sync", kHpGameWaitSync);
+        part(wb, "lock", kHpGameWaitLock);
+        part(wb, "cv", kHpGameWaitCv);
+        part(wb, "addr", kHpGameWaitAddr);
+        if (!wb.empty()) out += "; game waits by primitive: " + wb + " ms";
+    }
+    // A slow frame whose render thread was idle and whose guest present gap covers most of the frame is a
+    // guest-side stall, not a renderer cost. This is a classification of the same line, not a second log.
+    const double idle_ms = ms(kHpRenderIdle);
+    const double gap_ms = (double)ev.game_gap * 1000.0 / qpc_freq();
+    const bool guest_idle = nvn::guest_stall_while_render_idle(static_cast<uint64_t>(idle_ms * 1e6), static_cast<uint64_t>(gap_ms * 1e6),
+                                                               static_cast<uint64_t>(ev.ms * 1e6));
+    if (guest_idle) out += "; guest-side stall while the render thread was idle";
+    if (ev.has_wait) {
+        std::string gw = "; guest wait: ";
+        gw += svc_name(ev.wait.svc);
+        snprintf(b, sizeof b, " %.1f ms", ev.wait.duration_ns / 1e6);
+        gw += b;
+        if (ev.wait.req_ns) {
+            snprintf(b, sizeof b, " req %.1f ms", ev.wait.req_ns / 1e6);
+            gw += b;
+        }
+        if (ev.wait.target[0]) {
+            gw += " (";
+            gw += ev.wait.target;
+            gw += ')';
+        }
+        if (ev.wait.caller) {
+            gw += " at ";
+            gw += module_describe(ev.wait.caller);
+            if (ev.wait.caller2) {
+                gw += " <- ";
+                gw += module_describe(ev.wait.caller2);
+            }
+        } else if (ev.wait.caller2) {
+            gw += " at ";
+            gw += module_describe(ev.wait.caller2);
+        }
+        if (ev.wait.thread[0]) {
+            gw += " thread ";
+            gw += ev.wait.thread;
+        }
+        out += gw;
+        if (ev.wait.has_cause) {
+            out += "; wait cause: ";
+            out += wait_cause_text(ev.wait.cause);
+        }
+    } else if (guest_idle) {
+        out += "; guest wait: no single call >= 1.0 ms";
+    }
     std::string any_thr;
     part(any_thr, "write-fault handler", kHpFaults);
     part(any_thr, "write-watch arming", kHpWwArm);
@@ -272,11 +504,15 @@ void monitor_run(double summary_s) {
                         g_sum_phase[p] = now_p;
                         return now_p > was ? static_cast<double>(now_p - was) * per : 0.0;
                     };
+                    const double wsleep = d(kHpGameWaitSleep), wsync = d(kHpGameWaitSync), wlock = d(kHpGameWaitLock),
+                                 wcv = d(kHpGameWaitCv), waddr = d(kHpGameWaitAddr);
+                    const double present = d(kHpRenderPresent), fence = d(kHpRenderAcquireFence), image = d(kHpRenderAcquireImage);
                     NXLOG_I("hitch",
-                            "per frame: replay %.1f, idle %.1f, present %.1f, gpuWait %.1f, upload %.1f, pipe %.1f, poolImport %.1f, "
-                            "guestSvc %.1f, guestWait %.1f ms",
-                            d(kHpRenderReplay), d(kHpRenderIdle), d(kHpRenderPresent), d(kHpRenderGpuWait), d(kHpRenderUpload),
-                            d(kHpRenderPipeline), d(kHpPoolImport), d(kHpGameSvc), d(kHpGameWait));
+                            "per frame: replay %.1f, idle %.1f, present %.1f (slot fence %.1f, image acquire %.1f), gpuWait %.1f, upload %.1f, pipe %.1f, poolImport %.1f, "
+                            "guestSvc %.1f, guestWait %.1f ms; wait primitives: sleep %.1f, sync %.1f, lock %.1f, cv %.1f, addr %.1f; host lock %.1f ms",
+                            d(kHpRenderReplay), d(kHpRenderIdle), present, fence, image, d(kHpRenderGpuWait), d(kHpRenderUpload),
+                            d(kHpRenderPipeline), d(kHpPoolImport), d(kHpGameSvc), d(kHpGameWait), wsleep, wsync, wlock, wcv, waddr,
+                            d(kHpGameHostWait));
                 }
             } else if (seen_frames) {
                 NXLOG_W("hitch", "no frame presented in the last %.1f s", summary_s);
@@ -368,6 +604,8 @@ void run(double interval_s, double t0) {
 
 }  // namespace
 
+std::string format_wait_cause_text(const kernel::WaitCause& w) { return wait_cause_text(w); }
+
 void hitch_note_film_end() { g_film_end.store(hitch_ticks(), std::memory_order_relaxed); }
 
 void gauge_register(const char* name, std::function<int64_t()> fn) {
@@ -438,6 +676,29 @@ void hitch_note_game_present() {
     const uint64_t d = t - prev;
     uint64_t m = g_game_gap_max.load(std::memory_order_relaxed);
     while (d > m && !g_game_gap_max.compare_exchange_weak(m, d, std::memory_order_relaxed)) {}
+}
+
+void hitch_note_guest_wait(uint32_t svc, uint64_t start_ticks, uint64_t end_ticks, uint64_t req_ns,
+                           uint64_t caller, uint64_t caller2, const char* thread_name, const char* target,
+                           const kernel::WaitCause* cause) {
+    if (end_ticks <= start_ticks) return;
+    GuestWaitRecord w;
+    w.svc = svc;
+    w.start_ticks = start_ticks;
+    w.end_ticks = end_ticks;
+    w.duration_ns = static_cast<uint64_t>(static_cast<double>(end_ticks - start_ticks) * 1e9 / qpc_freq());
+    w.req_ns = req_ns;
+    w.caller = caller;
+    w.caller2 = caller2;
+    if (thread_name) std::snprintf(w.thread, sizeof w.thread, "%.31s", thread_name);
+    if (target) std::snprintf(w.target, sizeof w.target, "%.111s", target);
+    if (cause) {
+        w.cause = *cause;
+        w.has_cause = true;
+    }
+    std::lock_guard<std::mutex> lk(g_guest_wait_mu);
+    g_guest_waits[g_guest_wait_next] = w;
+    g_guest_wait_next = (g_guest_wait_next + 1) % kGuestWaitRing;
 }
 
 void hitch_add_counter(const char* label, uint64_t (*fn)()) {

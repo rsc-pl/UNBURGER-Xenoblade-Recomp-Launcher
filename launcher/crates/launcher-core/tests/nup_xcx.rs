@@ -302,7 +302,7 @@ fn write_nup(directory: &Path, titles: &[Title]) -> PathBuf {
     path
 }
 
-/// The owner's package shape: the Switch 2 program is listed first, the Switch 1 base second, and
+/// A package layout with both Switch generations: the Switch 2 program is listed first, the Switch 1 base second, and
 /// both carry an ExeFS. The update also carries the changed RomFS data and two add-ons follow.
 fn xcx_nup(directory: &Path) -> PathBuf {
     write_nup(

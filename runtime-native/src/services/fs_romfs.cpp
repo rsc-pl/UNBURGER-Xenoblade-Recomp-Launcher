@@ -962,7 +962,7 @@ std::vector<std::filesystem::path> find_wardrobe_wimdos(const std::filesystem::p
 }
 
 // Allocates a non-colliding costume slot: digits 15..99 for standard story characters (source group 00..14),
-// or digits 60..99 for Rare/Torna/DLC Blades (source group 20..99), skipping stock family prefixes (20, 30, 40,
+// or digits 60..99 for Rare/Iira/DLC Blades (source group 20..99), skipping stock family prefixes (20, 30, 40,
 // 50, 70) and checking both used_slots and bf2.arh so slots never collide with stock or each other.
 bool allocate_wardrobe_slot(const std::string& model_dir, int source_group, const std::string& char_code,
                             const std::map<std::string, ArhEntryInfo>& arh_map,

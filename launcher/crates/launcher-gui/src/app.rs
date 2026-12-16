@@ -33,16 +33,17 @@ use launcher_core::setup::cache::{lift_is_reusable, ShaderCachePolicy};
 use launcher_core::setup::dump::{self, DumpReport};
 use launcher_core::setup::native_artifacts;
 use launcher_core::setup::{
-    detect_existing_install, detect_existing_nup_dump, find_native_python, plan_import,
-    restore_install_input, BootstrapSource, GameInput, InstallInputState, InstallLayout,
-    MaintenanceAction, MaintenanceScope, NativeLinuxSetup, NupRunState, NupSession,
+    bundled_managed_python, detect_existing_install, detect_existing_nup_dump, find_native_python,
+    plan_import, restore_install_input, BootstrapSource, GameInput, InstallInputState,
+    InstallLayout, MaintenanceAction, MaintenanceScope, NativeLinuxSetup, NupRunState, NupSession,
     NupSessionConfig, NupSnapshot, SetupMode, SetupRequest, SetupRunOptions, SetupRunState,
     SetupSession, SetupSessionConfig, SetupSnapshot, TranslationHook,
 };
 use launcher_core::shell::{self, CommandOpener, RecordedReport};
 use launcher_core::storage::StorageLayout;
 use launcher_core::updates::{
-    LauncherReleaseRunState, LauncherReleaseSession, UpdateConsent, RELEASE_INDEX_ENV,
+    LauncherReleaseRunState, LauncherReleaseSession, UpdateConsent, GITHUB_RELEASES_PAGE,
+    RELEASE_INDEX_ENV,
 };
 use launcher_core::upscaler::{
     dlss_components, dlss_install_plan, dlss_support as upscaler_dlss_support,
@@ -56,7 +57,7 @@ use launcher_core::voice::{
 use launcher_core::xcx_character::PcId;
 use launcher_unburger::{
     CompatibilityContext, UnburgerConsent, UnburgerInstallSession, UnburgerInstallSnapshot,
-    UnburgerUpdateSession, UpdateRequest, UpdateTarget, REPO_URL,
+    UnburgerUpdateSession, UpdatePolicy, UpdateRequest, UpdateTarget, REPO_URL,
 };
 
 use crate::character_customization::CharacterCustomizationPage;
@@ -67,12 +68,13 @@ use crate::model::{
     backend_view, diagnostics_view_with_sources, existing_install_view, native_link_view,
     nup_import_plan, setup_checklist, BackendView, CompatibilityFacts, ConfigView,
     DiagnosticsSources, DiagnosticsView, ExistingInstallView, GameKind, GameLibraryEntry,
-    ImportAvailability, InstallState, InstallationReadiness, LauncherReleasePage, ModsPage,
-    NativeLinkView, NupImportDecision, NupImportPlan, OperationError, OverviewView,
-    PlayAvailability, ProtonDownloadAvailability, ProtonManagerView, ReadinessCheck, SchedView,
-    SettingsPage, SetupAvailability, SetupDispatch, SetupEvidence, SetupStepView, StatusMessage,
-    StepState, TranslationSelection, TranslationView, UnburgerDownloadAvailability, VoicePage,
-    UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME, UNBURGER_VOICE_STEM,
+    ImportAvailability, InstallState, InstallationReadiness, LauncherReleasePage,
+    LauncherUpdateSummary, ModsPage, NativeLinkView, NupImportDecision, NupImportPlan,
+    OperationError, OverviewView, PlayAvailability, ProtonDownloadAvailability, ProtonManagerView,
+    ReadinessCheck, SchedView, SettingsPage, SetupAvailability, SetupDispatch, SetupEvidence,
+    SetupStepView, StatusMessage, StepState, TranslationSelection, TranslationView,
+    UnburgerDownloadAvailability, VoicePage, UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME,
+    UNBURGER_VOICE_STEM,
 };
 use crate::nav::Tab;
 use crate::services::GuiServices;
@@ -301,6 +303,10 @@ pub struct App {
     /// never reads the state file or hashes the running image.
     pub launcher_release_session: Option<LauncherReleaseSession>,
     launcher_release_finished_notified: bool,
+    /// True from the moment an updater task starts until its terminal snapshot has been applied.
+    /// The poll subscription reads this instead of the session's running flag, so a check that
+    /// finishes before the first tick is still applied exactly once.
+    launcher_release_watch: bool,
     /// Restart service. The view only asks it to spawn; it never builds a command line.
     pub restart_manager: Option<RestartManager>,
     /// True after the first press, before the explicit confirm press.
@@ -323,6 +329,9 @@ pub struct App {
     pub unburger_update_check: Option<launcher_unburger::UpdateCheck>,
     pub unburger_update_checking: bool,
     unburger_update_finished_notified: bool,
+    /// True after a Force Update request on a pinned or local installation, until the player
+    /// confirms or cancels the replacement.
+    pub unburger_force_confirm: bool,
     /// False when `XC2_OFFLINE` is set. Download controls stay disabled with a concrete reason.
     pub network_allowed: bool,
     /// Last explicit game-files validation result (Setup page).
@@ -603,6 +612,7 @@ impl App {
             setup_finished_notified: false,
             launcher_release_session: None,
             launcher_release_finished_notified: false,
+            launcher_release_watch: false,
             restart_manager,
             restart_pending: false,
             restart_notice: None,
@@ -617,6 +627,7 @@ impl App {
             unburger_update_check: None,
             unburger_update_checking: false,
             unburger_update_finished_notified: false,
+            unburger_force_confirm: false,
             network_allowed,
             dump_report: None,
             nup_notice: None,
@@ -1341,6 +1352,8 @@ impl App {
 
     /// Finish an asynchronous validation started by [`App::startup_task`] or the picker.
     pub fn finish_install_validation(&mut self, path: &Path, state: InstallState) {
+        // A pending Force Update confirmation belongs to the previous install root.
+        self.unburger_force_confirm = false;
         // A completion for another profile/root/generation is ignored. It must never rebuild this
         // shell from a folder that belongs to the game the player switched away from.
         if let Some(pending) = self.pending_validation.take() {
@@ -1901,16 +1914,31 @@ impl App {
             let page = &self.launcher_release;
             let installed = page.installed_version();
             if page.snapshot.releases.is_empty() {
-                if page.snapshot.endpoint_configured {
+                if page.snapshot.error.is_some() {
+                    format!("Launcher {installed} · update check failed")
+                } else if page.snapshot.endpoint_configured {
                     format!("Launcher {installed} · no check yet")
                 } else {
-                    format!("Launcher {installed} · no release index configured")
+                    format!("Launcher {installed} · no update source configured")
                 }
             } else if let Some(available) = page.snapshot.available_version() {
                 format!("Launcher {available} available (installed {installed})")
             } else {
                 format!("Launcher {installed} up to date")
             }
+        };
+        let page = &self.launcher_release;
+        let release = page.available_release();
+        let launcher_update = LauncherUpdateSummary {
+            installed_version: page.installed_version().to_string(),
+            available_version: page.snapshot.available_version().map(str::to_string),
+            managed: page.snapshot.mode.is_managed(),
+            checking: page.snapshot.running,
+            error: page.snapshot.error.clone(),
+            download_url: page.download_url().map(str::to_string),
+            release_page_url: release
+                .and_then(|release| release.page_url.clone())
+                .or_else(|| Some(GITHUB_RELEASES_PAGE.to_string())),
         };
         let backend = self
             .readiness
@@ -1979,6 +2007,7 @@ impl App {
             translation,
             voice,
             updates,
+            launcher_update,
             install_root: self.install_root.clone(),
         }
     }
@@ -2206,14 +2235,30 @@ impl App {
     /// Live UNBURGER download controls. A compatible release or local archive must be selected
     /// first; the provider validates and installs it, never the GUI.
     pub fn unburger_download_availability(&self) -> UnburgerDownloadAvailability {
-        let running = self
+        let install_running = self
             .unburger_session
             .as_ref()
             .is_some_and(UnburgerInstallSession::is_running);
+        let update_running = self
+            .unburger_update_session
+            .as_ref()
+            .is_some_and(UnburgerUpdateSession::is_running);
+        let running = install_running || update_running;
         let game_running = self
             .play_session
             .as_ref()
             .is_some_and(PlaySession::is_running);
+        let blocked = if running {
+            Some(crate::model::UNBURGER_RUNNING_REASON)
+        } else if game_running {
+            Some(crate::model::UNBURGER_GAME_REASON)
+        } else if !self.install_root_explicit {
+            Some(crate::model::UNBURGER_CONSENT_REASON)
+        } else if !self.network_allowed {
+            Some(crate::model::UNBURGER_NETWORK_REASON)
+        } else {
+            None
+        };
         UnburgerDownloadAvailability::evaluate(
             self.install_state.is_ready() && self.install_root_explicit,
             self.network_allowed,
@@ -2221,19 +2266,8 @@ impl App {
             game_running,
             self.translation.uses_translation(),
         )
-        .with_update(self.translation.update.available, {
-            if running {
-                Some(crate::model::UNBURGER_RUNNING_REASON)
-            } else if game_running {
-                Some(crate::model::UNBURGER_GAME_REASON)
-            } else if !self.install_root_explicit {
-                Some(crate::model::UNBURGER_CONSENT_REASON)
-            } else if !self.network_allowed {
-                Some(crate::model::UNBURGER_NETWORK_REASON)
-            } else {
-                None
-            }
-        })
+        .with_update(self.translation.update.available, blocked)
+        .with_force(self.translation.installed_version().is_some(), blocked)
     }
 
     /// The update worker target for the active game. `None` before a root is chosen.
@@ -2285,7 +2319,8 @@ impl App {
     }
 
     /// Start a metadata check off the event loop. Automatic checks are skipped when no install is
-    /// present; a manual check always runs. A pinned or local install answers from its record.
+    /// present; a manual check always runs. A pinned or local install still reports a newer
+    /// release, but its policy keeps it from being offered.
     pub fn check_unburger_update(&mut self, manual: bool) -> Task<Message> {
         if self.unburger_update_checking {
             return Task::none();
@@ -2320,6 +2355,88 @@ impl App {
             ));
             return;
         };
+        self.start_unburger_update(Some(tag), false);
+    }
+
+    /// Request a Force Update. It fetches fresh metadata and a fresh archive, and can reinstall
+    /// the same version. Replacing a pinned or local installation needs a second confirmation.
+    pub fn request_unburger_force_update(&mut self) {
+        let availability = self.unburger_download_availability();
+        if !availability.force_update.enabled {
+            let reason = availability
+                .force_update
+                .reason
+                .clone()
+                .unwrap_or_else(|| "Force update is not available right now.".into());
+            self.status = Some(StatusMessage::error(reason));
+            return;
+        }
+        if crate::model::force_update_needs_confirmation(&self.unburger_installed_policy()) {
+            self.unburger_force_confirm = true;
+            self.status = Some(StatusMessage::info(
+                "Force update will replace the pinned or custom UNBURGER install with the latest compatible official release. Confirm to continue.",
+            ));
+            return;
+        }
+        self.start_unburger_update(None, true);
+    }
+
+    pub fn confirm_unburger_force_update(&mut self) {
+        if !self.unburger_force_confirm {
+            return;
+        }
+        self.unburger_force_confirm = false;
+        self.start_unburger_update(None, true);
+    }
+
+    pub fn cancel_unburger_force_update(&mut self) {
+        if self.unburger_force_confirm {
+            self.unburger_force_confirm = false;
+            self.status = Some(StatusMessage::info(
+                "Force update cancelled; the installation was not changed.",
+            ));
+        }
+    }
+
+    fn unburger_installed_policy(&self) -> UpdatePolicy {
+        match self.selected_game {
+            GameKind::Xc2 => launcher_unburger::manifest::read_unburger(
+                &launcher_unburger::UnburgerPaths::new(
+                    self.install_root.clone(),
+                    self.payload_root.clone(),
+                )
+                .manifest,
+            )
+            .installed
+            .as_ref()
+            .map(|installed| installed.effective_update_policy())
+            .unwrap_or_default(),
+            GameKind::Xc3 => launcher_unburger::xb3::read_manifest(
+                &launcher_unburger::Xb3Paths::new(self.install_root.clone()).manifest,
+            )
+            .installed
+            .as_ref()
+            .map(|installed| installed.effective_update_policy())
+            .unwrap_or_default(),
+            GameKind::Xc1 => launcher_unburger::xb1::read_manifest(
+                &launcher_unburger::Xb1Paths::new(self.install_root.clone()).manifest,
+            )
+            .installed
+            .as_ref()
+            .map(|installed| installed.effective_update_policy())
+            .unwrap_or_default(),
+            GameKind::Xcx => launcher_unburger::xcx::read_manifest(
+                &launcher_unburger::XcxPaths::new(self.install_root.clone()).manifest,
+            )
+            .installed
+            .as_ref()
+            .map(|installed| installed.effective_update_policy())
+            .unwrap_or_default(),
+        }
+    }
+
+    fn start_unburger_update(&mut self, tag: Option<String>, force: bool) {
+        self.unburger_force_confirm = false;
         if let Some(message) = self.install_identity_conflict() {
             self.status = Some(StatusMessage::error(message));
             return;
@@ -2333,10 +2450,19 @@ impl App {
             };
             self.unburger_update_session = Some(UnburgerUpdateSession::new(target));
         }
+        let release_tag = || {
+            tag.clone()
+                .expect("a normal update always carries the discovered release tag")
+        };
         let request = match self.selected_game {
             GameKind::Xc2 => UpdateRequest::Xc2 {
-                choice: launcher_unburger::TranslationChoice::Release(tag),
+                choice: if force {
+                    launcher_unburger::TranslationChoice::ForceLatest
+                } else {
+                    launcher_unburger::TranslationChoice::Release(release_tag())
+                },
                 context: self.context.clone(),
+                force_update: force,
             },
             GameKind::Xc3 => {
                 let main = launcher_unburger::Xb3Paths::new(self.install_root.clone())
@@ -2349,8 +2475,13 @@ impl App {
                     return;
                 };
                 UpdateRequest::Xc3 {
-                    choice: launcher_unburger::Xb3TranslationChoice::Release(tag),
+                    choice: if force {
+                        launcher_unburger::Xb3TranslationChoice::ForceLatest
+                    } else {
+                        launcher_unburger::Xb3TranslationChoice::Release(release_tag())
+                    },
                     context: launcher_unburger::Xb3CompatibilityContext::new(build_id),
+                    force_update: force,
                 }
             }
             GameKind::Xc1 => {
@@ -2364,8 +2495,13 @@ impl App {
                     return;
                 };
                 UpdateRequest::Xc1 {
-                    choice: launcher_unburger::Xb1TranslationChoice::Release(tag),
+                    choice: if force {
+                        launcher_unburger::Xb1TranslationChoice::ForceLatest
+                    } else {
+                        launcher_unburger::Xb1TranslationChoice::Release(release_tag())
+                    },
                     expected_build_id: Some(build_id),
+                    force_update: force,
                 }
             }
             GameKind::Xcx => {
@@ -2379,8 +2515,13 @@ impl App {
                     return;
                 };
                 UpdateRequest::Xcx {
-                    choice: launcher_unburger::XcxTranslationChoice::Release(tag),
+                    choice: if force {
+                        launcher_unburger::XcxTranslationChoice::ForceLatest
+                    } else {
+                        launcher_unburger::XcxTranslationChoice::Release(release_tag())
+                    },
                     expected_build_id: Some(build_id),
+                    force_update: force,
                 }
             }
         };
@@ -2399,9 +2540,11 @@ impl App {
             });
         if started {
             self.unburger_update_finished_notified = false;
-            self.status = Some(StatusMessage::info(
-                "Applying the UNBURGER update; the provider compares the effective content before any write.",
-            ));
+            self.status = Some(StatusMessage::info(if force {
+                "Applying the UNBURGER force update; fresh metadata and archive are downloaded, and maintenance follows the actual content difference."
+            } else {
+                "Applying the UNBURGER update; the provider compares the effective content before any write."
+            }));
         } else {
             let message = self
                 .unburger_update_session
@@ -3028,8 +3171,21 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             }
         }
         Message::LauncherReleaseInstall => start_launcher_release_install(app),
+        Message::LauncherReleaseInstallAvailable => {
+            if let Some(version) = app
+                .launcher_release
+                .snapshot
+                .available_version()
+                .map(str::to_string)
+            {
+                app.launcher_release.select(&version);
+            }
+            start_launcher_release_install(app);
+        }
         Message::LauncherReleaseCancel => cancel_launcher_release(app),
         Message::LauncherReleaseRollback => start_launcher_release_rollback(app),
+        Message::LauncherReleaseShowNotes => show_launcher_release_notes(app),
+        Message::LauncherReleaseOpenDownload => open_launcher_release_download(app),
         Message::LauncherReleaseTick => {
             app.advance_animation();
             poll_launcher_release(app)
@@ -3080,6 +3236,9 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.sync_unburger_update_view();
         }
         Message::UnburgerUpdate => app.apply_unburger_update(),
+        Message::UnburgerForceUpdate => app.request_unburger_force_update(),
+        Message::UnburgerForceUpdateConfirm => app.confirm_unburger_force_update(),
+        Message::UnburgerForceUpdateCancel => app.cancel_unburger_force_update(),
         Message::UnburgerUpdateTick => {
             app.advance_animation();
             return poll_unburger_update(app);
@@ -3095,6 +3254,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             app.diagnostics.refresh_log();
         }
         Message::GameSelected(game) => {
+            app.unburger_force_confirm = false;
             app.select_game(game);
             return app.check_unburger_update(false);
         }
@@ -3598,9 +3758,14 @@ fn start_setup_with(app: &mut App, reset_shader_cache: bool) {
             }
         },
     };
-    let configured_python = std::env::var_os("XC2_PYTHON").map(PathBuf::from);
-    let python = find_native_python(configured_python.as_deref(), true)
-        .unwrap_or_else(|| app.python.clone());
+    let python = match std::env::var_os("XC2_PYTHON").filter(|value| !value.is_empty()) {
+        // An explicit interpreter override is authoritative; the doctor and venv report it
+        // directly instead of replacing it with another PATH candidate.
+        Some(value) => PathBuf::from(value),
+        None => bundled_managed_python()
+            .or_else(|| find_native_python(None, true))
+            .unwrap_or_else(|| app.python.clone()),
+    };
     let native = match std::env::var_os("XC2_ZIG").map(PathBuf::from) {
         Some(zig) => NativeLinuxSetup::with_zig(zig),
         None => NativeLinuxSetup::detected(),
@@ -3970,7 +4135,7 @@ fn start_launcher_release_check(app: &mut App) {
             "A launcher update is already running; wait for it to finish.".to_string()
         } else {
             format!(
-                "No launcher release index is configured. Set {RELEASE_INDEX_ENV} to an HTTPS index or a local JSON file."
+                "No launcher update source is configured. Set {RELEASE_INDEX_ENV} to an HTTPS index or a local JSON file."
             )
         };
         launcher_release_error(app, message);
@@ -3985,9 +4150,10 @@ fn start_launcher_release_check(app: &mut App) {
         .is_some_and(LauncherReleaseSession::check);
     if started {
         app.launcher_release_finished_notified = false;
+        app.launcher_release_watch = true;
         app.launcher_release.snapshot.error = None;
         refresh_launcher_release(app);
-        app.status = Some(StatusMessage::info("Checking the launcher release index."));
+        app.status = Some(StatusMessage::info("Checking for a launcher update."));
     } else {
         let message = app
             .launcher_release_session
@@ -4022,6 +4188,7 @@ fn start_launcher_release_install(app: &mut App) {
         .is_some_and(|session| session.install_version(&version, consent));
     if started {
         app.launcher_release_finished_notified = false;
+        app.launcher_release_watch = true;
         app.launcher_release.snapshot.error = None;
         refresh_launcher_release(app);
         app.status = Some(StatusMessage::info(format!(
@@ -4054,6 +4221,7 @@ fn start_launcher_release_rollback(app: &mut App) {
         .is_some_and(|session| session.rollback(consent));
     if started {
         app.launcher_release_finished_notified = false;
+        app.launcher_release_watch = true;
         app.launcher_release.snapshot.error = None;
         refresh_launcher_release(app);
         app.status = Some(StatusMessage::info(
@@ -4078,6 +4246,46 @@ fn cancel_launcher_release(app: &mut App) {
     }
 }
 
+/// Move to the Updates page with the available release selected, so its notes are visible. This
+/// is the Overview notification's notes action and uses the same page state as the Updates card.
+fn show_launcher_release_notes(app: &mut App) {
+    if !app.tab_available(Tab::Updates) {
+        return;
+    }
+    if let Some(version) = app
+        .launcher_release
+        .available_release()
+        .map(|release| release.version.clone())
+    {
+        app.launcher_release.select(&version);
+    }
+    app.tab = Tab::Updates;
+}
+
+/// Open the official release asset for an unmanaged build. The launcher cannot replace a
+/// development binary or an extracted image itself, so it sends the player to the published
+/// AppImage instead of writing beside the running executable.
+fn open_launcher_release_download(app: &mut App) {
+    let url = app
+        .launcher_release
+        .download_url()
+        .map(str::to_string)
+        .or_else(|| {
+            app.launcher_release
+                .available_release()
+                .and_then(|release| release.page_url.clone())
+        })
+        .unwrap_or_else(|| GITHUB_RELEASES_PAGE.to_string());
+    match shell::open_url(&opener(), &url) {
+        Ok(_) => {
+            app.status = Some(StatusMessage::info(
+                "Opened the official launcher release in the default browser.",
+            ))
+        }
+        Err(error) => app.status = Some(StatusMessage::error(error)),
+    }
+}
+
 fn poll_launcher_release(app: &mut App) {
     let Some(session) = app.launcher_release_session.as_ref() else {
         return;
@@ -4085,6 +4293,9 @@ fn poll_launcher_release(app: &mut App) {
     let snapshot = session.snapshot();
     let finished = !snapshot.running;
     app.launcher_release.apply_snapshot(&snapshot);
+    if finished {
+        app.launcher_release_watch = false;
+    }
     if finished && !app.launcher_release_finished_notified {
         app.launcher_release_finished_notified = true;
         app.status = Some(match snapshot.state {
@@ -4504,6 +4715,10 @@ fn perform_action(app: &mut App, id: &'static str) -> Task<Message> {
         "mods.unburger_check" => app.check_unburger_update(true),
         "mods.unburger_update" => {
             app.apply_unburger_update();
+            Task::none()
+        }
+        "mods.unburger_force_update" => {
+            app.request_unburger_force_update();
             Task::none()
         }
         "play.open_run_folder" => {
@@ -6673,6 +6888,9 @@ pub fn boot() -> (App, Task<Message>) {
     // Deferred: remembered profile roots are checked by the two tasks below, never during
     // construction. That keeps window creation and the first frame independent of any slow mount.
     let mut app = App::new_deferred(GuiServices::detect());
+    // One asynchronous release discovery per launch. It is independent of the game, the selected
+    // install and Setup: the worker owns the request, and the shell polls only while it runs.
+    start_launcher_release_check(&mut app);
     let task = Task::batch([
         iced::system::theme().map(Message::SystemTheme),
         app.startup_task(),
@@ -6716,7 +6934,7 @@ pub fn subscription(app: &App) -> Subscription<Message> {
     if app.nup_session.as_ref().is_some_and(NupSession::is_running) {
         subscriptions.push(iced::Subscription::run(nup_poll_stream));
     }
-    if app.launcher_release_running() {
+    if app.launcher_release_running() || app.launcher_release_watch {
         subscriptions.push(iced::Subscription::run(launcher_release_poll_stream));
     }
     if app

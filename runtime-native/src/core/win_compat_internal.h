@@ -94,17 +94,26 @@ struct ThreadObj {
     HANDLE resume_ev = nullptr;  // ResumeThread releases a suspended-born child
     uint32_t ideal_proc = 0xFFFFFFFFu;   // SetThreadIdealProcessorEx value (processor number); INVALID = unset
     int win_priority = 0;                // last SetThreadPriority value (Windows scale); GetThreadPriority reports it back
-    bool exited = false;                 // ExitThread ran: the thread handle turns signaled, like a Windows one
+    std::atomic<bool> exited{false};     // ExitThread ran: the thread handle turns signaled, like a Windows one
     DWORD exit_code = 0;
     // Cross-thread sampling (SuspendThread / GetThreadContext / ResumeThread): a dedicated real-time signal parks
-    // the target inside its handler with a copy of its ucontext here, until the sampler resumes it.
-    std::atomic<int> suspend_count{0};   // Windows suspend counter; the thread is parked only while it is > 0
-    std::atomic<int> suspend_want{0};    // 1 = the handler must park; 0 = the handler returns (resume)
-    std::atomic<int> suspend_ack{0};     // handler copied the context and parked
+    // the target inside its handler with a copy of its ucontext here, until the sampler resumes it. The request id
+    // makes a release and the next request distinguishable to the handler: a stale acknowledgement cannot satisfy a
+    // newer request, and a handler that outlives its release sees the new id and leaves instead of parking again.
+    std::atomic<uint32_t> suspend_count{0};   // Windows suspend counter; the thread is parked only while it is > 0
+    std::atomic<uint32_t> suspend_req{0};     // current request id; 0 = running (no active suspend request)
+    std::atomic<uint32_t> suspend_ack{0};     // request id whose handler copied the context; older ids are stale
+    uint32_t suspend_next = 0;                // request id source, advanced under suspend_mtx
+    std::mutex suspend_mtx;                   // serialises control-side request/release transitions; never taken by the handler
     ucontext_t saved_ctx {};
 };
 ThreadObj* self_thread();                    // TLS: this thread's ThreadObj (created for the main thread on demand)
 HANDLE thread_handle(ThreadObj* t);
+int suspend_signal_number();                 // real-time signal the Linux suspend handler runs on
+// Test seam for the suspend handshake: hold the handler after it acknowledges its request until the hook is
+// cleared. The handler remains in the signal frame, so a release and a new request can be raced deterministically.
+void suspend_test_hold_after_ack(bool hold);
+bool suspend_test_ack_held();
 // Thread handles in the wait set: a kHdThread handle is signaled once its thread has run ExitThread.
 // Runs with the wait lock held, which is what guards exited/exit_code and wakes the waiters.
 bool thread_signaled_locked(void* hthread);

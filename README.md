@@ -26,7 +26,7 @@ The launcher takes care of the steps normally involved in setting up a static re
 
 All four games use the same native runtime and launcher, with separate installations, settings, saves, mods and shader caches.
 
-The current release targets Linux x86-64. Native Linux is the default backend for all four games. An optional Proton/UMU compatibility backend remains available for Xenoblade 2. A Windows version of the launcher is planned.
+The current release targets Linux x86-64. Native Linux is the default backend for all four games. An optional Proton/UMU compatibility backend remains available for Xenoblade 2. Native Windows x64 support is in development, but the complete Setup and Play workflow is not yet available as a supported release.
 
 ## Features
 
@@ -34,8 +34,10 @@ The current release targets Linux x86-64. Native Linux is the default backend fo
 
 - Guided Setup, from importing the game files to recompiling the executable and preparing shaders.
 - Automatic download and verification of the compatible recompilation payload and required managed components.
-- Incremental rebuilds. Setup reuses valid compiled modules and shader caches instead of recompiling the entire game whenever something changes.
-- Built-in UNBURGER installation with support for compatible local patch archives, as well as update and rollback controls where available.
+- Parallel Setup and incremental rebuilds, with build concurrency chosen from available CPU and memory resources. Valid compiled modules, dependency information and shader caches are reused; runtime-only changes can rebuild and relink without lifting unchanged game code again.
+- Build and cache identity checks detect changes to runtime sources, compiler inputs and game modules before reusing a compiled executable.
+- Launcher update checks through GitHub Releases, with verified installation and rollback for managed AppImages.
+- Built-in UNBURGER installation with support for compatible local patch archives, update and rollback controls, and **Force Update** to refresh release metadata and reinstall a compatible patch. Original installations work without UNBURGER.
 - Mod management with ZIP and folder imports, load order, enable/disable controls, cheats and conflict reporting.
 - Per-game graphics, audio and input settings, save folder access and diagnostics.
 - Optional NVIDIA DLSS installation directly from the graphics settings.
@@ -45,9 +47,21 @@ The current release targets Linux x86-64. Native Linux is the default backend fo
 
 Press **F1** while playing to open the recompilation settings menu. Many settings can be changed without restarting the game.
 
-The native runtime supports configurable rendering and output resolution, frame rate settings, AMD FSR 3.1, NVIDIA DLSS and DLAA on compatible hardware. It also provides shader and graphics pipeline preparation during Setup, with on-demand translation and compilation for new shaders and pipelines encountered during gameplay. Prepared shaders and pipeline caches are reused in later sessions. Keyboard and mouse controls, gamepad support and configurable bindings are available across all four games. Some settings and enhancements are specific to individual games.
+The native runtime supports configurable rendering and output resolution, frame rate settings, AMD FSR 3.1, NVIDIA DLSS and DLAA on compatible hardware. It also provides shader and graphics pipeline preparation during Setup, with on-demand translation and compilation for new shaders and pipelines encountered during gameplay. Prepared shaders and pipeline caches are reused in later sessions. Pipeline preparation prioritises recorded and immediately needed graphics work, with configurable Balanced and Smooth preparation modes. Keyboard and mouse controls, gamepad support and configurable bindings are available across all four games. Some settings and enhancements are specific to individual games.
 
 DLSS requires two NVIDIA components: the NGX Runtime and the NGX Build SDK. The launcher can download both through its **Install DLSS** action. Once installed, rebuild the runtime and relink the game using the action provided in the launcher. This does not require lifting the game code again.
+
+### Performance and frame pacing
+
+The shared native renderer supports asynchronous command submission and configurable presentation lead. On a GeForce RTX 4090, gameplay testing across all four games showed substantially better frame pacing with the following explicit settings in the installation's `nxrt.ini`:
+
+```ini
+[nvn]
+mirror_capture = on
+present_ahead = 1
+```
+
+These are optional performance settings, not universal defaults. Mirror capture consumes additional memory, and rendering correctness and stability can depend on the title, GPU and driver. If you see flickering, incorrect textures or instability, restore the previous settings or try `present_ahead = 0`. Keep the existing automatic memory-budget policy on hardware that has not been validated. See the [INI reference](docs/INI_REFERENCE.md) for the actual defaults and configuration precedence.
 
 ### Xenoblade 2 enhancements
 
@@ -98,7 +112,7 @@ UNBURGER is optional. You can also play without it and use the other launcher fe
 
 ### Requirements
 
-You'll need a 64-bit x86 Linux system with a Vulkan-capable GPU and suitable drivers, Python 3, a native C/C++ toolchain, CMake, Ninja and pkg-config. Setup checks for the development libraries for Opus, libvpx, Vorbis, Ogg and dav1d before building the native runtime. See the [build instructions](docs/BUILD.md) for the toolchain details.
+You'll need a 64-bit x86 Linux system with a Vulkan-capable GPU and suitable drivers, a native C/C++ toolchain, CMake, Ninja and pkg-config. Setup checks for the development libraries for Opus, libvpx, Vorbis, Ogg and dav1d before building the native runtime. The AppImage build includes a verified portable CPython 3.13.18 payload for Setup and targets a GLIBC 2.35 baseline (Ubuntu 22.04 or compatible); source builds can use a supported host Python. Setup-built game executables also depend on the host's compiler and libraries. See the [build instructions](docs/BUILD.md) for details.
 
 Allow enough disk space for your game data, compiled executable, intermediate build files and shader caches. An internet connection is needed for components and mods that are not already available locally.
 
@@ -114,11 +128,11 @@ Download the AppImage from this repository's Releases page, make it executable i
 4. Start Setup. The launcher prepares the game files, installs the selected patches, recompiles the game and prepares its shaders.
 5. Once Setup finishes, press **Play**.
 
-The first Setup can take a while, depending on your hardware and the amount of shader and pipeline preparation required. Subsequent launches reuse the prepared executable and caches. Some pipelines can only be discovered during gameplay and prepared on a later Setup or launch. Run Setup again when a patch or runtime update requires it. There is normally no need to remove your existing installation or clear its caches.
+The first Setup can take a while, depending on your hardware and the amount of shader and pipeline preparation required. Compilation is parallel and subsequent Setup runs reuse unchanged objects and compatible caches. Subsequent launches reuse the prepared executable and caches. Some pipelines can only be discovered during gameplay and prepared on a later Setup or launch. Run Setup again when a patch or runtime update requires it. There is normally no need to remove your existing installation or clear its caches.
 
 ## How static recompilation works
 
-The game originally runs ARM64 machine code. Static recompilation translates that code ahead of time into code that can run on an x86-64 PC. The launcher uses the recompilation tools from the upstream project and builds a native Linux executable from their output. The shared runtime implements the services the game expects from the console, with Vulkan handling the graphics.
+The game originally runs ARM64 machine code. Static recompilation translates that code ahead of time into code that can run on an x86-64 PC. The launcher uses the recompilation tools from the upstream project and builds a native Linux executable from their output. The shared runtime also contains platform-specific Windows implementations, which are not yet part of the supported release workflow. The shared runtime implements the services the game expects from the console, with Vulkan handling the graphics.
 
 This reduces some of the CPU overhead associated with conventional emulation. The original game logic and assets still come from your own game files. Performance depends on your hardware, drivers and the scene being rendered. Shader and pipeline compilation can still cause stutter during gameplay, particularly when visiting new areas. Frame pacing and rendering performance vary between the four games, and some graphics enhancements are experimental.
 

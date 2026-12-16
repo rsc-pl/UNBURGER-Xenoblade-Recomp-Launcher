@@ -229,6 +229,7 @@ void real_set(uint64_t page) {
 
 // MEM_COMMIT pages [p0, p1) of the primary view. g_heap_mu held, or the page already claimed by heap_fault.
 bool commit_pages_locked(uint64_t p0, uint64_t p1) {
+    bool committed = false;
     for (uint64_t p = p0; p < p1;) {
         if (real_test(p)) {
             ++p;
@@ -244,8 +245,11 @@ bool commit_pages_locked(uint64_t p0, uint64_t p1) {
         }
         for (uint64_t r = p; r < q; ++r) real_set(r);
         g_real_bytes.fetch_add(len, std::memory_order_relaxed);
+        committed = true;
         p = q;
     }
+    // A large span may have treated these pages as uncommitted and filled zeros: the next read must refill it.
+    if (committed) ww::note_map_change();
     return true;
 }
 
@@ -575,6 +579,7 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
                 std::fill(g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p0), g_heap_cls.begin() + static_cast<std::ptrdiff_t>(p1),
                           np == PAGE_NOACCESS ? uint8_t{1} : np == PAGE_READWRITE ? uint8_t{3} : uint8_t{2});
                 g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
+                ww::note_map_change();
                 return true;
             }
         }
@@ -607,6 +612,7 @@ bool protect(uint64_t addr, uint64_t size, Prot p) {
         }
         cur = chunk_end;
     }
+    ww::note_map_change();
     return true;
 }
 
@@ -797,6 +803,7 @@ bool heap_commit(uint64_t offset, uint64_t size) {
         }
     }
     g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
+    ww::note_map_change();
     return true;
 }
 
@@ -840,6 +847,7 @@ bool heap_decommit(uint64_t offset, uint64_t size) {
         g_heap_epoch.fetch_add(1, std::memory_order_seq_cst);
         p = run;
     }
+    ww::note_map_change();
     return true;
 }
 

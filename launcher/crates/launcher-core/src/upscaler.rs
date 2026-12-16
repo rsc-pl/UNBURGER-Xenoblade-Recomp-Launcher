@@ -629,29 +629,55 @@ pub fn ngx_rebuild_required_from(sdk_ready: bool, build: NgxBuildState) -> bool 
     sdk_ready && build == NgxBuildState::WithoutNgx
 }
 
+/// Model fields from `ngx-status.txt`: requested and effective hints are separate from the runtime line
+/// captured as `actual_model`, which stays `unconfirmed` when no runtime line was observed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DlssRuntimeModelReport {
+    pub requested_model: String,
+    pub effective_model: String,
+    pub mode: String,
+    pub runtime: String,
+    pub actual_model: String,
+    pub overridden: String,
+}
+
 /// The state the runtime last reported. It is written next to the log at start-up, so the launcher
 /// can separate a real driver or device refusal from files that merely exist.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DlssRuntimeReport {
-    Active,
+    Active { model: DlssRuntimeModelReport },
     Unsupported(String),
     DriverFailure(String),
 }
 
-/// Read `<install>/work/ngx-status.txt`. The runtime writes `state=` and optional `detail=` lines.
+/// Read `<install>/work/ngx-status.txt`. The runtime writes `state=`, optional `detail=` and the
+/// requested/effective/actual model fields. Older files without the model fields remain valid.
 pub fn read_dlss_runtime_report(path: &Path) -> Option<DlssRuntimeReport> {
     let text = fs::read_to_string(path).ok()?;
     let mut state = None;
     let mut detail = String::new();
+    let mut model = DlssRuntimeModelReport::default();
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("state=") {
             state = Some(value.trim().to_string());
         } else if let Some(value) = line.strip_prefix("detail=") {
             detail = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("requested_model=") {
+            model.requested_model = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("effective_model=") {
+            model.effective_model = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("mode=") {
+            model.mode = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("runtime=") {
+            model.runtime = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("actual_model=") {
+            model.actual_model = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("overridden=") {
+            model.overridden = value.trim().to_string();
         }
     }
     match state.as_deref()? {
-        "active" => Some(DlssRuntimeReport::Active),
+        "active" => Some(DlssRuntimeReport::Active { model }),
         "unsupported" => Some(DlssRuntimeReport::Unsupported(detail)),
         "driver_failure" => Some(DlssRuntimeReport::DriverFailure(detail)),
         _ => None,
@@ -831,7 +857,7 @@ pub fn dlss_support_from(
     };
     if selected {
         match report {
-            Some(DlssRuntimeReport::Active) => {
+            Some(DlssRuntimeReport::Active { .. }) => {
                 return DlssSupport::Active {
                     library: Some(library.to_path_buf()),
                 }
@@ -1633,7 +1659,9 @@ mod tests {
                 NgxBuildState::WithNgx,
                 Some(&library),
                 true,
-                Some(DlssRuntimeReport::Active),
+                Some(DlssRuntimeReport::Active {
+                    model: DlssRuntimeModelReport::default()
+                }),
                 &dirs
             ),
             DlssSupport::Active {
@@ -1645,7 +1673,9 @@ mod tests {
                 NgxBuildState::WithNgx,
                 Some(&library),
                 false,
-                Some(DlssRuntimeReport::Active),
+                Some(DlssRuntimeReport::Active {
+                    model: DlssRuntimeModelReport::default()
+                }),
                 &dirs
             ),
             DlssSupport::AvailableInactive {
@@ -1658,7 +1688,9 @@ mod tests {
                 NgxBuildState::WithoutNgx,
                 Some(&library),
                 true,
-                Some(DlssRuntimeReport::Active),
+                Some(DlssRuntimeReport::Active {
+                    model: DlssRuntimeModelReport::default()
+                }),
                 &dirs
             ),
             DlssSupport::NotCompiled,
@@ -1669,7 +1701,9 @@ mod tests {
                 NgxBuildState::WithNgx,
                 None,
                 true,
-                Some(DlssRuntimeReport::Active),
+                Some(DlssRuntimeReport::Active {
+                    model: DlssRuntimeModelReport::default()
+                }),
                 &dirs
             ),
             DlssSupport::MissingFiles {
@@ -1782,7 +1816,27 @@ mod tests {
         fs::write(&path, "state=active\n").unwrap();
         assert_eq!(
             read_dlss_runtime_report(&path),
-            Some(DlssRuntimeReport::Active)
+            Some(DlssRuntimeReport::Active {
+                model: DlssRuntimeModelReport::default()
+            })
+        );
+        fs::write(
+            &path,
+            "state=active\ndetail=/runtime\nrequested_model=L\neffective_model=default\nmode=Performance\nruntime=310.9.16\nactual_model=Preset_K\noverridden=drs\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_dlss_runtime_report(&path),
+            Some(DlssRuntimeReport::Active {
+                model: DlssRuntimeModelReport {
+                    requested_model: "L".into(),
+                    effective_model: "default".into(),
+                    mode: "Performance".into(),
+                    runtime: "310.9.16".into(),
+                    actual_model: "Preset_K".into(),
+                    overridden: "drs".into(),
+                }
+            })
         );
         fs::write(&path, "state=unsupported\ndetail=non-NVIDIA GPU\n").unwrap();
         assert_eq!(

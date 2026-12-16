@@ -27,8 +27,9 @@ explicit consent, verify every download, and never turn a report or an archive i
 - `cargo test` performs **no network I/O**. HTTP is behind `HttpTransport`; tests inject fake
   transports that return recorded text or a hard failure.
 - Real network access exists only in the Proton manager, the Setup package bootstrap and the
-  launcher-release updater, and only when the user requests a check/download. The launcher-release
-  endpoint is unconfigured by default.
+  launcher-release updater. The updater reads the official GitHub Releases API once at startup and
+  on an explicit check; a download or a replacement still requires the user's action. A local-file
+  or HTTPS index selected with `XC2_LAUNCHER_RELEASE_INDEX` replaces that discovery source.
 - Downloads are written to staging, verified, then atomically installed. A failed checksum aborts
   without replacing the active runner, payload or launcher image.
 - GE-Proton assets are verified with SHA-512 where the release metadata provides it; the pinned
@@ -51,7 +52,8 @@ explicit consent, verify every download, and never turn a report or an archive i
   saves, mods or voice packs, and a launcher update replaces only the managed launcher image.
 - A launcher release replaces only the managed AppImage file after checksum and payload
   verification, keeps the previous image for rollback, and touches no game, save, configuration or
-  UNBURGER path. A development or extracted executable is refused with manual instructions.
+  UNBURGER path. A development or extracted executable is refused an in-place replacement and is
+  offered the official release download instead.
 - Proton runners install under the managed XDG data root; staging and backup paths are siblings of
   the final directory so renames stay on one filesystem.
 - The launcher never uses `sudo`, never modifies system directories, and never requires root.
@@ -68,6 +70,9 @@ explicit consent, verify every download, and never turn a report or an archive i
   the variables the backend contract names. Secrets are not inherited by default.
 - Setup and launcher-release workers are owned by core services; the GUI only requests them.
 - A Windows `python.exe`/`zig.exe` is reported as unusable rather than executed under Proton.
+  A bundled managed Python payload is used only after its pinned manifest, file hashes,
+  architecture, ABI, GLIBC baseline, licences and imports verify; it runs in place with no
+  network access.
 - A Windows `spirv_harness.exe` is never spawned directly on Linux. The effective harness must
   be an ELF; the only fallback is a player-selected managed-Proton wrapper
   (`umu-run <exe> "$@"`). Likewise `xc2_boot.exe` runs headless only through
@@ -125,7 +130,11 @@ explicit consent, verify every download, and never turn a report or an archive i
 
 - No `sudo`, setuid helper, system service, kernel module or firewall change is used.
 - The package plan installs only launcher-owned files under `/usr`; it never owns `$HOME` or
-  `$XDG_*`, and never bundles game data, Proton, Python, Zig or the payload.
+  `$XDG_*`, and never bundles game data, Proton, Zig or the upstream setup payload. The packaged
+  Python is the verified project Python payload, not a developer-specific installation or system Python.
+- The release build checks every packaged ELF for the selected GLIBC, GLIBCXX and CXXABI
+  ceilings, dependency closure, RPATH and RUNPATH restrictions, and unexpected core or host
+  libraries before the image is written and again after extraction.
 - The launcher uses Iced with the host graphics stack. It needs no GPU device or extra driver privileges to start; a game run needs a working Vulkan driver.
 - A packager should build in a clean chroot without `-C target-cpu=native`.
 

@@ -630,6 +630,11 @@ inline void* _aligned_realloc(void* p, SIZE_T size, SIZE_T alignment) {
 SIZE_T GetWriteWatch(ULONG reset_flag, void* base_addr, SIZE_T region_size, void** addresses, ULONG_PTR* count_elements, ULONG* granularity);
 SIZE_T ResetWriteWatch(void* base_addr, SIZE_T region_size);
 bool nxrt_ww_fast();   // write watch through the kernel (userfaultfd async WP + PAGEMAP_SCAN) instead of page faults
+// One acquisition of the region table for the page tracker's arm of a VAMM range (mem/write_watch.cpp): checks that
+// every page of [base, base+size) is committed private read-write (or read-only with `armed`, i.e. already armed by
+// the caller) and re-arms its write watch. 0 armed; 1 a page is not ours to take (nothing changed); 2 the table
+// stayed busy for wait_ms (nothing changed; the caller reads the pool for that bind instead).
+int ww_arm_kernel(void* base, SIZE_T size, int armed, int wait_ms);
 
 // ---- file mappings / sections (mem/memory.cpp heap + alias views) -----------------------------------------------------
 // A pagefile-backed section is a memfd of the requested size; a view is an MAP_SHARED mapping, optionally at a fixed

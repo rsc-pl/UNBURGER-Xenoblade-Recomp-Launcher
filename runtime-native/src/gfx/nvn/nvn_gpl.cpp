@@ -62,6 +62,7 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_keyfile.h"
 #include "nvn_pipeline.h"
+#include "nvn_prep_mode.h"
 
 namespace nxrt::nvn::be::gpu {
 namespace {
@@ -91,6 +92,7 @@ struct Entry {
 std::mutex g_mu;
 std::condition_variable g_cv;
 bool g_inited = false, g_enabled = false, g_stop = false, g_lto = false, g_cold = true;
+size_t g_cold_max = 0;                 // speculative cold jobs kept at most ([nvn] gpl_cold_max; 0 = unlimited)
 std::atomic<bool> g_on{false};
 std::atomic<bool> g_discard{false};
 std::atomic<bool> g_prepare_cache{false};      // shader preparation keeps what it compiled in the pipeline cache file ([nvn] prepare_cache)
@@ -109,6 +111,10 @@ std::unordered_map<uint64_t, std::vector<GraphicsKey>> g_resolve_pending;
 std::atomic<int64_t> g_frame_seen_ns{0};      // when the replay last saw the present count move
 std::deque<std::function<void()>> g_pre_q;     // parts of the key file's pipelines (gpl_prebuild): after the hot programs, before the cold ones
 std::deque<Job> g_hot_q, g_cold_q;    // hot: programs a command buffer was recorded with (oldest first); cold: set but not yet bound (newest first)
+// [nvn] prep_mode: the order the part queues are served in. Smooth holds the guessed parts (cold) while frames flow and a waiting
+// draw or a recorded command buffer needs a part; the key-file parts, the prewarm and every draw-side link keep their schedule.
+PrepMode g_prep_mode = PrepMode::Balanced;
+int64_t g_cold_held_since_ns = 0;     // guarded by g_mu: when the cold lane first had to give way; 0 when it did not
 std::vector<RasterKey> g_rasters;
 // Defined with the prepare reader below: the raster states a recorded run used, appended to `out`, so the live set starts with them.
 void seed_key_file_rasters(std::vector<RasterKey>* out);
@@ -137,6 +143,15 @@ int g_running = 0;                         // jobs being built by the workers ri
 
 // Tells the overlay how much shader work is waiting (queued + running). Caller holds g_mu.
 void publish_backlog_locked() { nxrt::gfx::set_shader_backlog(static_cast<int>(g_exact_q.size() + g_hot_q.size() + g_pre_q.size() + g_cold_q.size() + g_up_q.size()) + g_running + g_up_running); }
+
+// Keeps the speculative cold queue bounded: the oldest guesses go first. Hot parts (a recorded command buffer or a waiting draw) are
+// never dropped, and a dropped program is queued again when it is bound or its parts are built at the draw. Caller holds g_mu.
+void trim_cold_locked() {
+    if (g_cold_max == 0 || g_cold_q.size() <= g_cold_max) return;
+    const size_t drop = g_cold_q.size() - g_cold_max;
+    g_cold_q.erase(g_cold_q.begin(), g_cold_q.begin() + static_cast<std::ptrdiff_t>(drop));
+    g_stats.jobs_dropped += drop;
+}
 
 thread_local const GraphicsKey* t_link_key = nullptr;      // the draw being linked on this thread, for the log line of a slow part
 
@@ -529,6 +544,40 @@ void run_job(const Job& j) {
     }
 }
 
+int64_t prep_starve_ms() {
+    static const int64_t ms = std::clamp<int64_t>(config_get_int("nvn", "prep_starve_ms", 2000), 0, 60000);
+    return ms;
+}
+
+int64_t clock_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(); }
+
+// g_mu held. The next queue to serve, with the cold-lane hold timer advanced. PrepChoice::None: no queue has work.
+PrepChoice pick_locked() {
+    const bool sync_q = !g_exact_q.empty(), imm_q = !g_hot_q.empty();
+    const bool key_q = !g_pre_q.empty(), cold_q = g_cold && !g_cold_q.empty();
+    const bool frames = frames_flowing();
+    const int64_t now = clock_ns();
+    const int64_t starve_ms = prep_starve_ms();
+    const int64_t held_ms = g_cold_held_since_ns ? (now - g_cold_held_since_ns) / 1000000 : 0;
+    const PrepChoice choice = prep_choose(g_prep_mode, frames, sync_q, imm_q, key_q, cold_q, held_ms, starve_ms);
+    // The cold lane (a program set but not drawn yet) gives way only while a waiting draw or a recorded command
+    // buffer needs a part and frames are flowing. The timer bounds that wait for as long as those conditions hold,
+    // including across Balanced/Smooth switches: a switch never restarts it, or rapid toggling could postpone a
+    // guessed part forever. A Balanced worker keeps a timer started by an earlier Smooth period; it only starts one
+    // when the mode is Smooth.
+    const bool cold_waiting = cold_q && (sync_q || imm_q) && frames;
+    if (!cold_waiting) {
+        g_cold_held_since_ns = 0;
+    } else if (g_prep_mode == PrepMode::Smooth) {
+        if (g_cold_held_since_ns == 0) {
+            g_cold_held_since_ns = now;
+        } else if (choice == PrepChoice::ColdParts && starve_ms > 0 && held_ms >= starve_ms) {
+            g_cold_held_since_ns = now;           // one guessed part per window; the next one waits again
+        }
+    }
+    return choice;
+}
+
 void worker_main() {
     log_set_thread_name("nvn-gpl");
     set_compile_thread_priority();
@@ -536,20 +585,21 @@ void worker_main() {
         Job j;
         {
             std::unique_lock<std::mutex> lk(g_mu);
-            if (!ab_pause_on()) {
-                g_cv.wait(lk, [] { return g_stop || !g_exact_q.empty() || !g_hot_q.empty() || !g_pre_q.empty() || (g_cold && !g_cold_q.empty()); });
+            PrepChoice choice = PrepChoice::None;
+            for (;;) {
                 if (g_stop) return;
-            } else {
-                for (;;) {
-                    if (g_stop) return;
-                    if ((!g_exact_q.empty() || !g_hot_q.empty() || !g_pre_q.empty() || (g_cold && !g_cold_q.empty())) && !workers_paused()) break;
+                if (ab_pause_on() && workers_paused()) {
                     g_cv.wait_for(lk, std::chrono::milliseconds(20));
+                    continue;
                 }
+                choice = pick_locked();
+                if (choice != PrepChoice::None) break;
+                if (ab_pause_on()) g_cv.wait_for(lk, std::chrono::milliseconds(20));
+                else g_cv.wait(lk);
             }
-            if (!g_exact_q.empty() || (g_hot_q.empty() && !g_pre_q.empty())) {
-                auto& q = !g_exact_q.empty() ? g_exact_q : g_pre_q;
-                std::function<void()> fn = std::move(q.front());
-                q.pop_front();
+            if (choice == PrepChoice::SyncDep) {
+                std::function<void()> fn = std::move(g_exact_q.front());
+                g_exact_q.pop_front();
                 ++g_running;
                 publish_backlog_locked();
                 lk.unlock();
@@ -561,12 +611,26 @@ void worker_main() {
                 pace_after_build();
                 continue;
             }
-            if (!g_hot_q.empty()) {
+            if (choice == PrepChoice::KeyfileParts) {
+                std::function<void()> fn = std::move(g_pre_q.front());
+                g_pre_q.pop_front();
+                ++g_running;
+                publish_backlog_locked();
+                lk.unlock();
+                fn();
+                lk.lock();
+                --g_running;
+                publish_backlog_locked();
+                lk.unlock();
+                pace_after_build();
+                continue;
+            }
+            if (choice == PrepChoice::ColdParts) {
+                j = g_cold_q.back();             // the programs set last belong to the area being loaded now, which is drawn next
+                g_cold_q.pop_back();
+            } else {                             // PrepChoice::Imminent
                 j = g_hot_q.front();
                 g_hot_q.pop_front();
-            } else {                                 // the programs set last belong to the area being loaded now, which is drawn next
-                j = g_cold_q.back();
-                g_cold_q.pop_back();
             }
             ++g_running;
             publish_backlog_locked();
@@ -635,6 +699,8 @@ void init_once() {
     g_enabled = config_get_bool("nvn", "gpl", true) && device().features().graphics_pipeline_library;
     g_lto = config_get_bool("nvn", "gpl_lto", false);
     g_cold = config_get_bool("nvn", "gpl_cold", true);
+    g_cold_max = static_cast<size_t>(std::clamp<int64_t>(config_get_int("nvn", "gpl_cold_max", 16384), 0, 1000000));
+    g_prep_mode = prep_mode_from_string(config_get_str("nvn", "prep_mode", "balanced"));
     {
         const std::string m = config_get_str("nvn", "gpl_upgrade", "whole");
         g_up_mode = (m == "off" || m == "false" || m == "0") ? UpMode::Off : (m == "lto") ? UpMode::Lto : UpMode::Whole;
@@ -655,14 +721,20 @@ void init_once() {
                 g_rasters.size(), g_rasters.size() - 1);
     }
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    const int64_t want = config_get_int("nvn", "gpl_threads", std::clamp<int64_t>(hw / 6, 1, 4));
+    const int64_t want = std::clamp<int64_t>(config_get_int("nvn", "gpl_threads", std::clamp<int64_t>(hw / 6, 1, 4)), 1, 8);
     for (int64_t i = 0; i < want; ++i) g_workers.emplace_back(worker_main);
     if (g_up_mode != UpMode::Off) {
-        const int64_t nup = config_get_int("nvn", "gpl_upgrade_threads", 1);
+        const int64_t nup = std::clamp<int64_t>(config_get_int("nvn", "gpl_upgrade_threads", 1), 0, 4);
         for (int64_t i = 0; i < nup; ++i) g_up_workers.emplace_back(upgrade_main);
     }
     NXLOG_I(kTag, "pipeline libraries on: %zu background threads%s; linked pipelines are replaced by %s", g_workers.size(), g_lto ? ", link-time optimisation requested" : "",
             g_up_mode == UpMode::Off ? "nothing (gpl_upgrade is off)" : g_up_mode == UpMode::Lto ? "link-time optimised links" : "whole pipelines");
+    if (g_prep_mode == PrepMode::Smooth) {
+        NXLOG_I(kTag, "prep mode: smooth; parts of programs set but not drawn wait while frames flow and a waiting draw or a recorded command buffer needs a part (one still runs every %lld ms)",
+                static_cast<long long>(prep_starve_ms()));
+    } else {
+        NXLOG_I(kTag, "prep mode: balanced");
+    }
 }
 
 // A draw used raster flags the prebuilt parts were not made for: later programs get them ahead too, and so do the recent ones.
@@ -678,11 +750,39 @@ void learn_raster(const RasterKey& r) {
         g_cold_q.push_back(j);
         ++g_stats.jobs;
     }
+    trim_cold_locked();
     publish_backlog_locked();
     g_cv.notify_all();
 }
 
 }  // namespace
+
+void compile_pace_after_build() { pace_after_build(); }
+
+bool prep_mode_set(const char* value) {
+    if (!value) return false;
+    const std::string requested(value);
+    if (requested != "balanced" && requested != "smooth") return false;
+    const PrepMode mode = requested == "smooth" ? PrepMode::Smooth : PrepMode::Balanced;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_inited || !g_enabled) return false;
+        if (g_prep_mode == mode) return true;
+        // Every queue keeps its items and order. The cold-lane wait timer is deliberately not reset: it bounds the
+        // wait across switches, so repeated toggling cannot postpone a guessed part forever.
+        g_prep_mode = mode;
+        changed = true;
+    }
+    if (changed) NXLOG_I(kTag, "prep mode -> %s (live; queued work kept)", requested.c_str());
+    g_cv.notify_all();
+    return true;
+}
+
+const char* prep_mode_live() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_prep_mode == PrepMode::Smooth ? "smooth" : "balanced";
+}
 
 void set_compile_thread_priority(bool background) {
 #if defined(_WIN32)
@@ -742,6 +842,7 @@ static void queue_program(const std::array<const ShaderInfo*, 3>& prog, bool fro
     g_stats.jobs += jobs.size();
     auto& q = front ? g_hot_q : g_cold_q;
     q.insert(q.end(), jobs.begin(), jobs.end());
+    if (!front) trim_cold_locked();
     publish_backlog_locked();
     g_cv.notify_all();
 }
@@ -979,7 +1080,8 @@ RasterKey raster_of(const GraphicsKey& key) {
     r.neg = key.depth_neg_one;
     return r;
 }
-// Background thread: the four parts of a key, each unless it is built, being built or queued for a draw already.
+// Background thread: the two shader parts of a key, each unless it is built, being built or queued for a draw already. The cheap
+// vertex-input and fragment-output parts are made at the draw, as the link path does.
 void prebuild_parts(const GraphicsKey& key, const ProgLayout& pl) {
     if (!link_eligible(key)) return;
     StageModules sm;
@@ -989,11 +1091,10 @@ void prebuild_parts(const GraphicsKey& key, const ProgLayout& pl) {
         return;
     }
     const RasterKey r = raster_of(key);
-    const std::string keys[4] = {pre_key(sm, pl, r), fs_key(sm, pl), vi_key(key), fo_key(key)};
-    const std::function<VkPipeline()> builds[4] = {
-        [&] { return build_pre(sm.m[0], sm.m[2], pl, r); }, [&] { return build_fs(sm.m[1], pl); },
-        [&] { return build_vi(key); }, [&] { return build_fo(key); }};
-    for (int i = 0; i < 4; ++i) {
+    const std::string keys[2] = {pre_key(sm, pl, r), fs_key(sm, pl)};
+    const std::function<VkPipeline()> builds[2] = {
+        [&] { return build_pre(sm.m[0], sm.m[2], pl, r); }, [&] { return build_fs(sm.m[1], pl); }};
+    for (int i = 0; i < 2; ++i) {
         {
             std::lock_guard<std::mutex> lk(g_mu);
             if (g_stop) return;
@@ -1171,7 +1272,6 @@ using ProgKey = std::array<uint64_t, 3>;
 struct KeyFileParts {
     bool read = false;
     size_t records = 0;
-    uint64_t digest = 1469598103934665603ull;                   // over the exact build set: parts and whole-only records
     std::vector<RasterKey> rasters;                             // every raster state a recorded draw used
     std::map<ProgKey, std::vector<RasterKey>> by_program;       // the states each recorded program was drawn with
     std::vector<KeyRec> whole;                                  // xfb or no fragment stage: the part scheme cannot express these
@@ -1242,33 +1342,8 @@ void read_key_file_parts(const std::string& path, KeyFileParts* out) {
             if (seen.insert(keyfile::digest(k)).second) unique.push_back(k);
         out->compute.swap(unique);
     }
-    // The digest names the exact build set, not the file bytes: Play appending a key whose program and flags are already covered
-    // must not invalidate a finished preparation (which would cost another full pass for nothing).
-    uint64_t& d = out->digest;
-    for (auto& [prog, rs] : out->by_program) {
-        std::sort(rs.begin(), rs.end(), [](const RasterKey& a, const RasterKey& b) {
-            return a.poly != b.poly ? a.poly < b.poly : a.clamp != b.clamp ? a.clamp < b.clamp : a.neg < b.neg;
-        });
-        rs.erase(std::unique(rs.begin(), rs.end(), same_raster), rs.end());
-        for (const RasterKey& rk : rs) {
-            key_digest_mix(&d, prog[0]);
-            key_digest_mix(&d, prog[1]);
-            key_digest_mix(&d, prog[2]);
-            key_digest_mix(&d, static_cast<uint64_t>(rk.poly) | (static_cast<uint64_t>(rk.clamp) << 8) | (static_cast<uint64_t>(rk.neg) << 16));
-        }
-    }
-    // A new whole-only record is a pipeline the next preparation must build, so it has to invalidate a finished marker.
-    for (const KeyRec& k : out->whole) {
-        for (uint64_t h : k.h) key_digest_mix(&d, h);
-        key_digest_mix(&d, k.uint_samplers);
-        for (size_t i = 0; i < kKeyRestBytes; ++i) key_digest_mix(&d, k.rest[i]);
-    }
-    // A compute record is its own build unit; a new one must invalidate the marker too.
-    for (const KeyRec& k : out->compute) {
-        for (uint64_t h : k.h) key_digest_mix(&d, h);
-        key_digest_mix(&d, k.uint_samplers);
-        for (size_t i = 0; i < kKeyRestBytes; ++i) key_digest_mix(&d, k.rest[i]);
-    }
+    // The build-set digest is computed by effective_build_set once the static program list is known: a key-file record
+    // that only repeats a program/state pair the list already prepares must not invalidate a finished preparation.
     NXLOG_I(kTag, "key file %s: %zu record(s), %zu program(s), %zu raster state(s), %zu whole-only record(s) (stream-out or no fragment stage), %zu compute record(s)",
             path.c_str(), out->records, out->by_program.size(), out->rasters.size(), out->whole.size(), out->compute.size());
 }
@@ -1287,20 +1362,68 @@ void seed_key_file_rasters(std::vector<RasterKey>* out) {
         if (!known) out->push_back(rk);
     }
 }
+
+// The build set the preparation actually covers: every program in the list at the raster state(s) recorded for it, or the
+// default state when the key file names none, plus the whole-only and compute records. Key-file growth that repeats a
+// program/state pair already in this set (Play appending a key for a program the static list already prepares at the
+// default state) leaves it unchanged, so the next launch does not run the whole preparation again.
+struct BuildSet {
+    uint64_t digest = 1469598103934665603ull;
+    size_t units = 0;
+};
+
+BuildSet effective_build_set(const std::vector<ProgHashes>& progs, const KeyFileParts& keys) {
+    BuildSet out;
+    std::set<ProgKey> programs;
+    for (const ProgHashes& p : progs) programs.insert(ProgKey{p.vs, p.fs, p.gs});
+    const RasterKey default_state{};
+    for (const ProgKey& prog : programs) {
+        auto it = keys.by_program.find(prog);
+        const auto mix_state = [&](const RasterKey& rk) {
+            for (uint64_t h : prog) key_digest_mix(&out.digest, h);
+            key_digest_mix(&out.digest,
+                           static_cast<uint64_t>(rk.poly) | (static_cast<uint64_t>(rk.clamp) << 8) | (static_cast<uint64_t>(rk.neg) << 16));
+            ++out.units;
+        };
+        if (it == keys.by_program.end()) mix_state(default_state);
+        else {
+            auto states = it->second;             // the file appends states in first-use order; hash them by value so an
+            std::sort(states.begin(), states.end(), [](const RasterKey& a, const RasterKey& b) {   // append cannot reorder the set
+                return a.poly != b.poly ? a.poly < b.poly : a.clamp != b.clamp ? a.clamp < b.clamp : a.neg < b.neg;
+            });
+            for (const RasterKey& rk : states) mix_state(rk);
+        }
+    }
+    for (const KeyRec& k : keys.whole) {
+        for (uint64_t h : k.h) key_digest_mix(&out.digest, h);
+        key_digest_mix(&out.digest, k.uint_samplers);
+        for (size_t i = 0; i < kKeyRestBytes; ++i) key_digest_mix(&out.digest, k.rest[i]);
+        ++out.units;
+    }
+    for (const KeyRec& k : keys.compute) {
+        for (uint64_t h : k.h) key_digest_mix(&out.digest, h);
+        key_digest_mix(&out.digest, k.uint_samplers);
+        for (size_t i = 0; i < kKeyRestBytes; ++i) key_digest_mix(&out.digest, k.rest[i]);
+        ++out.units;
+    }
+    return out;
+}
 }  // namespace
 
-// The state file next to the program list: which GPU and driver the preparation ran on, which key-file build set it covered, and whether it
-// finished. The key changes with the GPU, the driver version, the pipeline cache UUID (a driver update changes it), the version of the build
-// scheme in this file, and the key file's build set (a new area's program/state pair, a whole-only record or a compute record invalidates a
-// finished preparation). Scheme 5 added the compute pass (the menu and post-process compute pipelines, below).
+// The state file next to the program list: which GPU and driver the preparation ran on, which build set it covered, and whether it
+// finished. The key changes with the GPU, the driver version, the pipeline cache UUID (a driver update changes it), the version of
+// the build scheme in this file, and the effective build set (a new program/state pair, a whole-only record or a compute record
+// invalidates a finished preparation). A key-file record that only repeats a program/state pair the static list already prepares
+// does not: Play appends those as it draws, and replaying the same parts on the next launch is wasted work. Scheme 5 added the
+// compute pass (the menu and post-process compute pipelines, below).
 constexpr int kPrepareScheme = 5;
-std::string prepare_key(uint64_t programs, const KeyFileParts& keys, size_t rasters) {
+std::string prepare_key(uint64_t programs, const KeyFileParts& keys, size_t rasters, const BuildSet& build) {
     const VkPhysicalDeviceProperties& p = device().properties();
     char uuid[40];
     for (int i = 0; i < 16; ++i) std::snprintf(uuid + 2 * i, 3, "%02x", p.pipelineCacheUUID[i]);
     char b[640];
     std::snprintf(b, sizeof b, "scheme=%d programs=%llu rasters=%zu keys=%016llx keyrecords=%zu whole=%zu compute=%zu gpu=%s driver=%u api=%u cache=%s salt=%s", kPrepareScheme,
-                  static_cast<unsigned long long>(programs), rasters, static_cast<unsigned long long>(keys.digest), keys.records, keys.whole.size(),
+                  static_cast<unsigned long long>(programs), rasters, static_cast<unsigned long long>(build.digest), build.units, keys.whole.size(),
                   keys.compute.size(), p.deviceName, p.driverVersion, p.apiVersion, uuid, config_get_str("nvn", "spirv_salt", "").c_str());
     return b;
 }
@@ -1442,7 +1565,8 @@ bool gpl_prepare(const PrepareOptions& o, PrepareResult* res) {
     // compile`), or of Play's background optimisations (`gpl_upgrade`), and it makes no claim that a
     // handle survives: every object here is created and destroyed, only the driver's cache blob remains.
     const uint64_t progress_total = r.programs + whole_planned + compute_planned;
-    const std::string key = prepare_key(r.programs, keys, keys.rasters.empty() ? 1 : keys.rasters.size() + 1);
+    const BuildSet build = effective_build_set(progs, keys);
+    const std::string key = prepare_key(r.programs, keys, keys.rasters.empty() ? 1 : keys.rasters.size() + 1, build);
     if (o.only_if_needed && !o.force && prepare_state_ready(state_path, key)) {
         r.already_ready = true;
         return true;

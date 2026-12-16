@@ -103,6 +103,7 @@ struct Buffer {
     VmaAllocation allocation = nullptr;
     VkDeviceSize size = 0;
     void* mapped = nullptr;               // set for Upload and Readback buffers
+    VkMemoryPropertyFlags memory_properties = 0;   // actual allocation properties (coherent or needing flush/invalidate)
     explicit operator bool() const { return buffer != VK_NULL_HANDLE; }
 };
 
@@ -208,6 +209,7 @@ public:
     // Runs fn on a command buffer of a transient pool, submits it and waits for it (uploads, tests).
     bool submit_once(const std::function<void(VkCommandBuffer)>& fn);
     void wait_idle();
+    VkResult wait_idle_result();
 
     // Sticky device-lost state shared across NVN and Renderer. The first VK_ERROR_DEVICE_LOST logs fault info (if VK_EXT_device_fault is enabled).
     bool device_lost() const;
@@ -325,10 +327,18 @@ public:
         uint64_t extra_wait_value = 0;
         VkSemaphore extra_signal = VK_NULL_HANDLE;
         uint64_t extra_signal_value = 0;
+        // Test-only fault injection: a non-zero VkResult makes end_frame skip the queue submit
+        // before the fence is reset and report that result. The injected failure therefore models
+        // a submission that never became accepted work.
+        int32_t fail_submit = 0;
     };
     // Runs the overlay hook, finishes and submits the command buffer (GPU timestamp 1), saves a requested screenshot and
     // presents.
     void end_frame(SubmitPrefix* prefix = nullptr);
+    // A frame was acquired but will not be submitted (an exception or a failed preparation). The
+    // acquired image and its binary semaphore are returned safely and the swapchain is rebuilt
+    // before the next frame; a submitted frame is unaffected because begin_frame already left.
+    void abandon_frame();
 
     // Called from end_frame, after the caller's drawing, with the image still in COLOR_ATTACHMENT_OPTIMAL: record draws that
     // go on top (the ImGui overlay) with a dynamic-rendering pass that loads the image.

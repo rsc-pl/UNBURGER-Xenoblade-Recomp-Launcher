@@ -14,11 +14,15 @@
 //! It never kills the caller. The shell asks Iced to exit once the successor exists; if the
 //! spawn fails the current window stays open and the error is reported.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::platform::process::{
+    KillPolicy, ProcessHost, ProcessSpec, StdioMode, SystemProcessHost,
+};
 
 /// The exact process description a restart re-executes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -266,31 +270,28 @@ impl RestartManager {
 }
 
 fn spawn(launch: &RestartLaunch) -> Result<u32, RestartError> {
-    let mut command = Command::new(&launch.program);
-    command
-        .args(&launch.args)
-        .current_dir(&launch.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for (key, value) in &launch.env {
-        command.env(key, value);
-    }
-    for key in &launch.env_remove {
-        command.env_remove(key);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // The successor must outlive this process even if the shell exits immediately.
-        command.process_group(0);
-    }
-    command.spawn().map(|child| child.id()).map_err(|error| {
+    let mut spec = ProcessSpec::new(
+        launch.program.as_os_str().to_os_string(),
+        launch.cwd.clone(),
+    );
+    spec.args = launch.args.clone();
+    spec.env = launch
+        .env
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    spec.env_remove = launch.env_remove.clone();
+    spec.stdin = StdioMode::Null;
+    spec.stdout = StdioMode::Null;
+    spec.stderr = StdioMode::Null;
+    spec.kill_policy = KillPolicy::DetachedSuccessor;
+    let child = SystemProcessHost.spawn(&spec).map_err(|error| {
         RestartError::Spawn(format!(
             "could not restart {}: {error}",
             launch.program.display()
         ))
-    })
+    })?;
+    Ok(child.id())
 }
 
 #[cfg(test)]

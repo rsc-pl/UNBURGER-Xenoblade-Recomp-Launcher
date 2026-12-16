@@ -1,0 +1,144 @@
+{
+  "schema": "p32r2.windows-toolchain-resolution-cases/1",
+  "description": "Host-aware toolchain and shader-harness resolution. Priority is explicit verified override, managed verified bundle, then (for Python/Zig) the verified pinned upstream payload; for the harness the launcher-shipped bundle is the managed default. Wrong-format or corrupt present candidates fail closed; no system PATH fallback and no Proton fallback on Windows.",
+  "cases": [
+    {
+      "name": "windows_explicit_tool_wins",
+      "kind": "tool",
+      "host_os": "windows",
+      "explicit": {"format": "pe", "verified": true},
+      "managed": {"format": "pe", "verified": true},
+      "upstream_payload": {"identity": "current", "version": "0.4.0", "format": "pe", "verified": true},
+      "expected": {"outcome": "select", "source": "explicit", "format": "pe"}
+    },
+    {
+      "name": "windows_explicit_elf_is_rejected",
+      "kind": "tool",
+      "host_os": "windows",
+      "explicit": {"format": "elf", "verified": true},
+      "managed": {"format": "pe", "verified": true},
+      "expected": {"outcome": "error", "reason": "wrong_format"}
+    },
+    {
+      "name": "windows_explicit_unverified_is_rejected",
+      "kind": "tool",
+      "host_os": "windows",
+      "explicit": {"format": "pe", "verified": false},
+      "expected": {"outcome": "error", "reason": "explicit_invalid"}
+    },
+    {
+      "name": "windows_managed_verified_tool_selected",
+      "kind": "tool",
+      "host_os": "windows",
+      "managed": {"format": "pe", "verified": true},
+      "expected": {"outcome": "select", "source": "managed", "format": "pe"}
+    },
+    {
+      "name": "windows_managed_corrupt_bundle_fails_closed",
+      "kind": "tool",
+      "host_os": "windows",
+      "managed": {"format": "pe", "verified": false},
+      "upstream_payload": {"identity": "current", "version": "0.4.0", "format": "pe", "verified": true},
+      "expected": {"outcome": "error", "reason": "managed_bundle_invalid"}
+    },
+    {
+      "name": "windows_upstream_payload_fallback_current",
+      "kind": "tool",
+      "host_os": "windows",
+      "upstream_payload": {"identity": "current", "version": "0.4.0", "format": "pe", "verified": true},
+      "expected": {"outcome": "select", "source": "upstream_payload", "format": "pe"}
+    },
+    {
+      "name": "windows_upstream_payload_stale_rejected",
+      "kind": "tool",
+      "host_os": "windows",
+      "upstream_payload": {"identity": "supported_older", "version": "0.3.6", "format": "pe", "verified": true},
+      "expected": {"outcome": "error", "reason": "upstream_payload_invalid"}
+    },
+    {
+      "name": "windows_upstream_payload_wrong_format_rejected",
+      "kind": "tool",
+      "host_os": "windows",
+      "upstream_payload": {"identity": "current", "version": "0.4.0", "format": "elf", "verified": true},
+      "expected": {"outcome": "error", "reason": "upstream_payload_invalid"}
+    },
+    {
+      "name": "windows_no_system_path_fallback",
+      "kind": "tool",
+      "host_os": "windows",
+      "system_path_present": true,
+      "expected": {"outcome": "error", "reason": "missing_tool"}
+    },
+    {
+      "name": "windows_harness_launcher_bundle_selected",
+      "kind": "harness",
+      "host_os": "windows",
+      "launcher_bundle": {"format": "pe", "verified": true},
+      "expected": {"outcome": "select", "source": "launcher_bundle", "format": "pe"}
+    },
+    {
+      "name": "windows_harness_managed_selected_before_launcher_bundle",
+      "kind": "harness",
+      "host_os": "windows",
+      "managed": {"format": "pe", "verified": true},
+      "launcher_bundle": {"format": "pe", "verified": true},
+      "expected": {"outcome": "select", "source": "managed", "format": "pe"}
+    },
+    {
+      "name": "windows_harness_bundle_elf_rejected",
+      "kind": "harness",
+      "host_os": "windows",
+      "launcher_bundle": {"format": "elf", "verified": true},
+      "expected": {"outcome": "error", "reason": "launcher_bundle_invalid"}
+    },
+    {
+      "name": "windows_harness_unverified_bundle_rejected",
+      "kind": "harness",
+      "host_os": "windows",
+      "launcher_bundle": {"format": "pe", "verified": false},
+      "expected": {"outcome": "error", "reason": "launcher_bundle_invalid"}
+    },
+    {
+      "name": "windows_harness_proton_fallback_disabled",
+      "kind": "harness",
+      "host_os": "windows",
+      "proton_fallback_requested": true,
+      "proton_available": true,
+      "expected": {"outcome": "error", "reason": "proton_fallback_disabled"}
+    },
+    {
+      "name": "windows_harness_missing",
+      "kind": "harness",
+      "host_os": "windows",
+      "expected": {"outcome": "error", "reason": "missing_harness"}
+    },
+    {
+      "name": "linux_explicit_elf_tool_selected",
+      "kind": "tool",
+      "host_os": "linux",
+      "explicit": {"format": "elf", "verified": true},
+      "expected": {"outcome": "select", "source": "explicit", "format": "elf"}
+    },
+    {
+      "name": "linux_explicit_pe_tool_rejected",
+      "kind": "tool",
+      "host_os": "linux",
+      "explicit": {"format": "pe", "verified": true},
+      "expected": {"outcome": "error", "reason": "wrong_format"}
+    },
+    {
+      "name": "linux_harness_elf_selected",
+      "kind": "harness",
+      "host_os": "linux",
+      "launcher_bundle": {"format": "elf", "verified": true},
+      "expected": {"outcome": "select", "source": "launcher_bundle", "format": "elf"}
+    },
+    {
+      "name": "linux_harness_pe_rejected",
+      "kind": "harness",
+      "host_os": "linux",
+      "explicit": {"format": "pe", "verified": true},
+      "expected": {"outcome": "error", "reason": "wrong_format"}
+    }
+  ]
+}

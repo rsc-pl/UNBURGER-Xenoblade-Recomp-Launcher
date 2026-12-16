@@ -20,13 +20,22 @@ against synthetic fixtures or controlled processes is described that way.
 
 ## Setup
 
-- Setup needs a native Linux Python 3 at run time, and a native Linux ELF Zig for the Proton
-  (Windows-target) link. A Windows `python.exe` or `zig.exe` beside the payload is rejected, not
-  executed under Proton.
-- The first managed Python environment is created with the host `python3` and needs network
-  access to PyPI (or a populated pip cache) to install `capstone`, `lz4` and `zstandard`.
+- Setup uses a native Linux Python 3.10 through 3.14 environment and a native Linux ELF Zig for
+  the Proton (Windows-target) link. A Windows `python.exe` or `zig.exe` beside the payload is
+  rejected, not executed under Proton. An upstream payload interpreter is accepted when present;
+  otherwise the packaged launcher selects its verified bundled portable CPython 3.13.18 payload
+  offline. A source build has no bundled payload, so it needs a compatible host interpreter on
+  `PATH`, in a supported Homebrew prefix or named by `XC2_PYTHON`. A host with only a newer CPython
+  ABI without validated wheels, such as 3.15 for lz4 4.4.5, fails with `PythonUnsupported`; the
+  launcher does not change or replace the system Python.
+- When no verified payload is usable, the managed venv needs network access to PyPI (or a populated
+  pip cache) to install the pinned `capstone==5.0.9`, `lz4==4.4.5` and `zstandard==0.25.0` binary
+  wheels. Only binary wheels are accepted, so no source build or `Python.h` headers are used. An
+  explicit `XC2_PYTHON` override is authoritative and a changed override replaces a venv recorded
+  from a different interpreter.
 - Setup refuses to start with less than roughly 2 GiB free on the data and cache filesystems.
-- No Python, Zig, Proton, UMU, game data or upstream payload is bundled. The user supplies a dump
+- The AppImage carries the managed Python payload. Zig, Proton, UMU, game data and the upstream
+  setup payload are not bundled; the source tree requires a host Python 3. The user supplies a dump
   or `.nup` package; the repository never downloads or decrypts game data.
 - The upstream setup engine performs ingest, lift and the Windows-target compilation. The
   launcher owns process order, cancellation, logging, manifests and the native Linux link.
@@ -97,13 +106,17 @@ against synthetic fixtures or controlled processes is described that way.
   `<install>/app` when the payload is missing, incomplete, an older supported release or unknown,
   and reuses a verified current payload. A development checkout is updated with its own source
   tools, not from the GUI.
-- The managed-AppImage launcher-release channel is exposed on the Updates page: it can check,
-  install and roll back a managed `.AppImage`. No production release index is configured, so the
-  self-update path has no live endpoint to contact until an index is supplied, and an extracted or
-  otherwise unmanaged executable receives manual instructions.
-- Launcher releases are checksum-verified and staged with backup and rollback. The updater is
-  covered with a simulated index; a live download requires a configured index and a public
-  endpoint.
+- The managed-AppImage launcher-release channel is exposed on the Updates page and the Overview
+  page: it checks GitHub Releases at startup and on request, and can install or roll back a
+  managed `.AppImage`. An extracted, development or otherwise unmanaged executable cannot be
+  replaced in place and receives the official release download link instead.
+- Launcher releases are checksum-verified and staged with backup and rollback. Discovery accepts a
+  release only when its compatible AppImage asset advertises a valid SHA-256 digest; a missing or
+  invalid digest is not offered for automatic installation. Discovery uses the unauthenticated
+  GitHub API, so a rate limit or network failure leaves the installed launcher unchanged and the
+  Updates page shows the error. The updater's discovery, filtering, install, rollback and recovery
+  paths are covered with synthetic release metadata; the first real update is the live end-to-end
+  check.
 - Mods support ZIP and folder import, drag-and-drop, enable/disable, ordering, options, cheats,
   conflict reporting and per-mod folder opening. Import rejects traversal, absolute paths,
   duplicates and oversized entries, and a failed import does not leave a partial mod.
@@ -129,15 +142,20 @@ against synthetic fixtures or controlled processes is described that way.
 - `nxrt.ini` and `launcher.json` are written conservatively: unknown keys and comments survive.
   Settings that require a game restart are reported, not applied live.
 - Locale packs are data-only with English fallback. Not every hard-coded string is translated yet.
-- Only Linux x86_64 is targeted. There is no Windows, macOS, ARM or Steam Deck-specific build.
+- Linux x86_64 is the supported release target. Native Windows x64 platform support is under
+  development; full Windows Setup, distribution packaging and gameplay are not release-validated.
+  There is no macOS, ARM or Steam Deck-specific build.
 - The AppImage bundles the launcher, a desktop entry, an icon, the shader harness with its
   generated manifest and the `runtime-native` source closure that Setup needs. The root `LICENSE`,
   `THIRD_PARTY_NOTICES.md`, the shader-harness licence texts and the runtime notices are included.
   Build trees and caches stay under the XDG directories, so a mounted or extracted image can run
   Setup and Play.
 - A host-toolchain build imports the GLIBC symbols of its build host. The official AppImage is
-  built against the configured `XC2_RELEASE_GLIBC` ceiling; a distribution below that ceiling, or a
-  different libc, needs a matching build. Broad portability is unverified.
+  built against the configured `XC2_RELEASE_GLIBC` ceiling (2.35 by default); a distribution below
+  that ceiling, or a different libc, needs a matching build. Broad portability is unverified.
+- The bundled .NET shader-harness runtime includes an event tracing provider that links
+  `liblttng-ust.so.0`. Normal harness startup does not load that provider, so the library is
+  optional in practice; the build compatibility check reports the dependency as a notice.
 - The AppImage container hash varies with squashfs timestamps, so byte-identical image rebuilds are
   not claimed.
 - No installer, Flatpak manifest or system package is produced.

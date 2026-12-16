@@ -112,6 +112,35 @@ fn promote_document(
     })
 }
 
+/// The patch-state document for an Original link: no active patch, every known module empty.
+///
+/// The module names come from the fixed title contract plus any keys already present in the
+/// applied document, so a title with a smaller module list never gains a fabricated key that its
+/// own scanner would not produce.
+fn inactive_patch_state(applied: &Path) -> serde_json::Value {
+    let mut names: std::collections::BTreeSet<String> = crate::setup::native_artifacts::MODULES
+        .iter()
+        .map(|module| (*module).to_string())
+        .collect();
+    if let Ok(bytes) = fs::read(applied) {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(modules) = value.get("modules").and_then(serde_json::Value::as_object) {
+                names.extend(modules.keys().cloned());
+            }
+        }
+    }
+    let modules: serde_json::Map<String, serde_json::Value> = names
+        .into_iter()
+        .map(|module| (module, serde_json::Value::String(String::new())))
+        .collect();
+    serde_json::json!({
+        "active": false,
+        "modules": modules,
+        "applied": Vec::<serde_json::Value>::new(),
+        "unmatched": Vec::<serde_json::Value>::new(),
+    })
+}
+
 /// Promote the staged M3 state and clear the mods pending flag, without proof of the link inputs.
 ///
 /// Use this only where the caller has not verified that the executable was built from the current
@@ -171,6 +200,19 @@ pub fn finalize_link_state_with(
                 .map_err(|error| format!("could not read {}: {error}", patched.display()))?;
             promote_document(&build, &applied, &patched, &bytes)?;
             report.promoted = true;
+        } else if inputs_proven && !patched.is_file() {
+            // A verified native link that consumed the original ExeFS has no patch-state
+            // document to promote. Record the inactive set so the Mods screen does not keep
+            // reporting a rebuild for patches the executable does not contain.
+            let state = inactive_patch_state(&applied);
+            let current = fs::read(&applied)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            if current.as_ref() != Some(&state) {
+                let bytes = serde_json::to_vec(&state).map_err(|error| error.to_string())?;
+                promote_document(&build, &applied, &applied, &bytes)?;
+                report.promoted = true;
+            }
         }
     }
 
@@ -302,6 +344,52 @@ mod tests {
         assert_eq!(report, FinalizeReport::default());
         let applied = fs::read_to_string(root.join("build/m3_applied.json")).unwrap();
         assert!(applied.contains("\"main\":\"old\""), "{applied}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_verified_original_link_records_an_inactive_patch_state() {
+        // The patcher removes the staging copy when no patch is active, so an Original link has no
+        // state document to promote. Without an explicit inactive set, the previous patched
+        // fingerprints would make the Mods screen report a rebuild forever.
+        let root = temp("original-inactive");
+        write(
+            &root.join("nxrt.ini"),
+            "[mods]\norder = UNBURGER\npending_rebuild = 1\n",
+        );
+        write(
+            &root.join("build/m3_applied.json"),
+            "{\"active\":true,\"modules\":{\"main\":\"unburger\",\"sdk\":\"unburger\"},\"applied\":[],\"unmatched\":[]}\n",
+        );
+
+        let report = finalize_link_state_with(&root, true).unwrap();
+        assert_eq!(
+            report,
+            FinalizeReport {
+                promoted: true,
+                pending_cleared: true
+            }
+        );
+        let applied: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("build/m3_applied.json")).unwrap()).unwrap();
+        assert_eq!(applied["active"], false);
+        assert_eq!(applied["modules"]["main"], "");
+        assert_eq!(applied["modules"]["sdk"], "");
+        let ini = fs::read_to_string(root.join("nxrt.ini")).unwrap();
+        assert!(!ini.contains("pending_rebuild = 1"), "{ini}");
+
+        // Idempotent: the same Original link does not rewrite the document.
+        let second = finalize_link_state_with(&root, true).unwrap();
+        assert_eq!(second, FinalizeReport::default());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unverified_original_install_does_not_fabricate_an_applied_state() {
+        let root = temp("original-unverified");
+        let report = finalize_link_state(&root).unwrap();
+        assert_eq!(report, FinalizeReport::default());
+        assert!(!root.join("build/m3_applied.json").exists());
         let _ = fs::remove_dir_all(&root);
     }
 

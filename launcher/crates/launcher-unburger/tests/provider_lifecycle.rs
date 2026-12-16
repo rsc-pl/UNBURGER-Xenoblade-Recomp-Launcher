@@ -214,7 +214,7 @@ fn install_plan_disable_enable_update_rollback_and_uninstall() {
     // A translation-only update replaces RomFS without touching the patched ExeFS or its build.
     let third_pkg = package(&third, &bid);
     let third_sha = third_pkg.validated.archive_sha256.clone();
-    let translation_update = provider.update(&third_pkg, true).unwrap();
+    let translation_update = provider.update(&third_pkg, true, false).unwrap();
     assert!(translation_update.changed_modules.is_empty());
     assert_eq!(
         translation_update.installed.compile_state,

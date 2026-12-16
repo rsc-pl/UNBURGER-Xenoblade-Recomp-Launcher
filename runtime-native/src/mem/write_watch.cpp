@@ -2,7 +2,7 @@
 // Page write tracking by page protection (include/nxrt/write_watch.h). Four bitmaps per region, one bit per 4 KiB page:
 //   prot    the page is read-only because of us (set by arm, cleared by whoever makes it writable again)
 //   valid   armed and not written since (the owner's copy of the page is current)
-//   written the CPU wrote it since the owner last asked (take_written)
+//   written the CPU wrote it since the last take_written call
 //   ban     never arm (another view of the page exists)
 // The fault handler and before_os_write may run on any thread at any time; they only use atomics, VirtualProtect and the region's
 // slim reader/writer lock: whoever makes pages writable holds it shared, arm() and region_destroy() hold it exclusive, so a page's bit
@@ -58,6 +58,15 @@ struct Region {
     bool vamm = false;
 };
 
+// How long one arm of a VAMM range waits for the region lock and for the process-wide region table ([memory] ww_arm_wait_ms,
+// default 2; 0 = no bound). The thread that maps physical memory takes both in a burst (the table once per 64 KiB granule, the
+// region lock once per granule in forget()), so a single first-use arm of one 4 KiB page queued behind that burst for tens of
+// milliseconds. An arm that gives up changes nothing: the caller reads the pool for that bind (always current) and retries later.
+static int arm_wait_ms() {
+    static const int ms = std::max<int>(0, static_cast<int>(config_get_int("memory", "ww_arm_wait_ms", 2)));
+    return ms;
+}
+
 struct SharedLock {
     explicit SharedLock(Region* r) : r_(r) { AcquireSRWLockShared(&r_->lock); }
     ~SharedLock() { ReleaseSRWLockShared(&r_->lock); }
@@ -67,6 +76,42 @@ struct ExclusiveLock {
     explicit ExclusiveLock(Region* r) : r_(r) { AcquireSRWLockExclusive(&r_->lock); }
     ~ExclusiveLock() { ReleaseSRWLockExclusive(&r_->lock); }
     Region* r_;
+};
+// The exclusive lock, given up after wait_ms (0 = wait as long as it takes). Only VAMM regions arm through this: the thread that
+// maps physical memory takes their lock once per 64 KiB granule in a burst, so a first-use arm queued behind it for the first
+// pages of a new pool. arm() leaves a VAMM region's pages writable (the kernel records their writes), so no write fault ever
+// waits for this lock and barging cannot hold a faulting store back. A heap region's pages do fault, and there the waiters must
+// queue, so arm() blocks for them: a re-arm that barged in between a release and its retried store repeats that store's fault.
+static bool lock_region_within(Region* r, int wait_ms) {
+    if (wait_ms <= 0) {
+        AcquireSRWLockExclusive(&r->lock);
+        return true;
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    for (int i = 0;; ++i) {
+        if (TryAcquireSRWLockExclusive(&r->lock)) return true;
+        if (std::chrono::steady_clock::now() >= until) return false;
+        if (i < 16) YieldProcessor();
+        else std::this_thread::yield();
+    }
+}
+// The exclusive lock of a region, awaited with a wait bound in milliseconds (0: wait as long as it takes).
+struct ArmLock {
+    ArmLock(Region* r, int wait_ms) : r_(r) {
+        if (wait_ms > 0) {
+            held_ = lock_region_within(r_, wait_ms);
+        } else {
+            AcquireSRWLockExclusive(&r_->lock);
+            held_ = true;
+        }
+    }
+    ~ArmLock() { if (held_) ReleaseSRWLockExclusive(&r_->lock); }
+    ArmLock(const ArmLock&) = delete;
+    ArmLock& operator=(const ArmLock&) = delete;
+    bool held() const { return held_; }
+private:
+    Region* r_;
+    bool held_ = false;
 };
 
 namespace {
@@ -79,6 +124,7 @@ std::atomic<int> g_busy{0};            // fault handlers and os-write calls look
 std::atomic<int> g_live{0};
 std::atomic<uint64_t> g_faults{0};
 std::atomic<uint64_t> g_waits{0};      // rounds a fault waited for another releaser (statistics, tests)
+std::atomic<uint64_t> g_map_epoch{1};  // a mapping or protection change that can make a stable page writable
 std::atomic<uint64_t> g_guard_faults{0};   // accesses that hit a guarded page
 std::atomic<GuardHandler> g_guard_fn{nullptr};
 std::mutex g_mu;                       // create / destroy
@@ -398,7 +444,7 @@ Gauges g_gauges;
 
 constexpr uint64_t kGranuleBytes = 64ull << 10;
 // VAMM regions (r->vamm): the pages the CPU wrote since their arm, from the write-watch record of each 64 KiB reservation that holds an
-// armed page (GetWriteWatch with reset). They lose their armed and valid bits and count as written, like a write fault elsewhere. Owner.
+// armed page (GetWriteWatch with reset). They lose their armed and valid bits and count as written, like a write fault elsewhere.
 std::atomic<uint64_t> g_ww_polls{0}, g_ww_poll_us{0}, g_ww_poll_hits{0};
 void poll_write_watch(Region* r) {
     NXFT_MIN("ww.poll", 1000000);
@@ -519,6 +565,9 @@ bool in_alias_window(uint64_t start, uint64_t end) {
 
 }  // namespace
 
+std::atomic<uint64_t> g_arm_busy{0};   // arms abandoned because a lock stayed busy past [memory] ww_arm_wait_ms
+uint64_t arm_busy_skips() { return g_arm_busy.load(std::memory_order_relaxed); }
+
 Region* region_create(uint64_t addr, uint64_t size) {
     if (!size) return nullptr;
     const uint64_t start = addr & ~(kPage - 1), end = (addr + size + kPage - 1) & ~(kPage - 1);
@@ -592,7 +641,7 @@ void region_destroy(Region* r) {
 uint64_t region_base(const Region* r) { return r ? r->base : 0; }
 uint64_t region_pages(const Region* r) { return r ? r->npages : 0; }
 
-bool arm(Region* r, uint64_t first, uint64_t count) {
+bool arm_impl(Region* r, uint64_t first, uint64_t count, bool set_valid, int wait_ms) {
     if (!r || !count || first >= r->npages || count > r->npages - first) return false;
     nxrt::HitchTimer ht(nxrt::kHpWwArm);
     const uint64_t a = r->base + first * kPage, n = count * kPage;
@@ -600,29 +649,68 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
     // view costs a walk of every page of the run of identical pages after the address (5 to 85 ms on a 10 GiB heap), under the exclusive
     // lock that the game's write faults wait for: the 70 ms frames of the hitch line's "write-watch arming". The table
     // is read before the lock (memory.cpp takes its lock first and region locks inside it); a change since shows in the epoch.
-    const uint64_t epoch = heap_epoch();
-    const int table = heap_rw_pages(a, n);
-    ExclusiveLock lk(r);
+    // A VAMM region lies in the alias window, never in the heap's primary view, so the table can only answer -1 there: it is not asked,
+    // because the answer costs the heap lock that heap_commit holds across a VirtualProtect of up to the eager commit range.
+    const uint64_t epoch = r->vamm ? 0 : heap_epoch();
+    const int table = r->vamm ? -1 : heap_rw_pages(a, n);
+    // Heap regions must always queue for the lock (their pages fault and wait for it); only a VAMM arm is bounded.
+    const int wait = r->vamm ? wait_ms : 0;
+    ArmLock lk(r, wait);
+    if (!lk.held()) {
+        g_arm_busy.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     if (any_set(r->ban.get(), first, count)) return false;
     // A file read (or a mapping change in memory.cpp) into these pages is in progress: leave them alone. Its scope is published before it
     // releases pages under the shared lock, so either this sees it, or its release waits for this arm and undoes it.
     if (os_write_overlaps(a, a + n)) return false;
-    if (table == 1 && heap_epoch() == epoch) {
-        if (!r->vamm) {
-            // what the walk below checks besides the table: no page read-guarded here, or read-only because another region armed it
-            if (any_set(r->guard.get(), first, count)) return false;
-            bool other = false;
-            g_busy.fetch_add(1, std::memory_order_seq_cst);
-            const int hi = g_hi.load(std::memory_order_seq_cst);
-            for (int i = 0; i < hi && !other; ++i) {
-                Region* o = g_slots[i].load(std::memory_order_seq_cst);
-                if (!o || o == r) continue;
-                const uint64_t lo = std::max(a, o->base), end = std::min(a + n, o->base + o->npages * kPage);
-                if (lo < end) other = any_set(o->prot.get(), (lo - o->base) / kPage, (end - lo) / kPage);
-            }
-            g_busy.fetch_sub(1, std::memory_order_seq_cst);
-            if (other) return false;
+    if (r->vamm) {
+        // The pages' write-watch record from now on; the owner polls it (take_written / capture_poll). The committed/private/read-write
+        // check and the re-arm share one acquisition of the region table: it is also taken once per 64 KiB granule by
+        // MapPhysicalMemory, so asking twice queued this call behind the guest's mapping churn (see ww_arm_kernel in win_compat_mem.cpp).
+#ifndef _WIN32
+        const int w = ww_arm_kernel(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), all_set(r->prot.get(), first, count) ? 1 : 0, wait);
+        if (w == 2) g_arm_busy.fetch_add(1, std::memory_order_relaxed);
+        if (w != 0) return false;
+#else
+        for (uint64_t cur = a; cur < a + n;) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT) return false;
+            if (mbi.Type != MEM_PRIVATE) return false;   // a view of the heap section in the alias window: not trackable
+            const DWORD pr = mbi.Protect & 0xff;
+            const bool already = pr == PAGE_READONLY && all_set(r->prot.get(), (cur - r->base) / kPage,
+                                                                (std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize) - cur) / kPage);
+            if ((pr != PAGE_READWRITE && !already) || (mbi.Protect & PAGE_GUARD)) return false;
+            cur = std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
         }
+        if (ResetWriteWatch(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n)) != 0) {
+            for (uint64_t g = a & ~(kGranuleBytes - 1); g < a + n; g += kGranuleBytes) {
+                const uint64_t lo = std::max(g, a), hi = std::min(g + kGranuleBytes, a + n);
+                if (ResetWriteWatch(reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo)) != 0) return false;
+            }
+        }
+#endif
+        set_bits(r->prot.get(), first, count, true);
+        if (set_valid) set_bits(r->valid.get(), first, count, true);
+        const uint64_t aw0 = first >> 6, aw1 = (first + count - 1) >> 6;
+        if (aw0 < r->armed_lo) r->armed_lo = aw0;
+        if (aw1 > r->armed_hi) r->armed_hi = aw1;
+        return true;
+    }
+    if (table == 1 && heap_epoch() == epoch) {
+        // what the walk below checks besides the table: no page read-guarded here, or read-only because another region armed it
+        if (any_set(r->guard.get(), first, count)) return false;
+        bool other = false;
+        g_busy.fetch_add(1, std::memory_order_seq_cst);
+        const int hi = g_hi.load(std::memory_order_seq_cst);
+        for (int i = 0; i < hi && !other; ++i) {
+            Region* o = g_slots[i].load(std::memory_order_seq_cst);
+            if (!o || o == r) continue;
+            const uint64_t lo = std::max(a, o->base), end = std::min(a + n, o->base + o->npages * kPage);
+            if (lo < end) other = any_set(o->prot.get(), (lo - o->base) / kPage, (end - lo) / kPage);
+        }
+        g_busy.fetch_sub(1, std::memory_order_seq_cst);
+        if (other) return false;
     } else if (table == 0) {
         return false;
     } else {
@@ -630,7 +718,6 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
         for (uint64_t cur = a; cur < a + n;) {
             MEMORY_BASIC_INFORMATION mbi{};
             if (VirtualQuery(reinterpret_cast<void*>(cur), &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT) return false;
-            if (r->vamm && mbi.Type != MEM_PRIVATE) return false;   // a view of the heap section in the alias window: not trackable
             const DWORD pr = mbi.Protect & 0xff;
             const bool already = pr == PAGE_READONLY && all_set(r->prot.get(), (cur - r->base) / kPage,
                                                                 (std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize) - cur) / kPage);
@@ -638,24 +725,10 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
             cur = std::min<uint64_t>(a + n, reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize);
         }
     }
-    if (r->vamm) {   // the pages' write-watch record from now on; the owner polls it (take_written / capture_poll)
-        if (ResetWriteWatch(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n)) != 0) {
-            for (uint64_t g = a & ~(kGranuleBytes - 1); g < a + n; g += kGranuleBytes) {
-                const uint64_t lo = std::max(g, a), hi = std::min(g + kGranuleBytes, a + n);
-                if (ResetWriteWatch(reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo)) != 0) return false;
-            }
-        }
-        set_bits(r->prot.get(), first, count, true);
-        set_bits(r->valid.get(), first, count, true);
-        const uint64_t aw0 = first >> 6, aw1 = (first + count - 1) >> 6;
-        if (aw0 < r->armed_lo) r->armed_lo = aw0;
-        if (aw1 > r->armed_hi) r->armed_hi = aw1;
-        return true;
-    }
     // Under the exclusive lock no fault is handled until both bits and protection are in place; a write that faults meanwhile waits and
     // then releases the page. A write that lands before the protection does not fault, and the owner's copy (made later) still sees it.
     set_bits(r->prot.get(), first, count, true);
-    set_bits(r->valid.get(), first, count, true);
+    if (set_valid) set_bits(r->valid.get(), first, count, true);
     DWORD was = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(a), static_cast<SIZE_T>(n), PAGE_READONLY, &was)) {
         set_bits(r->valid.get(), first, count, false);
@@ -667,6 +740,15 @@ bool arm(Region* r, uint64_t first, uint64_t count) {
     if (aw1 > r->armed_hi) r->armed_hi = aw1;
     return true;
 }
+
+bool arm(Region* r, uint64_t first, uint64_t count) { return arm_impl(r, first, count, true, arm_wait_ms()); }
+bool arm_blocking(Region* r, uint64_t first, uint64_t count) { return arm_impl(r, first, count, true, 0); }
+bool arm_pending(Region* r, uint64_t first, uint64_t count) { return arm_impl(r, first, count, false, arm_wait_ms()); }
+
+// Test hooks (declared by the tests, not part of the public header): hold the region lock so the
+// bounded-arm timeout path can be driven without relying on timing or background mapping churn.
+void test_region_lock(Region* r) { if (r) AcquireSRWLockExclusive(&r->lock); }
+void test_region_unlock(Region* r) { if (r) ReleaseSRWLockExclusive(&r->lock); }
 
 bool all_valid(const Region* r, uint64_t first, uint64_t count) {
     if (!r || !count || first >= r->npages || count > r->npages - first) return false;
@@ -688,10 +770,69 @@ bool any_valid(const Region* r, uint64_t first, uint64_t count) {
 }
 bool page_banned(const Region* r, uint64_t page) { return !r || page >= r->npages || test(r->ban.get(), page); }
 
+// Why a page the CPU cannot write is left to the fill: uncommitted (no backing, the fill writes zeros), or committed
+// read-only (readable, the fill copies it once). Anything else is not stable and refuses the range.
+PageStable page_stable(const Region* r, uint64_t page) {
+    if (!r || page >= r->npages) return PageStable::No;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(r->base + page * kPage), &mbi, sizeof mbi) != sizeof mbi) return PageStable::No;
+    if (mbi.State != MEM_COMMIT) return PageStable::Uncommitted;
+    if (mbi.Protect & PAGE_GUARD) return PageStable::No;
+    const DWORD pr = mbi.Protect & 0xff;
+    if (pr == PAGE_NOACCESS) return PageStable::No;       // a committed no-access page may be guarded by the compute-out owner
+    if (pr == PAGE_READONLY) return test(r->prot.get(), page) ? PageStable::No : PageStable::ReadOnly;
+    return PageStable::No;
+}
+
+bool arm_stable(Region* r, uint64_t first, uint64_t count, std::vector<uint64_t>* stable,
+                std::vector<uint64_t>* unreadable, uint64_t* first_refused) {
+    if (stable) stable->clear();
+    if (unreadable) unreadable->clear();
+    if (first_refused) *first_refused = UINT64_MAX;
+    if (!r || !count || first >= r->npages || count > r->npages - first) return false;
+    if (arm(r, first, count)) return true;
+    const uint64_t busy0 = arm_busy_skips();
+    std::vector<uint64_t> newly;
+    auto fail = [&](uint64_t p) {
+        for (uint64_t q : newly) invalidate(r, q, 1);
+        if (first_refused) *first_refused = p;
+        return false;
+    };
+    for (uint64_t p = first; p < first + count; ++p) {
+        if (page_valid(r, p)) continue;                 // already armed and current
+        if (arm_busy_skips() != busy0) {                // a lock stayed busy: refuse the run instead of paying the wait per page
+            return fail(p);
+        }
+        if (arm(r, p, 1)) {                             // newly armed: remember it so a later refusal leaves no valid bit without a copy
+            newly.push_back(p);
+            continue;
+        }
+        if (page_banned(r, p)) {                        // writable through another view: never stable
+            return fail(p);
+        }
+        const PageStable state = page_stable(r, p);
+        if (state == PageStable::No) {                  // a writable page we could not take: refuse the run
+            return fail(p);
+        }
+        if (stable) stable->push_back(p);
+        if (state == PageStable::Uncommitted && unreadable) unreadable->push_back(p);
+    }
+    return true;
+}
+
+uint64_t map_epoch() { return g_map_epoch.load(std::memory_order_acquire); }
+void note_map_change() { g_map_epoch.fetch_add(1, std::memory_order_acq_rel); }
+
 void invalidate(Region* r, uint64_t first, uint64_t count) {
     if (!r || first >= r->npages) return;
     count = std::min(count, r->npages - first);
     if (count) set_bits(r->valid.get(), first, count, false);
+}
+
+void mark_valid(Region* r, uint64_t first, uint64_t count) {
+    if (!r || first >= r->npages) return;
+    count = std::min(count, r->npages - first);
+    if (count) set_bits(r->valid.get(), first, count, true);
 }
 
 void set_guard_handler(GuardHandler fn) { g_guard_fn.store(fn, std::memory_order_release); }
@@ -948,6 +1089,7 @@ void before_os_write(const void* p, uint64_t n) {
 }
 
 void forget(uint64_t addr, uint64_t size, bool ban) {
+    g_map_epoch.fetch_add(1, std::memory_order_acq_rel);
     for_regions(addr, size, [ban](Region* r, uint64_t first, uint64_t count) {
         if (ban) set_bits(r->ban.get(), first, count, true);
         if (!any_set(r->prot.get(), first, count) && !any_set(r->valid.get(), first, count)) return;

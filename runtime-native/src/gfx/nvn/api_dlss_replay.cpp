@@ -174,7 +174,11 @@ const char* upscaler_name(Upscaler u) {
         case Upscaler::Taau: return "taau (built-in temporal)";
         case Upscaler::Bilinear: return "bilinear";
         case Upscaler::Fsr3: return "FSR 3";
+#ifdef _WIN32
         case Upscaler::Dlss: return "DLSS (Streamline)";
+#else
+        case Upscaler::Dlss: return "DLSS (NGX)";
+#endif
         default: return "auto";
     }
 }
@@ -213,6 +217,7 @@ struct History {
 
 struct NetGpu {
     bool dead = false;   // the back end shut down: the images are gone
+    uint32_t net_id = 0; // DlssNet::id that made this state
     History hist;
     Img sdk[4];          // the SDK upscalers' colour, depth, motion (input size) and output (output size)
     bool sdk_valid = false;   // the SDK upscaler's own history holds this network's last frame
@@ -286,6 +291,7 @@ NetGpu* net_gpu(DlssNet& net) {
     }
     if (!n) {
         n = new NetGpu();
+        n->net_id = net.id;
         net.gpu = n;
         net.free_gpu = &free_net_gpu;
         g_nets.insert(n);
@@ -423,6 +429,7 @@ void blit_out(Frame& f, const gfx::Image& src, Texture* out, const Region& o) {
         return;
     }
     gpu::tex_ensure_current(out, f);
+    if (gpu::tex_image(out) == VK_NULL_HANDLE) return;   // required output image gone: do not emit a null blit
     gpu::tex_transition(out, f, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     gpu::tex_mark_gpu_written(out);
     VkImageBlit b = {};
@@ -461,7 +468,8 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
     if (!ensure(n, n.dump, in, VK_FORMAT_R16G16B16A16_SFLOAT, "dlss dump")) return;
     Texture* color = e.color.get();
     Texture* motion = e.motion.get();
-    const bool mv_ok = motion && gpu::tex_gpu(motion) && gpu::tex_vk_format(motion) == VK_FORMAT_R16G16_SFLOAT && rm.w > 0 && rm.h > 0;
+    const bool mv_ok = motion && gpu::tex_gpu(motion) && gpu::tex_vk_format(motion) == VK_FORMAT_R16G16_SFLOAT && rm.w > 0 && rm.h > 0 &&
+                       gpu::tex_image(motion) != VK_NULL_HANDLE;
     const VkExtent2D mv{mv_ok ? static_cast<uint32_t>(std::lround(rm.w * rm.sc)) : 0u, mv_ok ? static_cast<uint32_t>(std::lround(rm.h * rm.sc)) : 0u};
     gfx::Buffer bi, bo, bm, bf;
     const VkDeviceSize si = static_cast<VkDeviceSize>(in.width) * in.height * 8, so = static_cast<VkDeviceSize>(result.extent.width) * result.extent.height * 8;
@@ -475,6 +483,11 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
                                     "dlss dump") == VK_SUCCESS;
     if (!ok) {
         for (gfx::Buffer* b : {&bi, &bo, &bm})
+            if (b->buffer) device().destroy_buffer(*b);
+        return;
+    }
+    if (gpu::tex_image(color) == VK_NULL_HANDLE) {   // a required source image is gone: no diagnostic blit
+        for (gfx::Buffer* b : {&bi, &bo, &bm, &bf})
             if (b->buffer) device().destroy_buffer(*b);
         return;
     }
@@ -508,7 +521,7 @@ void maybe_dump(Frame& f, NetGpu& n, const DlssEval& e, const Region& c, const R
     // The game's output texture, read back through the same region blit_out wrote: black here with a good result image means
     // the blit (or the layout it assumes) is wrong, not the upscaler.
     bool final_ok = false;
-    if (final_tex && gpu::tex_gpu(final_tex) && ro.w > 0 && ro.h > 0) {
+    if (final_tex && gpu::tex_gpu(final_tex) && ro.w > 0 && ro.h > 0 && gpu::tex_image(final_tex) != VK_NULL_HANDLE) {
         gpu::tex_ensure_current(final_tex, f);
         gpu::tex_transition(final_tex, f, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         const int32_t fx0 = static_cast<int32_t>(std::lround(ro.x * ro.sc)), fy0 = static_cast<int32_t>(std::lround(ro.y * ro.sc));
@@ -628,6 +641,7 @@ bool run_sdk(Frame& f, Upscaler u, NetGpu& n, const DlssEval& e, const extras::T
     tf.jitter_px[1] = jitter[1];
     tf.mv_scale[0] = static_cast<float>(in.width);
     tf.mv_scale[1] = static_cast<float>(in.height);
+    tf.network_id = e.net->id;
     tf.reset = reset;
     // The colour and depth classes the network declared in nvnDlssNetworkBuilderSetFlags: kDlssFlagLdr means the colour
     // is already tonemapped (no exposure estimate), kDlssFlagDepthInverted means 1 is near. XC2's networks ask for
@@ -686,11 +700,27 @@ void feed_framegen(Frame& f, NetGpu& n, const extras::TaauPrepFrame& prep, VkExt
     gpu::fg_note_eval();
 }
 
+bool auto_mip_bias_setting() {
+    static const bool on = config_get_bool("upscale", "auto_mip_bias", true);
+    return on;
+}
+
+void write_auto_mip_bias(float want, int in_w, int in_h, int out_w, int out_h, const char* backend) {
+    const float prev = gfx::tuning().upscale_lod_bias.exchange(want, std::memory_order_relaxed);
+    if (prev != want) {
+        NXLOG_I(kTag, "upscaler auto mip bias: %.2f (in %dx%d -> out %dx%d, %s, auto_mip_bias=%d)", static_cast<double>(want), in_w, in_h,
+                out_w, out_h, backend, auto_mip_bias_setting() ? 1 : 0);
+    }
+}
+
 }  // namespace
 
 void dlss_replay(gpu::Frame& f, Obj* o) {
     auto* e = static_cast<DlssEval*>(o);
-    if (!e || !e->net || !e->color || !e->output) return;
+    if (!e || !e->net || !e->color || !e->output) {
+        write_auto_mip_bias(0.0f, 0, 0, 0, 0, "inactive");
+        return;
+    }
     Texture* color = e->color.get();
     Texture* out = e->output.get();
     // The upscaler's output is a render target in all but name but is never a scene target: when its guest size happens to equal the fixed
@@ -709,12 +739,14 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
             gpu::tex_rescale(inp, f, gpu::tex_scale_wanted(inp), "the upscaler's input", false);
     }
     if (extras::hdr_highlights_kept()) gpu::tex_promote_float(out, f, "the upscaler's output");   // the tone map's highlights above 1
-    if (!gpu::tex_gpu(color) || !gpu::tex_gpu(out) || gpu::tex_is_depth(out)) {
+    if (!gpu::tex_gpu(color) || !gpu::tex_gpu(out) || gpu::tex_is_depth(out) ||
+        gpu::tex_image(color) == VK_NULL_HANDLE || gpu::tex_image(out) == VK_NULL_HANDLE) {
         static bool told = false;
         if (!told) {
             told = true;
             NXLOG_W(kTag, "evaluation skipped: the input or output texture has no usable image (first)");
         }
+        write_auto_mip_bias(0.0f, 0, 0, 0, 0, "inactive");
         return;
     }
     DlssNet& net = *e->net;
@@ -722,7 +754,10 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     const Settings& s = settings();
     const Region c = region_of(color, e->color_view, e->has_color_view, p.color_base[0], p.color_base[1], p.in_size[0], p.in_size[1]);
     const Region ro = region_of(out, e->output_view, e->has_output_view, p.out_base[0], p.out_base[1], e->out_w, e->out_h);
-    if (c.w <= 0 || c.h <= 0 || ro.w <= 0 || ro.h <= 0) return;
+    if (c.w <= 0 || c.h <= 0 || ro.w <= 0 || ro.h <= 0) {
+        write_auto_mip_bias(0.0f, 0, 0, 0, 0, "inactive");
+        return;
+    }
     const VkExtent2D in_img{std::max(1u, static_cast<uint32_t>(std::lround(c.w * c.sc))), std::max(1u, static_cast<uint32_t>(std::lround(c.h * c.sc)))};
     const VkExtent2D out_img{std::max(1u, static_cast<uint32_t>(std::lround(ro.w * ro.sc))), std::max(1u, static_cast<uint32_t>(std::lround(ro.h * ro.sc)))};
 
@@ -737,25 +772,19 @@ void dlss_replay(gpu::Frame& f, Obj* o) {
     }
 
     // Automatic negative mip bias for temporal upscalers (DLSS / FSR / TAAU, issue #79):
-    // AMD & NVIDIA guidelines use log2(render_w / output_w) - 1, quantized to 0.25 steps so dynamic resolution
-    // does not churn the sampler cache. Applied in tuned_sampler() only to material samplers (game aniso > 1).
+    // shared with the generic temporal path so both sides use the same resolution ratio, reconstruction step,
+    // 0.25 quantisation and [-3, 0] clamp. Applied in tuned_sampler() only to material samplers (game aniso > 1).
     {
-        static const bool auto_mip_bias = config_get_bool("upscale", "auto_mip_bias", true);
-        float want_bias = 0.0f;
-        if (auto_mip_bias && u != Upscaler::Bilinear && in_img.width > 0 && out_img.width > 0) {
-            // The extra -1.0 mip step compensates a reconstruction filter that re-derives detail.
-            // The built-in TAAU re-projects the previous frame at the same texel density, so it uses the pure
-            // resolution-ratio bias (no extra step; hair/foliage do not alias when stationary). DLSS/FSR keep -1.
-            const float extra = (u == Upscaler::Taau) ? 0.0f : -1.0f;
-            const float raw = std::log2(static_cast<float>(in_img.width) / static_cast<float>(out_img.width)) + extra;
-            want_bias = std::clamp(std::round(raw * 4.0f) * 0.25f, -3.0f, 0.0f);
-        }
-        const float prev_bias = gfx::tuning().upscale_lod_bias.exchange(want_bias, std::memory_order_relaxed);
-        if (prev_bias != want_bias) {
-            NXLOG_I(kTag, "upscaler auto mip bias: %.2f (in %ux%u -> out %ux%u, auto_mip_bias=%d)",
-                    static_cast<double>(want_bias), in_img.width, in_img.height, out_img.width, out_img.height,
-                    auto_mip_bias ? 1 : 0);
-        }
+        const gfx::UpscaleBackend backend = u == Upscaler::Taau      ? gfx::UpscaleBackend::Taau
+                                           : u == Upscaler::Fsr3     ? gfx::UpscaleBackend::Fsr3
+                                           : u == Upscaler::Dlss     ? gfx::UpscaleBackend::Dlss
+                                           : u == Upscaler::Bilinear ? gfx::UpscaleBackend::Bilinear
+                                                                     : gfx::UpscaleBackend::Off;
+        const float want_bias = gfx::upscale_mip_bias(static_cast<int>(in_img.width), static_cast<int>(in_img.height),
+                                                      static_cast<int>(out_img.width), static_cast<int>(out_img.height),
+                                                      backend, auto_mip_bias_setting());
+        write_auto_mip_bias(want_bias, static_cast<int>(in_img.width), static_cast<int>(in_img.height), static_cast<int>(out_img.width),
+                            static_cast<int>(out_img.height), upscaler_name(u));
     }
 
     // inputs
@@ -923,6 +952,7 @@ void dlss_replay_shutdown() {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (NetGpu* n : g_nets) {
+            extras::temporal_dlss_network_finalized(n->net_id);
             destroy_images(*n);
             n->dead = true;
         }
@@ -985,6 +1015,14 @@ DlssLiveInfo dlss_live_info_impl() {
     } else if (cur >= 0) {
         info.active_name = upscaler_name(static_cast<Upscaler>(cur));
     }
+    const extras::DlssModelReport mr = extras::dlss_model_report();
+    info.preset_requested = mr.requested;
+    info.preset_effective = mr.effective;
+    info.ngx_mode = mr.mode;
+    info.ngx_runtime_version = mr.runtime;
+    info.actual_preset = mr.actual;
+    info.overridden = mr.overridden;
+    info.actual_confirmed = mr.actual_confirmed;
     return info;
 }
 

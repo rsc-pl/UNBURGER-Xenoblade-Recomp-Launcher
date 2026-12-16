@@ -23,6 +23,7 @@
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
 #include "nxrt/module.h"
@@ -39,12 +40,27 @@ void lock_busy_mutex(::Ctx* c) {
     auto* word = reinterpret_cast<std::atomic<uint32_t>*>(c->x[0] + kWordOffset);
     auto* disable = reinterpret_cast<uint16_t*>(c->tpidrro + kTlsDisableCount);
     const uint16_t held = *disable;
+    uint64_t slow_t0 = 0;
     for (uint32_t spins = 0;; spins++) {
         uint32_t expected = 0;
         if (word->load(std::memory_order_relaxed) == 0 && word->compare_exchange_weak(expected, 1, std::memory_order_acquire)) break;
+        if (spins == 64) slow_t0 = nxrt::hitch_ticks();
         if (spins < 64) YieldProcessor();
         else if (spins < 20000) yield_host();
         else Sleep(1);
+    }
+    if (slow_t0) {
+        static const uint64_t min_ticks = [] {
+            LARGE_INTEGER f;
+            QueryPerformanceFrequency(&f);
+            return f.QuadPart > 0 ? static_cast<uint64_t>(f.QuadPart) / 20000ull : 0ull;   // 50 us
+        }();
+        const uint64_t t1 = nxrt::hitch_ticks();
+        const uint64_t d = t1 > slow_t0 ? t1 - slow_t0 : 0;
+        if (d >= min_ticks) {
+            if (nxrt::hitch_on_game_present_thread()) nxrt::hitch_phase_add(nxrt::kHpGameHostWait, d);
+            nxrt::kernel::producer_note_host_wait(d, c->x[30]);
+        }
     }
     *disable = static_cast<uint16_t>(held + 1);
 }

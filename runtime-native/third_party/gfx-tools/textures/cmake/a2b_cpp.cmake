@@ -26,7 +26,11 @@ function(a2b_add_cpp_library name)
     # the AVX2 + FMA build of the encoder (bc7e_cpp::avx2); the baseline one (bc7e_cpp::scalar) is in the library itself
     add_library(${name}_bc7e_avx2 OBJECT "${tex}/src/bc7e_cpp.cpp")
     target_compile_definitions(${name}_bc7e_avx2 PRIVATE BC7E_CPP_VARIANT=avx2)
-    target_compile_options(${name}_bc7e_avx2 PRIVATE -mavx2 -mfma)
+    if(MSVC)
+        target_compile_options(${name}_bc7e_avx2 PRIVATE /arch:AVX2)
+    else()
+        target_compile_options(${name}_bc7e_avx2 PRIVATE -mavx2 -mfma)
+    endif()
     add_library(${name} STATIC "${tex}/src/a2b.cpp" "${tex}/src/bc7e_cpp.cpp" "${tex}/src/bc7e_cpp_dispatch.cpp" ${astc_sources}
                 $<TARGET_OBJECTS:${name}_bc7e_avx2>)
     target_include_directories(${name} PUBLIC "${tex}/include" PRIVATE "${tex}/src" "${astc}")
@@ -34,5 +38,9 @@ function(a2b_add_cpp_library name)
                                ASTCENC_DECOMPRESS_ONLY ASTCENC_NEON=0 ASTCENC_SVE=0 ASTCENC_SSE=20 ASTCENC_AVX=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0
                                ASTCENC_X86_GATHERS=0)
     # third-party and generated code: built as it is, without the warnings of the code around it
-    set_source_files_properties(${astc_sources} "${tex}/src/bc7e_cpp.cpp" PROPERTIES COMPILE_OPTIONS "-w")
+    if(MSVC)
+        set_source_files_properties(${astc_sources} "${tex}/src/bc7e_cpp.cpp" PROPERTIES COMPILE_OPTIONS "/w")
+    else()
+        set_source_files_properties(${astc_sources} "${tex}/src/bc7e_cpp.cpp" PROPERTIES COMPILE_OPTIONS "-w")
+    endif()
 endfunction()

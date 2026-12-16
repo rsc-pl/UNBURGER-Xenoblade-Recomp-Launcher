@@ -69,6 +69,7 @@ void reopen_staging();
 // a command list or registered big, so these are about to be drawn: the replay uploads them at the start of a submission, outside every
 // pass ([nvn] tex_preupload), instead of breaking a render pass for each one at its first draw. take() still checks the result is current.
 void ready_textures(std::vector<Ref<Texture>>& out, size_t max);
+void not_uploaded(const std::vector<Ref<Texture>>& textures);
 
 // Counters for the log line and the tests.
 struct Stats {

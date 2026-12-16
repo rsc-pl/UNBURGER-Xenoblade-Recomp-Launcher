@@ -8,11 +8,11 @@ the executable contract.
 
 | Input | Source |
 |---|---|
-| ExeFS modules | `<install>/build/exefs-patched` (IPS applied) or the vanilla dump |
+| ExeFS modules | the resolved input: `<install>/build/exefs-patched` while an ExeFS code patch is active, otherwise the original `<install>/exefs` |
 | Lifted C++ | `<install>/build/lift/<module>/module_<module>.cpp` |
 | Shared runtime archives | the managed runtime build directory (`NXRT_GFX_BUILD`, default `$XDG_CACHE_HOME/xenoblade-launcher/runtime-build`) |
 | Upstream boot sources | `runtime-native/vendor/xc2/src` (XB2), the pinned payload tree (XB3) or `runtime-native/vendor/xc3` (XB1 and XBX) |
-| Managed Python | `<install>/work/python-venv/bin/python` |
+| Managed Python | verified upstream payload interpreter, bundled launcher `python-payload/tools/python/bin/python3`, or `<install>/work/python-venv/bin/python` |
 
 | Output | Meaning |
 |---|---|
@@ -61,15 +61,21 @@ Every adapter is invoked by Setup as `bash <script>` with the install root in an
 variable:
 
 ```bash
-XC2_INSTALL=<install> runtime-native/targets/xc2ns2/native/build_native_boot.sh
-XC3_INSTALL=<install> runtime-native/targets/xc3ns2/native/build_native_boot.sh
+XC2_INSTALL=<install> XC2_EXEFS=<tree> runtime-native/targets/xc2ns2/native/build_native_boot.sh
+XC3_INSTALL=<install> XC3_EXEFS=<tree> runtime-native/targets/xc3ns2/native/build_native_boot.sh
 XC1_INSTALL=<install> runtime-native/targets/xc1de/native/build_native_boot.sh
 XCX_INSTALL=<install> runtime-native/targets/xcxns2/native/build_native_boot.sh
 ```
 
-The XC2 script also accepts `--check-runtime-inputs`, a read-only freshness verdict for the shared
-runtime archives. Exit codes are `0` fresh/success, `1` stale and `2` missing archive or usage
-error. The XC3 script exposes the equivalent checks through its lift-state logic.
+`XC2_EXEFS` and `XC3_EXEFS` name the ExeFS tree the lift consumed: the staging copy while a code
+patch is active, otherwise the original dump. Setup resolves it from the patch state and passes it
+to the script and to `write_native_manifest.py`, so the lift, link and manifest cannot disagree
+about which modules they describe.
+
+The XC2 script also accepts `--check-runtime-inputs` and `--check-boot-inputs`, read-only
+freshness verdicts for the shared runtime archives and for the boot/adapter objects. Exit codes are
+`0` fresh/success, `1` stale and `2` missing input or usage error. The XC3 script accepts the same
+options plus `--check-lift-inputs` and `--check-codegen-signature`.
 
 All four scripts take the shared compile flags from one definition. The generated-code flags are
 `-std=c++20 -O1 -w -fno-exceptions -fno-rtti -fno-stack-protector -fno-strict-aliasing
@@ -81,10 +87,13 @@ All four scripts take the shared compile flags from one definition. The generate
 The XC2 adapter compiles the unchanged vendored `xc2_boot.cpp` and its overlay/voice sources, the
 `xc2ns2` game module, and `boot_compat.cpp` against a small Windows shim. It applies one maintained
 patch to a generated copy of `xc2_nav_overlay.cpp` (nav-overlay chrome language); the vendored copy
-stays byte-identical. The boot opens ExeFS members with the literal Windows path `exefs\<module>`,
-so the script creates one symlink per module under `work/native` and the backend runs the boot with
-`--exefs exefs` from that directory. An absolute POSIX `--exefs` would make the boot look for a
-single file and exit before the first frame.
+stays byte-identical. Each boot object records its header closure in a `-MMD -MP` dependency file
+under `work/native/obj/boot`; the build rebuilds an object when its source, a recorded header, or the
+script is newer, and a missing dependency file makes the object stale. The boot opens ExeFS members
+with the literal Windows path `exefs\<module>`, so the script creates one symlink per module under
+`work/native` and the backend runs the boot with `--exefs exefs` from that directory. An absolute
+POSIX `--exefs` would make the boot look for a single file and exit before the first frame. Each
+symlink points at `XC2_EXEFS`, the same tree the lift and the manifest fingerprint read.
 
 The link is:
 
@@ -107,8 +116,10 @@ payload, applies the maintained `nxrecomp` corrections, then compiles the boot f
 of `xc3_boot.cpp` (binding engine and mouse camera) and the same flags. A source that does not
 match the patch byte for byte is a hard error; there is no fuzz and no line offset.
 
-The XC3 link runs from the install root and takes an absolute `--exefs build/exefs-patched`
-because the XB3 build does not create the literal `exefs\<module>` shims.
+The XC3 link runs from the install root and takes an absolute `--exefs` path because the XB3
+build does not create the literal `exefs\<module>` shims. The path is the resolved input
+(`build/exefs-patched` while a code patch is active, otherwise `exefs`), the same tree
+`lift_native.py` lifted and the manifest recomputes.
 
 ### Xenoblade 1 Definitive Edition
 
@@ -149,8 +160,10 @@ lock serialises the check/link/manifest section across installs.
 
 ## Manifest and evidence
 
-`write_native_manifest.py` (XB2 and XB3) recomputes lift fingerprints from the patched ExeFS and
-refuses to write unless they equal the Windows manifest's `lift` entry. It then writes
+`write_native_manifest.py` (XB2 and XB3) recomputes lift fingerprints from the resolved ExeFS
+input and refuses to write unless they equal the Windows manifest's `lift` entry. The launcher
+passes the same tree through `XC2_EXEFS`/`XC3_EXEFS`, so a staging copy left by an earlier install
+is never hashed while the patch state says Original. It then writes
 `build/native/install-manifest.json` with a string `link`, the native ABI signature
 (`NXRECOMP_ABI_VERSION` plus the `nxrecomp` headers), the stub hash and the ELF identity. The XB1
 and XBX manifests are written by the launcher from the same evidence: the per-module lift record

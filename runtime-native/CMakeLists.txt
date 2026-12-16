@@ -48,7 +48,7 @@ add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _WI
 option(NXRT_BUILD_GFX "Build the graphics shell (SDL3 + Vulkan + NVN front end, src/gfx, cmake/gfx.cmake)" OFF)
 # Game modules (games/<id>/): the title-specific code a game exe links. The test executables register one of them, so
 # the tests of the base run against that game's tables (title facts, sites, probes, hooks) as the game exe does.
-# This Linux runtime tree ships the XC2 and XC3 Switch 2 adapters and the XC1 DE and XBX DE identity modules;
+# This Linux runtime tree ships all four title adapters (xc1de, xc2ns2, xc3ns2, xcxns2);
 # the default build still leaves NXRT_BUILD_GAMES off so a bare runtime build stays game-independent.
 # Pass -DNXRT_BUILD_GAMES=ON [-DNXRT_GAMES=xc2ns2;xc3ns2;xc1de;xcxns2] to build a module, and
 # -DNXRT_TEST_GAME=<id> to run the tests with it.
@@ -67,7 +67,15 @@ if(EXISTS "${NXRT_RECOMP_INCLUDE}")
     target_include_directories(nxrt PUBLIC "${NXRT_RECOMP_INCLUDE}")
 endif()
 if(WIN32)
-    target_link_libraries(nxrt PUBLIC psapi)
+    set(NXRT_WIN32_LIBS
+        psapi advapi32 shell32 user32 ole32 oleaut32 dbghelp bcrypt shlwapi
+        mfplat mfreadwrite mfuuid windowscodecs uuid hid setupapi winmm avrt crypt32 wintrust dxgi)
+    if(MINGW)
+        list(APPEND NXRT_WIN32_LIBS xaudio2_9)
+    else()
+        list(APPEND NXRT_WIN32_LIBS xaudio2)
+    endif()
+    target_link_libraries(nxrt PUBLIC ${NXRT_WIN32_LIBS})
 else()
     # the compat shim (src/core/win_compat*.cpp) runs on pthreads, dlfcn and the /proc + signal primitives of libc
     find_package(Threads REQUIRED)
@@ -183,6 +191,16 @@ if(NXRT_BUILD_GAMES)
     foreach(_game ${NXRT_GAMES})
         add_subdirectory(games/${_game})
     endforeach()
+endif()
+
+# One graphics test executable per title adapter, created after the modules exist (see nxrt_gfx_add_title_tests in
+# cmake/gfx.cmake). Each links only its own module, so a title that names another title's symbol fails at link time
+# instead of being hidden by a module the test executable happens to carry.
+if(NXRT_BUILD_TESTS AND COMMAND nxrt_gfx_add_title_tests)
+    nxrt_gfx_add_title_tests(xc1de nxrt_game_xc1de_core nxrt_register_game_xc1de_core)
+    nxrt_gfx_add_title_tests(xc2ns2 nxrt_game_xc2ns2_core nxrt_register_game_xc2ns2_core)
+    nxrt_gfx_add_title_tests(xc3ns2 nxrt_game_xc3ns2_core nxrt_register_game_xc3ns2_core)
+    nxrt_gfx_add_title_tests(xcxns2 nxrt_game_xcxns2_core nxrt_register_game_xcxns2_core)
 endif()
 # The launcher's branding and factory settings: the data part of one game module and its launcher.rc (version info, manifest). Without that
 # module the launcher builds unbranded, with no resources.

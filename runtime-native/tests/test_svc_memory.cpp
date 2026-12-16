@@ -6,6 +6,7 @@
 #include "nxrt/kernel.h"
 #include "nxrt/memory.h"
 #include "nxrt/svc.h"
+#include "nxrt/write_watch.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -13,15 +14,26 @@
 #include "nxrt/win_compat.h"
 #endif
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
+#include <vector>
 
 NXTEST_GROUP(svc_memory)
 
 namespace nxrt {
 void svc_memory_reset_for_tests();  // src/kernel/svc_memory.cpp: releases alias windows and the MapMemory list
 }
+namespace nxrt::mem::ww {
+struct Region;
+void test_region_lock(Region* r);    // test hook in src/mem/write_watch.cpp
+void test_region_unlock(Region* r);
+}
+void nxrt_test_ww_table_lock();      // test hooks in src/core/win_compat_mem.cpp
+void nxrt_test_ww_table_unlock();
 
 namespace {
 
@@ -460,6 +472,390 @@ NXTEST(map_physical_memory_errors) {
     CHECK_EQ(svc(0x2C, addr, 0x800).rc, kRcCa01);
     CHECK_EQ(svc(0x2C, mem::kHeapBase, kPg).rc, kRcD401);  // outside the alias region
     CHECK_EQ(svc(0x2D, addr, kPg).rc, 0u);                 // never mapped: unmap releases only mapped pages, here none
+    teardown();
+}
+
+// A large-span extension arms the union of an already armed prefix and a newly committed tail. The
+// write-watch region must accept that second call: the pool code re-arms the whole tracked range.
+NXTEST(vamm_write_watch_extends_an_armed_range) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x2000000;
+    const uint64_t span = 102404 * 1024;
+    const uint64_t extended = 102904 * 1024;
+    CHECK_EQ(svc(0x2C, addr, extended).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, extended);
+    REQUIRE(r != nullptr);
+    CHECK(nxrt::mem::ww::arm(r, 0, span / kPg));
+    CHECK(nxrt::mem::ww::arm(r, 0, extended / kPg));
+    *word_at(addr + span) = 0xA5A5A5A5u;
+    std::vector<uint64_t> written;
+    nxrt::mem::ww::take_written(r, written);
+    CHECK(!written.empty());
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// The same extension when the tail is not committed (the pool maps its pages lazily): arm must
+// refuse the union rather than claim pages the CPU cannot write. This is the boundary the large-span
+// fill has to handle without retrying the whole range every submission.
+NXTEST(vamm_write_watch_refuses_an_uncommitted_extension) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x3000000;
+    const uint64_t span = 102404 * 1024;
+    const uint64_t extended = 102904 * 1024;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, extended);
+    REQUIRE(r != nullptr);
+    CHECK(nxrt::mem::ww::arm(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::arm(r, 0, extended / kPg));
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// A moved large bind can end 500 KiB past the tracked range while that tail is not committed yet.
+// arm_stable keeps the tail unwatched (the CPU cannot write it), the prefix stays tracked, and a later
+// MapPhysicalMemory of the tail bumps the mapping epoch: the next fill must re-evaluate it.
+NXTEST(vamm_write_watch_accepts_an_uncommitted_tail_as_stable) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x3000000;
+    const uint64_t span = 102404 * 1024;
+    const uint64_t extended = 102904 * 1024;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, extended);
+    REQUIRE(r != nullptr);
+    std::vector<uint64_t> stable_pages, unreadable;
+    uint64_t refused = 0;
+    CHECK(nxrt::mem::ww::arm_stable(r, 0, span / kPg, &stable_pages, &unreadable, &refused));
+    CHECK(stable_pages.empty());
+    CHECK(nxrt::mem::ww::arm_stable(r, 0, extended / kPg, &stable_pages, &unreadable, &refused));
+    CHECK(!stable_pages.empty());
+    CHECK(!unreadable.empty());
+    CHECK_EQ(refused, UINT64_MAX);
+    *word_at(addr + kPg) = 0x5A5A5A5Au;   // the committed prefix is still tracked
+    std::vector<uint64_t> written;
+    nxrt::mem::ww::take_written(r, written);
+    CHECK(!written.empty());
+    const uint64_t epoch = nxrt::mem::ww::map_epoch();
+    CHECK_EQ(svc(0x2C, addr + span, extended - span).rc, 0u);   // the tail is committed now
+    CHECK(nxrt::mem::ww::map_epoch() != epoch);
+    CHECK(nxrt::mem::ww::arm_stable(r, 0, extended / kPg, &stable_pages, &unreadable, &refused));
+    CHECK(stable_pages.empty());
+    CHECK(unreadable.empty());
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// The large-span code indexes the tracker from the pool base. A guest-absolute page index puts the run
+// outside the region; arm_stable refuses it without a page to report, which is the UINT64_MAX line the
+// old moved-union path produced.
+NXTEST(vamm_write_watch_rejects_a_guest_absolute_page_index) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x3000000;
+    const uint64_t span = 102404 * 1024;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    std::vector<uint64_t> stable_pages, unreadable;
+    uint64_t refused = 0;
+    CHECK(!nxrt::mem::ww::arm_stable(r, addr / kPg, span / kPg, &stable_pages, &unreadable, &refused));
+    CHECK(stable_pages.empty());
+    CHECK(unreadable.empty());
+    CHECK_EQ(refused, UINT64_MAX);
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// A first-use arm asks for the process-wide region table, and every mapping call of the guest takes the same table (once per
+// 64 KiB granule). The arm must not become a frame-long queue behind that churn: it gives up after [memory] ww_arm_wait_ms,
+// leaves the run as it found it and counts the skip, and the owner then reads the pool for that bind. Arming must work again
+// once the table is quiet.
+// A refused first-use arm changes no tracking bits: a page the CPU cannot write (no access) leaves the
+// whole run unarmed and invalid, so a later bind cannot trust an armed page without its copy.
+NXTEST(vamm_arm_refusal_leaves_no_valid_bits) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x6000000;
+    const uint64_t span = 2 * kPg;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    CHECK(mem::protect(addr + kPg, kPg, mem::Prot::None));   // no access on the second page
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    CHECK(!nxrt::mem::ww::arm(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::all_armed(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::page_valid(r, 0));
+    CHECK(!nxrt::mem::ww::page_valid(r, 1));
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// arm_stable arms pages one by one after the whole-range arm fails. A later refusal must roll back the
+// pages it had just armed, otherwise a later small bind sees page_valid and skips the copy (stale bytes).
+NXTEST(vamm_arm_stable_rolls_back_newly_armed_pages_on_refusal) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x6100000;
+    const uint64_t span = 3 * kPg;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    CHECK(mem::protect(addr + kPg, kPg, mem::Prot::None));   // page 1 cannot be tracked while it is no-access
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    std::vector<uint64_t> stable_pages, unreadable;
+    uint64_t refused = 0;
+    CHECK(!nxrt::mem::ww::arm_stable(r, 0, span / kPg, &stable_pages, &unreadable, &refused));
+    CHECK_EQ(refused, 1ull);
+    CHECK(stable_pages.empty());
+    CHECK(unreadable.empty());
+    CHECK(!nxrt::mem::ww::page_valid(r, 0));
+    CHECK(!nxrt::mem::ww::page_valid(r, 1));
+    CHECK(!nxrt::mem::ww::page_valid(r, 2));
+    CHECK(mem::protect(addr + kPg, kPg, mem::Prot::RW));
+    CHECK(nxrt::mem::ww::arm_stable(r, 0, span / kPg, &stable_pages, &unreadable, &refused));
+    CHECK(nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+NXTEST(vamm_arm_is_bounded_while_the_region_table_churns) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x5000000;
+    const uint64_t span = 64 * kPg;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    std::atomic<bool> stop{false};
+    std::thread t([&] {   // one region-table acquisition per reservation and per release, as a pool map does it
+        while (!stop.load()) {
+            void* p = VirtualAlloc(nullptr, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (p) VirtualFree(p, 0, MEM_RELEASE);
+        }
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    uint64_t armed = 0;
+    for (int i = 0; i < 200; ++i) {
+        const bool was_armed = nxrt::mem::ww::all_armed(r, 0, span / kPg);
+        if (nxrt::mem::ww::arm(r, 0, span / kPg)) {
+            ++armed;
+        } else {   // gave up: nothing of the run is armed that was not armed before
+            CHECK_EQ(nxrt::mem::ww::all_armed(r, 0, span / kPg), was_armed);
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    stop.store(true);
+    t.join();
+    CHECK(armed > 0);
+    CHECK(ms < 2000.0);   // 200 arms of 64 pages; an unbounded queue was 23-44 ms for a single page on this host
+    CHECK(nxrt::mem::ww::arm(r, 0, span / kPg));
+    *word_at(addr + kPg) = 0xA5A5A5A5u;
+    std::vector<uint64_t> written;
+    nxrt::mem::ww::take_written(r, written);
+    CHECK(!written.empty());
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// The bounded arm gives up on the region lock and the process-wide region table after
+// [memory] ww_arm_wait_ms (default 2), counts one busy skip, and leaves no bit or armed range set.
+NXTEST(vamm_arm_region_lock_timeout_leaves_nothing_armed) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x7000000;
+    const uint64_t span = 2 * kPg;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    nxrt::mem::ww::test_region_lock(r);
+    const uint64_t busy0 = nxrt::mem::ww::arm_busy_skips();
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = nxrt::mem::ww::arm(r, 0, span / kPg);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    nxrt::mem::ww::test_region_unlock(r);
+    CHECK(!ok);
+    CHECK(ms >= 1.0 && ms < 500.0);
+    CHECK_EQ(nxrt::mem::ww::arm_busy_skips(), busy0 + 1);
+    CHECK(!nxrt::mem::ww::all_armed(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::page_valid(r, 0));
+    CHECK(nxrt::mem::ww::arm(r, 0, span / kPg));   // works again once the lock is free
+    CHECK(nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// An asynchronous submission cannot fall back to the live pool when the bounded arm gives up on a busy
+// lock: arm_blocking waits for the lock without the [memory] ww_arm_wait_ms bound, does not count a
+// busy skip, and arms the whole run once the lock is free. A page that cannot be protected still fails
+// without waiting for an unrelated timeout.
+NXTEST(vamm_arm_blocking_waits_for_the_region_lock_and_arms) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x7300000;
+    const uint64_t span = 2 * kPg;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    nxrt::mem::ww::test_region_lock(r);
+    const uint64_t busy0 = nxrt::mem::ww::arm_busy_skips();
+    bool ok = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread waiter([&] { ok = nxrt::mem::ww::arm_blocking(r, 0, span / kPg); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    nxrt::mem::ww::test_region_unlock(r);
+    waiter.join();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ok);
+    CHECK(ms >= 10.0);
+    CHECK_EQ(nxrt::mem::ww::arm_busy_skips(), busy0);
+    CHECK(nxrt::mem::ww::all_armed(r, 0, span / kPg));
+    CHECK(nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    CHECK(mem::protect(addr + kPg, kPg, mem::Prot::None));
+    nxrt::mem::ww::invalidate(r, 0, span / kPg);
+    CHECK(!nxrt::mem::ww::arm_blocking(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::all_armed(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::page_valid(r, 0));
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// arm_blocking has no wait bound: a waiter blocked on the process-wide region table arms once the
+// table is released, counts no busy skip and makes the pages valid; a page that cannot be protected
+// still fails without waiting for an unrelated timeout.
+NXTEST(vamm_arm_blocking_waits_for_the_table_lock_and_arms) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x7400000;
+    const uint64_t span = 2 * kPg;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    nxrt_test_ww_table_lock();
+    const uint64_t busy0 = nxrt::mem::ww::arm_busy_skips();
+    std::atomic<bool> done{false};
+    bool ok = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::thread waiter([&] { ok = nxrt::mem::ww::arm_blocking(r, 0, span / kPg); done = true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(!done.load());
+    nxrt_test_ww_table_unlock();
+    waiter.join();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ok);
+    CHECK(ms >= 10.0);
+    CHECK_EQ(nxrt::mem::ww::arm_busy_skips(), busy0);
+    CHECK(nxrt::mem::ww::all_armed(r, 0, span / kPg));
+    CHECK(nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    *word_at(addr + kPg) = 0x5A5A5A5Au;
+    std::vector<uint64_t> written;
+    nxrt::mem::ww::take_written(r, written);
+    CHECK(!written.empty());
+    CHECK(mem::protect(addr + kPg, kPg, mem::Prot::None));
+    nxrt::mem::ww::invalidate(r, 0, span / kPg);
+    CHECK(!nxrt::mem::ww::arm_blocking(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::page_valid(r, 0));
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// The asynchronous first-use path (bounded arm cancelled on a busy lock, then arm_blocking) makes
+// progress under continuing contention: the bounded attempt leaves nothing armed, the blocking
+// retry waits through the holder and arms the whole run once it is free.
+NXTEST(vamm_arm_blocking_progresses_after_a_bounded_cancel) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x7500000;
+    const uint64_t span = 4 * kPg;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    nxrt::mem::ww::test_region_lock(r);
+    const uint64_t busy0 = nxrt::mem::ww::arm_busy_skips();
+    CHECK(!nxrt::mem::ww::arm(r, 0, span / kPg));
+    CHECK_EQ(nxrt::mem::ww::arm_busy_skips(), busy0 + 1);
+    CHECK(!nxrt::mem::ww::all_armed(r, 0, span / kPg));
+    std::atomic<bool> done{false};
+    bool ok = false;
+    std::thread waiter([&] {
+        ok = nxrt::mem::ww::arm_blocking(r, 0, span / kPg);
+        done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(!done.load());
+    nxrt::mem::ww::test_region_unlock(r);
+    waiter.join();
+    CHECK(ok);
+    CHECK_EQ(nxrt::mem::ww::arm_busy_skips(), busy0 + 1);   // arm_blocking does not count a busy skip
+    CHECK(nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    // Progress under repeated short contention on the region lock.
+    std::atomic<bool> stop{false};
+    std::atomic<int> rounds{0};
+    std::thread churn([&] {
+        while (!stop.load()) {
+            nxrt::mem::ww::test_region_lock(r);
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            nxrt::mem::ww::test_region_unlock(r);
+            ++rounds;
+        }
+    });
+    for (int i = 0; i < 500 && rounds.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(rounds.load() > 0);
+    nxrt::mem::ww::invalidate(r, 0, span / kPg);
+    CHECK(nxrt::mem::ww::arm_blocking(r, 0, span / kPg));
+    stop = true;
+    churn.join();
+    CHECK(rounds.load() > 0);
+    CHECK(nxrt::mem::ww::all_armed(r, 0, span / kPg));
+    CHECK(nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+NXTEST(vamm_arm_table_lock_timeout_leaves_nothing_armed) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x7100000;
+    const uint64_t span = 2 * kPg;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    nxrt_test_ww_table_lock();
+    const uint64_t busy0 = nxrt::mem::ww::arm_busy_skips();
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = nxrt::mem::ww::arm(r, 0, span / kPg);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    nxrt_test_ww_table_unlock();
+    CHECK(!ok);
+    CHECK(ms >= 1.0 && ms < 500.0);
+    CHECK_EQ(nxrt::mem::ww::arm_busy_skips(), busy0 + 1);
+    CHECK(!nxrt::mem::ww::all_armed(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::page_valid(r, 0));
+    CHECK(nxrt::mem::ww::arm(r, 0, span / kPg));
+    nxrt::mem::ww::region_destroy(r);
+    teardown();
+}
+
+// arm_stable after a busy whole-range refusal must not pay one timeout per page: it stops at the
+// first page, rolls back anything newly armed, and reports that page.
+NXTEST(vamm_arm_stable_busy_refusal_does_not_probe_every_page) {
+    setup();
+    const uint64_t addr = mem::alias_base() + 0x7200000;
+    const uint64_t span = 64 * kPg;
+    CHECK_EQ(svc(0x2C, addr, span).rc, 0u);
+    nxrt::mem::ww::Region* r = nxrt::mem::ww::region_create(addr, span);
+    REQUIRE(r != nullptr);
+    nxrt::mem::ww::test_region_lock(r);
+    const uint64_t busy0 = nxrt::mem::ww::arm_busy_skips();
+    std::vector<uint64_t> stable_pages, unreadable;
+    uint64_t refused = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = nxrt::mem::ww::arm_stable(r, 0, span / kPg, &stable_pages, &unreadable, &refused);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    nxrt::mem::ww::test_region_unlock(r);
+    CHECK(!ok);
+    CHECK(ms < 100.0);                       // a bounded number of 2 ms timeouts, not 64 of them
+    CHECK_EQ(refused, 0ull);
+    CHECK(stable_pages.empty());
+    CHECK(unreadable.empty());
+    const uint64_t busy_after = nxrt::mem::ww::arm_busy_skips();
+    CHECK(busy_after > busy0 && busy_after <= busy0 + 2);
+    CHECK(!nxrt::mem::ww::all_armed(r, 0, span / kPg));
+    CHECK(!nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    CHECK(nxrt::mem::ww::arm_stable(r, 0, span / kPg, &stable_pages, &unreadable, &refused));
+    CHECK_EQ(refused, UINT64_MAX);
+    CHECK(nxrt::mem::ww::all_valid(r, 0, span / kPg));
+    nxrt::mem::ww::region_destroy(r);
     teardown();
 }
 

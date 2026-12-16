@@ -34,7 +34,9 @@ use crate::manifest::{
 };
 use crate::mods_ini;
 use crate::patch;
-use crate::profile::{AssetKind, Edition, GithubAsset, GithubRelease, ProbeResult};
+use crate::profile::{
+    AssetKind, Edition, GithubAsset, GithubRelease, ProbeResult, RepositoryAssetStems,
+};
 use crate::update::{self, InstalledUpdateFacts, UpdateCheck, UpdatePolicy, UpdateTitle};
 
 pub const REPO: &str = "rsc-pl/Xenoblade-DE-Unburger";
@@ -63,23 +65,17 @@ pub const RELEASE_020_BYTES: u64 = 1_562_465;
 /// The audited archive's BDAT count. Reported in the manifest; not a hard install gate.
 pub const RELEASE_020_BDAT_FILES: usize = 60;
 
-pub const SWITCH2_TRANSLATION_PREFIX: &str = "xenoblade-1-de-unburger-sw2-";
-pub const SWITCH1_TRANSLATION_PREFIX: &str = "xenoblade-1-de-unburger-sw1-";
+/// Xenoblade 1 Definitive Edition asset stems. The shared classifier accepts the long and short
+/// edition markers; the Switch 1 archive is still never offered as the Switch 2 translation.
+pub const ASSET_STEMS: RepositoryAssetStems = RepositoryAssetStems {
+    translation: "xenoblade-1-de-unburger",
+    voice: None,
+};
 
 /// Classify an XB1 DE asset by its real name. The Switch 1 archive is `Other`-compatible only as
 /// a distinct edition; it is never offered as the Switch 2 translation.
 pub fn classify_asset(name: &str) -> AssetKind {
-    let lower = name.trim().to_ascii_lowercase();
-    if !lower.ends_with(".zip") {
-        return AssetKind::Other;
-    }
-    if lower.starts_with(SWITCH2_TRANSLATION_PREFIX) {
-        return AssetKind::Translation(Edition::Switch2);
-    }
-    if lower.starts_with(SWITCH1_TRANSLATION_PREFIX) {
-        return AssetKind::Translation(Edition::Switch1);
-    }
-    AssetKind::Other
+    crate::profile::classify_repository_asset(name, ASSET_STEMS)
 }
 
 pub fn is_switch2_translation(name: &str) -> bool {
@@ -748,6 +744,8 @@ pub fn select_compatible_release(
 pub enum Xb1TranslationChoice {
     Original,
     LatestCompatible,
+    /// Newest compatible official release with fresh metadata and a fresh archive download.
+    ForceLatest,
     Release(String),
     LocalArchive(PathBuf),
 }
@@ -836,7 +834,10 @@ impl Xb1Provider {
                 Err("the original game has no XB1 DE UNBURGER package to select".into())
             }
             Xb1TranslationChoice::LocalArchive(path) => self.select_local(path, expected_build_id),
-            Xb1TranslationChoice::LatestCompatible | Xb1TranslationChoice::Release(_) => {
+            Xb1TranslationChoice::LatestCompatible
+            | Xb1TranslationChoice::ForceLatest
+            | Xb1TranslationChoice::Release(_) => {
+                let fresh = matches!(choice, Xb1TranslationChoice::ForceLatest);
                 let mut releases = self.fetch_releases()?;
                 if let Xb1TranslationChoice::Release(tag) = choice {
                     releases.retain(|release| &release.tag_name == tag);
@@ -849,6 +850,7 @@ impl Xb1Provider {
                     http: self.http.as_ref(),
                     dir: &self.paths.downloads,
                     expected_build_id,
+                    fresh,
                     downloaded: BTreeMap::new(),
                 };
                 let selected = select_compatible_release(&releases, &mut probe)
@@ -952,11 +954,14 @@ impl Xb1Provider {
     /// effective IPS set decides whether the patched ExeFS, lift and link stay valid. The enabled
     /// state, the update policy and the language this provider changed are preserved; a RomFS-only
     /// update leaves every compiled artifact current, and a changed IPS set invalidates only the
-    /// staged patch state and lift records the next Setup rebuilds.
+    /// staged patch state and lift records the next Setup rebuilds. `force` marks a Force Update:
+    /// it refreshes the official payload and makes the installation follow the latest compatible
+    /// release again.
     pub fn update(
         &self,
         package: &Xb1SelectedPackage,
         enable: bool,
+        force: bool,
     ) -> Result<Xb1InstallOutcome, String> {
         let manifest = read_manifest(&self.paths.manifest);
         let Some(installed) = manifest.installed.clone() else {
@@ -968,7 +973,11 @@ impl Xb1Provider {
         // originally replaced and the policy the player chose, not the concrete tag of this run.
         let mut record = read_manifest(&self.paths.manifest);
         if let Some(updated) = record.installed.as_mut() {
-            updated.update_policy = installed.effective_update_policy();
+            updated.update_policy = if force {
+                UpdatePolicy::LatestCompatible
+            } else {
+                installed.effective_update_policy()
+            };
         }
         record.language.previous = manifest.language.previous.clone();
         record.language.changed_by_unburger = manifest.language.changed_by_unburger;
@@ -1020,6 +1029,7 @@ struct DownloadProbe<'a> {
     http: &'a dyn HttpClient,
     dir: &'a Path,
     expected_build_id: Option<&'a str>,
+    fresh: bool,
     downloaded: BTreeMap<String, PathBuf>,
 }
 
@@ -1035,12 +1045,21 @@ impl Xb1CandidateProbe for DownloadProbe<'_> {
         release: &GithubRelease,
         asset: &GithubAsset,
     ) -> Result<ProbeResult, String> {
-        let destination = self.dir.join(format!(
-            "{}-{}",
-            release.tag_name.replace('/', "_"),
-            asset.name
-        ));
-        if !destination.is_file() {
+        let destination = if self.fresh {
+            self.dir.join(format!(
+                "force-{}-{}-{}",
+                now_stamp(),
+                std::process::id(),
+                asset.name
+            ))
+        } else {
+            self.dir.join(format!(
+                "{}-{}",
+                release.tag_name.replace('/', "_"),
+                asset.name
+            ))
+        };
+        if self.fresh || !destination.is_file() {
             self.http
                 .download(&asset.browser_download_url, &destination)?;
         }
@@ -1330,6 +1349,42 @@ mod tests {
     }
 
     #[test]
+    fn force_latest_refreshes_the_download_for_the_current_release() {
+        let dir = TempDir::new("force");
+        let paths = install_root(dir.path());
+        let zip = dir.path().join("xb1.zip");
+        xb1_zip(&zip);
+        let bytes = fs::read(&zip).unwrap();
+        let tag = "V0.3.0";
+        let asset = "Xenoblade-1-DE-Unburger-SW2-0-3-0.zip";
+        let url = "https://example.invalid/Xenoblade-1-DE-Unburger-SW2-0-3-0.zip";
+        let releases = format!(
+            r#"[{{"tag_name":"{tag}","published_at":"2026-12-14T00:26:49Z","assets":[
+                {{"name":"Xenoblade-1-DE-Unburger-SW1-0-3.0.zip","size":1,"browser_download_url":"https://example.invalid/sw1.zip"}},
+                {{"name":"{asset}","size":{},"browser_download_url":"{url}"}}]}}]"#,
+            bytes.len()
+        );
+        let cached = paths.downloads.join(format!("{tag}-{asset}"));
+        fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        fs::write(&cached, b"stale cached archive").unwrap();
+        let mut archives = BTreeMap::new();
+        archives.insert(url.to_string(), bytes.clone());
+        let provider = Xb1Provider::with_http(paths, Box::new(FakeHttp { releases, archives }));
+        let package = provider
+            .select(&Xb1TranslationChoice::ForceLatest, Some(TARGET_BUILD_ID_40))
+            .unwrap();
+        assert_eq!(package.source, tag);
+        assert_eq!(fs::read(&package.path).unwrap(), bytes);
+        assert_ne!(package.path, cached);
+        assert!(package
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("force-"));
+    }
+
+    #[test]
     fn a_local_archive_is_never_offered_a_repository_update() {
         let dir = TempDir::new("update-local");
         let paths = install_root(dir.path());
@@ -1414,7 +1469,7 @@ mod tests {
         let package = provider
             .select_local(&second, Some(TARGET_BUILD_ID_40))
             .unwrap();
-        let outcome = provider.update(&package, true).unwrap();
+        let outcome = provider.update(&package, true, false).unwrap();
         assert!(!outcome.installed.enabled, "a disabled mod stays disabled");
         assert!(outcome.changed_modules.is_empty());
         assert!(
@@ -1458,7 +1513,7 @@ mod tests {
         let package = provider
             .select_local(&second, Some(TARGET_BUILD_ID_40))
             .unwrap();
-        let outcome = provider.update(&package, true).unwrap();
+        let outcome = provider.update(&package, true, false).unwrap();
         assert_eq!(outcome.changed_modules, vec!["main"]);
         assert!(!state.exists(), "a changed patch set must force a re-stage");
         assert!(!records.exists());

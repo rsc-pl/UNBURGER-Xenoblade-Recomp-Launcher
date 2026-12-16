@@ -139,21 +139,20 @@ pub fn installed_harness_path(install_root: &Path) -> PathBuf {
 
 /// The harness a native Play session may spawn for on-demand runtime block translation.
 ///
-/// The installed translator is a **directory bundle** under the shared tools root
-/// (`<tools>/harness/<version>/spirv_harness` with its .NET/runtime files beside it); a copy under
-/// `<install>/work/shader-harness/spirv_harness` is accepted as a developer override. Only a
-/// native Linux ELF qualifies: the runtime passes the path to `CreateProcessA` from the game
-/// process. `None` leaves the runtime's on-demand service off, so a miss is dumped for Setup.
+/// A copy under `<install>/work/shader-harness/spirv_harness` is the per-install developer
+/// override and wins over the shared tools root. Otherwise that root supplies the bundle Setup
+/// selected, resolved by its verified manifest identity rather than by directory name. Only a
+/// native Linux ELF qualifies:
+/// the runtime passes the path to `CreateProcessA` from the game process. `None` leaves the
+/// runtime's on-demand service off, so a miss is dumped for Setup.
 pub fn play_ondemand_harness(tools_root: Option<&Path>, install_root: &Path) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(root) = tools_root {
-        candidates
-            .extend(crate::toolchain::ToolchainLayout::new(root).installed_harness_candidates());
+    let override_path = installed_harness_path(install_root);
+    if override_path.is_file() && is_elf(&override_path) {
+        return Some(override_path);
     }
-    candidates.push(installed_harness_path(install_root));
-    candidates
-        .into_iter()
-        .find(|path| path.is_file() && is_elf(path))
+    let root = tools_root?;
+    let (path, _) = crate::toolchain::ToolchainLayout::new(root).find_installed_harness()?;
+    (path.is_file() && is_elf(&path)).then_some(path)
 }
 
 /// `<install>/work/shader-harness/proton-runner` (generated wrapper).
@@ -174,8 +173,11 @@ pub fn resolve(inputs: &ShaderHarnessInputs<'_>) -> Result<ShaderHarness, Shader
     }
     candidates.push(installed_harness_path(inputs.install_root));
     if let Some(root) = inputs.tools_root {
-        candidates
-            .extend(crate::toolchain::ToolchainLayout::new(root).installed_harness_candidates());
+        if let Some((path, _)) =
+            crate::toolchain::ToolchainLayout::new(root).find_installed_harness()
+        {
+            candidates.push(path);
+        }
     }
     for candidate in candidates {
         checked.push(candidate.clone());
@@ -463,10 +465,15 @@ mod tests {
             "a PE is not spawnable"
         );
         elf(&native);
-        assert_eq!(play_ondemand_harness(None, &root.0), Some(native));
+        assert_eq!(
+            play_ondemand_harness(None, &root.0),
+            Some(native.clone()),
+            "an install copy is the explicit developer override"
+        );
 
-        // The shared tools root wins over the install copy: that is where Setup keeps the pinned
-        // bundle, and its ELF needs the .NET/runtime files that sit beside it.
+        // The install copy is the explicit developer override, so it wins over the shared tools
+        // root in Play exactly as it does in Setup. Without it the verified bundle from the tools
+        // root is used.
         let tools = TempDir::new("ondemand-tools");
         let pinned = tools
             .0
@@ -474,6 +481,11 @@ mod tests {
             .join(HARNESS_VERSION)
             .join(HARNESS_EXECUTABLE);
         elf(&pinned);
+        assert_eq!(
+            play_ondemand_harness(Some(&tools.0), &root.0),
+            Some(native.clone())
+        );
+        fs::remove_file(&native).unwrap();
         assert_eq!(play_ondemand_harness(Some(&tools.0), &root.0), Some(pinned));
     }
 
@@ -501,6 +513,30 @@ mod tests {
         assert_eq!(resolved.backend, ShaderBackend::Native);
         assert!(!resolved.explicit_fallback);
         assert_eq!(resolved.executable, native);
+    }
+
+    #[test]
+    fn an_explicit_native_override_keeps_precedence_over_install_and_tools_bundles() {
+        let root = TempDir::new("explicit");
+        let explicit = root.0.join("explicit/spirv_harness");
+        elf(&explicit);
+        let installed = installed_harness_path(&root.0);
+        elf(&installed);
+        let tools = TempDir::new("explicit-tools");
+        let pinned = tools
+            .0
+            .join("harness")
+            .join(HARNESS_VERSION)
+            .join(HARNESS_EXECUTABLE);
+        elf(&pinned);
+        let inputs = ShaderHarnessInputs {
+            tools_root: Some(&tools.0),
+            explicit_native: Some(&explicit),
+            ..ShaderHarnessInputs::new(&root.0)
+        };
+        let resolved = resolve(&inputs).unwrap();
+        assert_eq!(resolved.backend, ShaderBackend::Native);
+        assert_eq!(resolved.executable, explicit);
     }
 
     #[test]

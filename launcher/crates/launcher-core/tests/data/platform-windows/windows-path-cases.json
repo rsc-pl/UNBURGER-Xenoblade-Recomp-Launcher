@@ -1,0 +1,33 @@
+{
+  "schema": "p32r2.windows-path-cases/1",
+  "description": "Archive entry and Windows filesystem path validation cases. Entries use forward slashes; backslashes, drive prefixes, ADS colons, reserved device names, trailing dots/spaces, dot components, control characters and case-folded duplicates are rejected.",
+  "cases": [
+    {"name": "valid_ascii", "path": "mods/UNBURGER/data/file.bin", "existing": [], "expected": "accept"},
+    {"name": "valid_unicode", "path": "mods/日本語/データ/über.bin", "existing": [], "expected": "accept"},
+    {"name": "valid_spaces", "path": "mods/My Mod/a b c.txt", "existing": [], "expected": "accept"},
+    {"name": "valid_dots_inside_name", "path": "mods/archive.v1.2/file.bin", "existing": [], "expected": "accept"},
+    {"name": "reject_backslash_separator", "path": "mods\\UNBURGER\\file.bin", "existing": [], "expected": "reject", "reason": "backslash"},
+    {"name": "reject_absolute_unix", "path": "/mods/file.bin", "existing": [], "expected": "reject", "reason": "absolute"},
+    {"name": "reject_drive_absolute", "path": "C:/mods/file.bin", "existing": [], "expected": "reject", "reason": "drive_or_colon"},
+    {"name": "reject_drive_relative", "path": "C:mods/file.bin", "existing": [], "expected": "reject", "reason": "drive_or_colon"},
+    {"name": "reject_ads_stream", "path": "mods/file.bin:stream", "existing": [], "expected": "reject", "reason": "drive_or_colon"},
+    {"name": "reject_parent_component", "path": "mods/../file.bin", "existing": [], "expected": "reject", "reason": "dot_component"},
+    {"name": "reject_current_component", "path": "mods/./file.bin", "existing": [], "expected": "reject", "reason": "dot_component"},
+    {"name": "reject_empty_component", "path": "mods//file.bin", "existing": [], "expected": "reject", "reason": "empty_component"},
+    {"name": "reject_reserved_con", "path": "mods/CON", "existing": [], "expected": "reject", "reason": "reserved_name"},
+    {"name": "reject_reserved_con_extension", "path": "mods/con.txt", "existing": [], "expected": "reject", "reason": "reserved_name"},
+    {"name": "reject_reserved_nul", "path": "mods/NUL.bin", "existing": [], "expected": "reject", "reason": "reserved_name"},
+    {"name": "reject_reserved_com1", "path": "mods/com1.bin", "existing": [], "expected": "reject", "reason": "reserved_name"},
+    {"name": "reject_reserved_lpt9", "path": "mods/LPT9", "existing": [], "expected": "reject", "reason": "reserved_name"},
+    {"name": "reject_reserved_aux_dir", "path": "aux/file.bin", "existing": [], "expected": "reject", "reason": "reserved_name"},
+    {"name": "reject_trailing_dot", "path": "mods/file.bin.", "existing": [], "expected": "reject", "reason": "trailing_dot_or_space"},
+    {"name": "reject_trailing_space", "path": "mods/file.bin ", "existing": [], "expected": "reject", "reason": "trailing_dot_or_space"},
+    {"name": "reject_trailing_space_dir", "path": "mods /file.bin", "existing": [], "expected": "reject", "reason": "trailing_dot_or_space"},
+    {"name": "reject_control_char", "path": "mods/bad\u0001name.bin", "existing": [], "expected": "reject", "reason": "control_char"},
+    {"name": "reject_nul_in_name", "path": "mods/bad\u0000name.bin", "existing": [], "expected": "reject", "reason": "control_char"},
+    {"name": "reject_case_collision", "path": "mods/readme.txt", "existing": ["Mods/Readme.txt"], "expected": "reject", "reason": "case_collision"},
+    {"name": "reject_case_collision_unicode", "path": "mods/über.bin", "existing": ["Mods/Über.bin"], "expected": "reject", "reason": "case_collision"},
+    {"name": "reject_reparse_entry", "path": "mods/link", "existing": [], "entry_kind": "reparse", "expected": "reject", "reason": "reparse_point"},
+    {"name": "reject_symlink_entry", "path": "mods/link", "existing": [], "entry_kind": "symlink", "expected": "reject", "reason": "reparse_point"}
+  ]
+}

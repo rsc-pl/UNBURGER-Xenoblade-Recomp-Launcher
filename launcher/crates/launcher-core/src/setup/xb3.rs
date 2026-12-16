@@ -89,7 +89,7 @@ pub enum Xb3Step {
     Ingest,
     /// Install the UNBURGER Switch 2 archive and apply its IPS32 to the staging ExeFS.
     UnburgerIps,
-    /// Lift the patched ExeFS.
+    /// Lift the resolved ExeFS input.
     Lift,
     /// Compile and link the native `xc3_boot` ELF + `build/native/install-manifest.json`.
     Link,
@@ -669,12 +669,21 @@ pub fn plan_workflow(install_root: &Path) -> Xb3Workflow {
         );
     }
 
-    // 3. Lift + patched ExeFS.
+    // 3. Lift + resolved ExeFS input. The XB3 build script lifts the tree the patch state selects
+    // (the staged copy while a patch is active, otherwise the original modules).
     if is_module_lift_incomplete(&paths.lift) {
         missing.push("build/lift is incomplete (lift has not finished)".into());
     }
-    if !paths.patched_exefs.join("main").is_file() {
-        missing.push("build/exefs-patched/main is missing (run the lift/IPS step)".into());
+    match crate::setup::exefs_input::resolve_with(install_root, &MODULES) {
+        Ok(input) => {
+            if !input.path.join("main").is_file() {
+                missing.push(format!(
+                    "{}/main is missing (run the ingest step)",
+                    input.path.display()
+                ));
+            }
+        }
+        Err(detail) => missing.push(detail),
     }
 
     // 4. Native link + manifest.
@@ -803,10 +812,15 @@ pub fn boot_plan(install_root: &Path, gfx: Xb3Gfx, session_stamp: u64) -> Xb3Boo
     if let Some(aoc) = &workflow.aoc_dir {
         env.insert("NXRT_AOC_DIR".into(), aoc.to_string_lossy().into_owned());
     }
+    crate::setup::host_env::HostEnvironment::apply_runtime_env(&mut env);
+
+    let exefs = crate::setup::exefs_input::resolve_with(install_root, &MODULES)
+        .map(|input| input.path)
+        .unwrap_or_else(|_| paths.patched_exefs.clone());
 
     let args = vec![
         "--exefs".to_string(),
-        paths.patched_exefs.to_string_lossy().into_owned(),
+        exefs.to_string_lossy().into_owned(),
         "--link".to_string(),
         "host".to_string(),
         "--gfx".to_string(),
@@ -820,7 +834,7 @@ pub fn boot_plan(install_root: &Path, gfx: Xb3Gfx, session_stamp: u64) -> Xb3Boo
         format!("program: {}", paths.boot.display()),
         format!("args: {}", args.join(" ")),
         format!("cwd: {}", paths.root.display()),
-        "IPS32 is applied to build/exefs-patched before lift".into(),
+        format!("exefs: {} (the tree the lift consumed)", exefs.display()),
     ];
     if workflow.aoc_dir.is_none() {
         notes.push("no dump/dlc folder: NXRT_AOC_DIR is omitted (DLC is not claimed)".into());
@@ -885,7 +899,7 @@ pub fn resolve_xb3_build_script(
 /// The lift entry this build was compiled from. Prefer the Windows `build/install-manifest.json`
 /// when an upstream/engine step wrote one; otherwise accept the launcher-owned
 /// `build/lift-state.json` (written by the XB3 build script) minus its `provenance` block. The
-/// entry is still the same `{tool, modules}` object recomputed from the patched ExeFS, sites and
+/// entry is still the same `{tool, modules}` object recomputed from the current ExeFS input, sites and
 /// installed lifter; the fallback only changes *where the recorded copy lives*.
 pub fn xb3_lift_evidence(install_root: &Path) -> Result<(Value, &'static str), String> {
     match windows_lift(install_root) {
@@ -928,7 +942,7 @@ pub fn xb3_lift_complete(install_root: &Path) -> bool {
     })
 }
 
-/// True when the recorded XB3 lift still describes the current patched ExeFS, sites and installed
+/// True when the recorded XB3 lift still describes the current ExeFS input, sites and installed
 /// lifter. A payload migration changes the effective sites without touching `build/lift`, so
 /// presence alone is not evidence that the lifted C++ matches the current inputs. Read-only.
 pub fn xb3_lift_current(install_root: &Path) -> bool {
@@ -945,7 +959,7 @@ pub fn xb3_lift_current(install_root: &Path) -> bool {
 }
 
 /// Probe the real prerequisites, in the order the player sees them: host, script, reusable lift,
-/// patched ExeFS, recorded lift evidence. The XB3 target shares the XB2 lift format (the same
+/// resolved ExeFS input, recorded lift evidence. The XB3 target shares the XB2 lift format (the same
 /// nxrecomp lifter writes `module_<module>.cpp` and the same `{tool, modules}` entry), so the
 /// same evidence is accepted and nothing is guessed.
 pub fn probe_xb3_native_build(
@@ -972,36 +986,45 @@ pub fn probe_xb3_native_build(
         );
     }
     // The XB3 build script owns the lift (`build_native_boot.sh` stage 0c calls `lift_native.py`
-    // on the patched ExeFS and the installed sites). A not-yet-lifted install is therefore valid
-    // input, not a reason to refuse; the only hard prerequisite is the patched ExeFS the lifter
-    // reads. The lift artifact is checked after the link, by `xb3_lift_complete`, and the lift
-    // record is written by the script itself.
-    let exefs = install_root.join("build").join("exefs-patched");
-    if MODULES.iter().any(|module| !exefs.join(module).is_file()) {
-        return NativeBuildCapability::unavailable(
-            NativeBuildReason::MissingPatchedExefs,
-            "build/exefs-patched is missing one or more modules; the native build reads that staging copy read-only",
-        );
+    // on the resolved ExeFS input and the installed sites). A not-yet-lifted install is therefore
+    // valid input, not a reason to refuse. The lift artifact is checked after the link, by
+    // `xb3_lift_complete`, and the lift record is written by the script itself.
+    if let Err(detail) = crate::setup::exefs_input::resolve_with(install_root, &MODULES) {
+        return NativeBuildCapability::unavailable(NativeBuildReason::MissingPatchedExefs, detail);
     }
     NativeBuildCapability::available(script.to_path_buf())
 }
 
-/// The explicit XB3 build command. `XC3_INSTALL` is the only game-specific input; the script
-/// derives its runtime/upstream paths from its own location. No shell string is constructed.
-pub fn xb3_native_build_command(script: &Path, install_root: &Path) -> AdapterCommand {
-    let mut env = vec![(
-        "XC3_INSTALL".to_string(),
-        install_root.to_string_lossy().into_owned(),
-    )];
+/// The explicit XB3 build command. `XC3_INSTALL` is the install root and `XC3_EXEFS` names the
+/// exact ExeFS tree the lift consumed. The script derives its runtime/upstream paths from its own
+/// location. No shell string is constructed.
+pub fn xb3_native_build_command(
+    script: &Path,
+    install_root: &Path,
+    jobs: u32,
+) -> Result<AdapterCommand, String> {
+    let input = crate::setup::exefs_input::resolve_with(install_root, &MODULES)?;
+    let mut env = vec![
+        (
+            "XC3_INSTALL".to_string(),
+            install_root.to_string_lossy().into_owned(),
+        ),
+        (
+            "XC3_EXEFS".to_string(),
+            input.path.to_string_lossy().into_owned(),
+        ),
+    ];
+    super::native_build::append_native_job_env(&mut env, jobs);
     if let Some(pair) = crate::setup::native_runtime::runtime_build_env() {
         env.push(pair);
     }
-    AdapterCommand {
+    env.extend(crate::setup::host_env::HostEnvironment::build_env_pairs());
+    Ok(AdapterCommand {
         program: PathBuf::from("bash"),
         args: vec![script.to_string_lossy().into_owned()],
         cwd: install_root.to_path_buf(),
         env,
-    }
+    })
 }
 
 /// Locate the XB3 lift sites directory. The package places it under `app/xc3/sites`; an older
@@ -1018,16 +1041,10 @@ pub fn xb3_sites_dir(install_root: &Path) -> Option<PathBuf> {
     .find(|candidate| candidate.join("sites-main.txt").is_file())
 }
 
-/// Recompute the lift entry from the exact patched ExeFS, the XB3 sites and the installed lifter.
+/// Recompute the lift entry from the exact ExeFS input, the XB3 sites and the installed lifter.
 pub fn xb3_native_lift(install_root: &Path) -> Result<LiftInputs, String> {
     let payload = install_root.join("app");
-    let exefs = install_root.join("build").join("exefs-patched");
-    if !exefs.join("main").is_file() {
-        return Err(format!(
-            "{} is incomplete; run the lift step first",
-            exefs.display()
-        ));
-    }
+    let exefs = crate::setup::exefs_input::resolve_with(install_root, &MODULES)?.path;
     let sites = xb3_sites_dir(install_root).ok_or_else(|| {
         format!(
             "no XB3 lift sites under {}/xc3/sites, {}/sites or {}/xc3ns2/sites (sites-main.txt is required)",
@@ -1235,10 +1252,11 @@ pub fn xb3_native_closure_hash_in(
 pub struct Xb3LinkIdentity {
     pub stub: String,
     pub closure: String,
+    pub compiler: String,
 }
 
 impl Xb3LinkIdentity {
-    /// Recompute both halves from the current source trees and the effective runtime build
+    /// Recompute all halves from the current source trees and the effective runtime build
     /// directory ([`xb3_runtime_build_dir`]).
     pub fn compute(runtime_native: &Path, upstream: &Path) -> Self {
         Self::compute_in(
@@ -1255,9 +1273,15 @@ impl Xb3LinkIdentity {
         upstream: &Path,
         runtime_build: Option<&Path>,
     ) -> Self {
+        let compiler = super::native_build::native_compiler_identity_from_env();
         Self {
             stub: xb3_stub_hash(runtime_native, upstream),
             closure: xb3_native_closure_hash_in(runtime_native, upstream, runtime_build),
+            compiler: compiler
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
         }
     }
 }
@@ -1291,7 +1315,7 @@ pub fn write_xb3_native_manifest_in(
     let computed = serde_json::to_value(&lift).expect("lift serializes");
     if computed != previous {
         return Err(format!(
-            "lift mismatch: the recorded lift ({reused_from}) does not match the current patched ExeFS/lifter; refusing to claim a native link. recorded={previous} recomputed={computed}"
+            "lift mismatch: the recorded lift ({reused_from}) does not match the current ExeFS input/lifter; refusing to claim a native link. recorded={previous} recomputed={computed}"
         ));
     }
 
@@ -1307,7 +1331,13 @@ pub fn write_xb3_native_manifest_in(
         .unwrap_or_default();
     let identity = Xb3LinkIdentity::compute_in(runtime_native, upstream, runtime_build);
     let stub = identity.stub.clone();
-    let link = native_link_hash_with_closure(&abi, &stub, &identity.closure, &lift);
+    let compiler = super::native_build::native_compiler_identity_from_env();
+    let compiler_identity = compiler
+        .get("identity")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let link = native_link_hash_with_closure(&abi, &stub, &identity.closure, &lift, &compiler);
 
     let exe = install_root.join(XB3_EXECUTABLE);
     let artifact = elf_identity_named(&exe, XB3_EXECUTABLE)?;
@@ -1345,11 +1375,22 @@ pub fn write_xb3_native_manifest_in(
                         ));
                     }
                 }
+                if let Some(recorded) = existing
+                    .get("compiler")
+                    .and_then(|value| value.get("identity"))
+                    .and_then(Value::as_str)
+                {
+                    if recorded != compiler_identity {
+                        return Err(format!(
+                            "compiler identity changed after the build script's link (script recorded {recorded}, current is {compiler_identity}); rerun Setup so the executable is linked with the current compiler."
+                        ));
+                    }
+                }
             }
         }
     }
 
-    let document = json!({
+    let mut document = json!({
         "version": 1_u64,
         "target": "xc3ns2",
         "lift": computed,
@@ -1365,6 +1406,10 @@ pub fn write_xb3_native_manifest_in(
             format!("{reused_from} (launcher-owned; no upstream lift record present)")
         },
     });
+    document
+        .as_object_mut()
+        .expect("manifest is an object")
+        .insert("compiler".into(), compiler);
     if let Some(parent) = manifest.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
@@ -1372,11 +1417,13 @@ pub fn write_xb3_native_manifest_in(
     let mut pretty = serde_json::to_string_pretty(&document)
         .map_err(|error| format!("could not serialize the native manifest: {error}"))?;
     pretty.push('\n');
-    let temporary = manifest.with_extension("json.tmp");
-    fs::write(&temporary, pretty)
-        .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
-    fs::rename(&temporary, &manifest)
-        .map_err(|error| format!("could not replace {}: {error}", manifest.display()))?;
+    if fs::read(&manifest).ok().as_deref() != Some(pretty.as_bytes()) {
+        let temporary = manifest.with_extension("json.tmp");
+        fs::write(&temporary, pretty)
+            .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
+        fs::rename(&temporary, &manifest)
+            .map_err(|error| format!("could not replace {}: {error}", manifest.display()))?;
+    }
 
     Ok(NativeManifestOutcome {
         manifest,
@@ -1404,7 +1451,7 @@ pub fn xb3_native_ready(install_root: &Path) -> bool {
         )
 }
 
-/// True when the native manifest's recorded lift still matches the current patched ExeFS, sites
+/// True when the native manifest's recorded lift still matches the current ExeFS input, sites
 /// and installed lifter.
 ///
 /// [`xb3_native_ready`] only proves an executable and a `link` entry exist. A patch the player
@@ -1471,7 +1518,7 @@ pub fn xb3_native_closure_current(install_root: &Path, current_closure: &str) ->
 }
 
 /// The complete XB3 native link-reuse predicate: the ELF and its `link` entry exist, the recorded
-/// lift still matches the patched ExeFS/lifter, and (when the caller can recompute them) the
+/// lift still matches the ExeFS input/lifter, and (when the caller can recompute them) the
 /// recorded stub and runtime closure still match the current sources.
 ///
 /// `current_stub` is `None` only when the launcher cannot locate its `runtime-native` sources
@@ -1497,10 +1544,20 @@ pub fn xb3_native_link_reusable_with(
         crate::setup::native_build::LinkIdentityState::Current(identity) => {
             xb3_native_link_reusable(install_root, Some(&identity.stub))
                 && xb3_native_closure_current(install_root, &identity.closure)
+                && crate::setup::native_build::native_compiler_current(
+                    install_root,
+                    &identity.compiler,
+                )
         }
         // No sources to hash: the ELF and its manifest are the only evidence available.
         crate::setup::native_build::LinkIdentityState::Unavailable(_) => {
+            let compiler = crate::setup::native_build::native_compiler_identity_from_env();
+            let current = compiler
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             xb3_native_link_reusable(install_root, None)
+                && crate::setup::native_build::native_compiler_current(install_root, current)
         }
         crate::setup::native_build::LinkIdentityState::Invalid(_) => false,
     }
@@ -1821,6 +1878,7 @@ mod tests {
                 format!("site-{module}").as_bytes(),
             );
         }
+        write(&exefs.join("m3_state.json"), br#"{"active":true}"#);
         for module in MODULES {
             write(
                 &root
@@ -2134,6 +2192,12 @@ mod tests {
             root.path(),
             &crate::setup::native_build::LinkIdentityState::Invalid("sources unreadable".into())
         ));
+        let mut stale_compiler = identity.clone();
+        stale_compiler.compiler = "compiler-before-an-upgrade".to_string();
+        assert!(!xb3_native_link_reusable_with(
+            root.path(),
+            &crate::setup::native_build::LinkIdentityState::Current(stale_compiler)
+        ));
 
         // Drop the key, exactly as an install linked by the previous launcher has it.
         let manifest = root.path().join(XB3_NATIVE_MANIFEST_REL);
@@ -2188,6 +2252,125 @@ mod tests {
         assert!(!xb3_native_link_inputs_current(root.path()));
     }
 
+    /// Turn the XB3 fixture into a clean Original install: different module bytes in `exefs/`,
+    /// no staging copy, and a Windows lift entry computed from the original tree.
+    fn make_original(root: &Path) -> LiftInputs {
+        let patched = root.join("build/exefs-patched");
+        let vanilla = root.join("exefs");
+        fs::create_dir_all(&vanilla).unwrap();
+        for module in MODULES {
+            write(
+                &vanilla.join(module),
+                format!("original-{module}").as_bytes(),
+            );
+        }
+        fs::remove_dir_all(&patched).unwrap();
+        let payload = root.join("app");
+        let sites = payload.join("xc3").join("sites");
+        let lift = lift_inputs_hash(&payload, &vanilla, &sites);
+        write(
+            &root.join("build/install-manifest.json"),
+            serde_json::to_string(&json!({"version": 1, "lift": lift}))
+                .unwrap()
+                .as_bytes(),
+        );
+        lift
+    }
+
+    #[test]
+    fn an_original_xb3_install_without_patched_staging_is_a_valid_native_input() {
+        let root = TempDir::new("xb3-original");
+        let (runtime_native, upstream, _) = native_fixture(root.path());
+        let lift = make_original(root.path());
+        let script = root.path().join("build_native_boot.sh");
+        write(&script, b"#!/usr/bin/env bash\n");
+
+        let capability = probe_xb3_native_build(true, root.path(), Some(&script));
+        assert!(capability.available, "{}", capability.detail);
+        assert_eq!(xb3_native_lift(root.path()).unwrap(), lift);
+        assert!(!root.path().join("build/exefs-patched").exists());
+
+        let plan = boot_plan(root.path(), Xb3Gfx::Window, 7);
+        let exefs = plan.args.iter().position(|arg| arg == "--exefs").unwrap();
+        assert_eq!(
+            plan.args[exefs + 1],
+            root.path().join("exefs").to_string_lossy()
+        );
+        assert!(
+            plan.missing
+                .iter()
+                .all(|item| !item.contains("exefs-patched")),
+            "{:?}",
+            plan.missing
+        );
+
+        let command = xb3_native_build_command(&script, root.path(), 4).unwrap();
+        let env: std::collections::BTreeMap<_, _> = command.env.iter().cloned().collect();
+        assert_eq!(
+            env.get("XC3_EXEFS").map(String::as_str),
+            Some(root.path().join("exefs").to_string_lossy().as_ref())
+        );
+
+        write_manifest(root.path(), &runtime_native, &upstream).unwrap();
+        assert!(xb3_native_link_inputs_current(root.path()));
+    }
+
+    #[test]
+    fn an_active_xb3_state_with_incomplete_staging_refuses_the_link() {
+        let root = TempDir::new("xb3-original-incomplete");
+        let (_, _, _) = native_fixture(root.path());
+        make_original(root.path());
+        let patched = root.path().join("build/exefs-patched");
+        write(&patched.join("main"), b"patched-main");
+        write(&patched.join("m3_state.json"), br#"{"active":true}"#);
+        let error = crate::setup::exefs_input::resolve_with(root.path(), &MODULES).unwrap_err();
+        assert!(error.contains("refusing to fall back"), "{error}");
+        let script = root.path().join("build_native_boot.sh");
+        write(&script, b"#!/usr/bin/env bash\n");
+        assert_eq!(
+            probe_xb3_native_build(true, root.path(), Some(&script)).reason,
+            Some(NativeBuildReason::MissingPatchedExefs)
+        );
+        assert!(xb3_native_lift(root.path()).is_err());
+    }
+
+    #[test]
+    fn the_xb3_scripts_consume_the_resolved_exefs_input() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../runtime-native/targets/xc3ns2/native");
+        let shell = fs::read_to_string(target.join("build_native_boot.sh")).unwrap();
+        assert!(shell.contains("XC3_EXEFS"), "the script names its input");
+        assert!(
+            shell.contains("--exefs \"$EXEFS\""),
+            "the lifter and writer receive it"
+        );
+        assert!(
+            !shell.contains("exefs = game / \"build\" / \"exefs-patched\""),
+            "the diagnostic no longer guesses the staging copy"
+        );
+
+        let lifter = fs::read_to_string(target.join("lift_native.py")).unwrap();
+        assert!(lifter.contains("\"--exefs\""), "the lifter takes the tree");
+        assert!(
+            !lifter.contains("exefs = install / \"build\" / \"exefs-patched\""),
+            "the lifter no longer guesses the staging copy"
+        );
+
+        let python = fs::read_to_string(target.join("write_native_manifest.py")).unwrap();
+        assert!(
+            python.contains("parser.add_argument(\"--exefs\", required=True"),
+            "{python}"
+        );
+        assert!(python.contains("M.build_document("), "{python}");
+        let shared =
+            fs::read_to_string(target.join("../../shared/native_manifest_lib.py")).unwrap();
+        assert!(shared.contains("lift_inputs_hash(payload, exefs, sites"));
+        assert!(
+            !shared.contains("exefs = install / \"build\" / \"exefs-patched\""),
+            "the writer no longer guesses the staging copy"
+        );
+    }
+
     #[test]
     fn xb3_native_probe_and_command_use_the_install_root_and_the_xc3_script() {
         let root = TempDir::new("xb3-probe");
@@ -2219,20 +2402,54 @@ mod tests {
         let command = xb3_native_build_command(
             Path::new("/repo/runtime-native/targets/xc3ns2/native/build_native_boot.sh"),
             Path::new("/g"),
+            4,
         );
+        assert!(
+            command.is_err(),
+            "an install with no complete ExeFS input cannot name one"
+        );
+
+        let _ = native_fixture(root.path());
+        let command = xb3_native_build_command(
+            Path::new("/repo/runtime-native/targets/xc3ns2/native/build_native_boot.sh"),
+            root.path(),
+            4,
+        )
+        .unwrap();
         assert_eq!(command.program, PathBuf::from("bash"));
         assert_eq!(
             command.args,
             vec!["/repo/runtime-native/targets/xc3ns2/native/build_native_boot.sh"]
         );
-        assert_eq!(command.cwd, PathBuf::from("/g"));
+        assert_eq!(command.cwd, root.path());
         assert_eq!(
             command.env.first(),
-            Some(&("XC3_INSTALL".to_string(), "/g".to_string()))
+            Some(&(
+                "XC3_INSTALL".to_string(),
+                root.path().to_string_lossy().into_owned()
+            ))
+        );
+        assert_eq!(
+            command.env.get(1),
+            Some(&(
+                "XC3_EXEFS".to_string(),
+                root.path()
+                    .join("build/exefs-patched")
+                    .to_string_lossy()
+                    .into_owned()
+            ))
+        );
+        assert_eq!(
+            command.env.get(2),
+            Some(&("NXRT_LIFT_JOBS".to_string(), "4".to_string()))
+        );
+        assert_eq!(
+            command.env.get(3),
+            Some(&("NXRT_BUILD_JOBS".to_string(), "4".to_string()))
         );
         match crate::setup::native_runtime::runtime_build_env() {
-            Some(pair) => assert_eq!(command.env.get(1), Some(&pair)),
-            None => assert_eq!(command.env.len(), 1),
+            Some(pair) => assert_eq!(command.env.get(4), Some(&pair)),
+            None => assert_eq!(command.env.len(), 4),
         }
     }
 

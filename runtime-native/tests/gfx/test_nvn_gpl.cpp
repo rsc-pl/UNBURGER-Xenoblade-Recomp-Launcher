@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pipeline libraries end to end (src/gfx/nvn/nvn_gpl.cpp): with [nvn] gpl on, the two shader parts of the triangle's program are built by
 // the workers when its shaders are set, and the draw links them with the other two parts; with gpl = 0 no part is made and the draw builds
-// the whole pipeline; both ways draw the same pixels. The scene is the triangle of test_nvn_scene_triangle (two real translated shaders,
-// skipped when work/shader_cache is not on this machine).
+// the whole pipeline; both ways draw the same pixels. The scene is the triangle of test_nvn_scene_triangle: two real translated
+// shaders when work/shader_cache is on this machine, otherwise the isolated shader fixture written for these tests.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -14,7 +17,9 @@
 
 #include "nvn_app.h"
 #include "nvn_pipeline.h"
+#include "nvn_shaders.h"
 #include "nxrt/config.h"
+#include "stage_a_gap_spirv.inc"
 NXTEST_GROUP(gfx_nvn_gpl)
 
 using namespace nvnapp;
@@ -108,16 +113,8 @@ void print_gpl(const char* what, const gpu::GplStats& s) {
                 static_cast<unsigned long long>(s.jobs), static_cast<unsigned long long>(s.jobs_skipped));
 }
 
-// The triangle of test_nvn_scene_triangle on `app`: program, vertex data, one draw, frame captured. When `parts_wait` is not 0 the draw
-// waits for that many shader parts after the program is made. False when a setup step fails.
-bool draw_triangle(App& app, std::vector<uint8_t>* px, uint64_t parts_wait) {
-    App::ShaderBlob vs, fsh;
-    if (!App::load_shader("a656883b0cdb8ebc", &vs)) return false;   // vertex: gl_Position.xyz = attribute 0
-    if (!App::load_shader("062cfa5657f5388d", &fsh)) return false;  // fragment: colour (1, 0, 1, 1)
-    auto prog = app.make_program({&vs, &fsh});
-    if (!prog) return false;
-    if (parts_wait != 0) wait_for_parts(parts_wait);
-
+// The triangle draw on `app` with an already built program. False when a setup step fails.
+bool draw_program(App& app, NVNprogram* prog, std::vector<uint8_t>* px) {
     const float verts[] = {-0.5f, -0.5f, 0.0f, 0.5f, -0.5f, 0.0f, 0.0f, 0.5f, 0.0f};
     App::Buf vb = app.make_buffer(sizeof verts, verts);
 
@@ -157,11 +154,119 @@ bool draw_triangle(App& app, std::vector<uint8_t>* px, uint64_t parts_wait) {
     api.nvnCommandBufferBindVertexAttribState(c, 1, &attr);
     api.nvnCommandBufferBindVertexStreamState(c, 1, &stream);
     api.nvnCommandBufferBindVertexBuffer(c, 0, vb.address, vb.size);
-    api.nvnCommandBufferBindProgram(c, prog.get(), NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
+    api.nvnCommandBufferBindProgram(c, prog, NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_FRAGMENT_BIT);
     api.nvnCommandBufferDrawArrays(c, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
     app.end_and_submit(*cb);
 
-    return app.present_and_capture(idx, px);
+    const bool captured = app.present_and_capture(idx, px);
+    const nxrt::gfx::ValidationStats v = app.validation();
+    std::printf("    validation: %llu errors, %llu warnings\n", static_cast<unsigned long long>(v.errors),
+                static_cast<unsigned long long>(v.warnings));
+    if (!v.first_error.empty()) std::printf("      first error: %s\n", v.first_error.c_str());
+    CHECK_EQ(v.errors, 0ull);
+    CHECK_EQ(v.warnings, 0ull);
+    return captured;
+}
+
+// The real shader corpus when present, otherwise the isolated fixture cache (defined below).
+bool ensure_shader_source();
+bool load_triangle_shaders(App::ShaderBlob& vs, App::ShaderBlob& fsh);
+
+// The triangle of test_nvn_scene_triangle on `app`: program, vertex data, one draw, frame captured. When `parts_wait` is not 0 the draw
+// waits for that many shader parts after the program is made. False when a setup step fails.
+bool draw_triangle(App& app, std::vector<uint8_t>* px, uint64_t parts_wait) {
+    App::ShaderBlob vs, fsh;
+    if (!load_triangle_shaders(vs, fsh)) return false;
+    auto prog = app.make_program({&vs, &fsh});
+    if (!prog) return false;
+    if (parts_wait != 0) wait_for_parts(parts_wait);
+    return draw_program(app, prog.get(), px);
+}
+
+// An isolated shader cache for the library tests when the real shader corpus is not on this
+// machine: three tiny shaders written for the tests (stage_a_gap_spirv.inc), served through the
+// same results.tsv + <hash>.spv cache interface as the translated corpus.
+struct IsolatedBlock {
+    std::vector<uint8_t> code, control;
+    std::vector<uint32_t> spirv;
+    std::string hash;
+};
+
+void iso_put32(std::vector<uint8_t>& v, size_t off, uint32_t x) { std::memcpy(v.data() + off, &x, 4); }
+void iso_put16(std::vector<uint8_t>& v, size_t off, uint16_t x) { std::memcpy(v.data() + off, &x, 2); }
+
+IsolatedBlock iso_block(uint8_t seed, int stage, const uint32_t* words, size_t count) {
+    IsolatedBlock b;
+    b.code.resize(0x100);
+    for (size_t i = 0; i < b.code.size(); ++i) b.code[i] = static_cast<uint8_t>(seed * 31 + i * 7);
+    b.control.assign(0xe0, 0);
+    iso_put32(b.control, 0, nxrt::nvn::be::kShaderControlMagic);
+    iso_put32(b.control, 4, 201);
+    iso_put32(b.control, 8, 20);
+    iso_put32(b.control, 0x38, 0x100);
+    iso_put32(b.control, 0x44, 0x100);
+    iso_put16(b.control, 0x56, static_cast<uint16_t>(stage));
+    b.spirv.assign(words, words + count);
+    b.hash = nxrt::nvn::be::shader_hash(b.code.data(), static_cast<uint32_t>(b.code.size()));
+    return b;
+}
+
+struct IsolatedFixture {
+    fs::path dir;
+    IsolatedBlock vs, fs;
+    bool ok = false;
+    IsolatedFixture() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = fs::temp_directory_path() / ("nxrt_gpl_iso_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(stamp));
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        vs = iso_block(7, 0, kSpvGapTriVs, sizeof(kSpvGapTriVs) / 4);
+        fs = iso_block(8, 1, kSpvGapTriFs, sizeof(kSpvGapTriFs) / 4);
+        std::string tsv = "hash\tstage\tstatus\tresources\n";
+        for (IsolatedBlock* b : {&vs, &fs}) {
+            std::ofstream(dir / (b->hash + ".spv"), std::ios::binary)
+                .write(reinterpret_cast<const char*>(b->spirv.data()), static_cast<std::streamsize>(b->spirv.size() * 4));
+            tsv += b->hash + "\t-\tok\t\n";
+        }
+        std::ofstream(dir / "results.tsv", std::ios::binary) << tsv;
+        const std::string d = dir.generic_string();
+        _putenv_s("NXRT_NVN_SHADER_CACHE", d.c_str());
+        nxrt::config_set("nvn", "shader_cache", d.c_str());
+        nxrt::config_set("nvn", "shader_order", "");
+        nxrt::config_set("nvn", "shader_pack", "false");
+        nxrt::config_set("nvn", "ondemand", "0");
+        if (!nxrt::nvn::be::shader_cache().is_open()) {
+            nxrt::nvn::be::shader_cache().open(d);
+        }
+        ok = nxrt::nvn::be::shader_cache().is_open() && nxrt::nvn::be::shader_cache().dir() == d;
+    }
+    ~IsolatedFixture() {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+};
+
+IsolatedFixture& isolated_fixture() {
+    static IsolatedFixture f;
+    return f;
+}
+
+bool ensure_shader_source() {
+    if (real_data_available()) return true;
+    IsolatedFixture& fx = isolated_fixture();
+    return fx.ok;
+}
+
+bool load_triangle_shaders(App::ShaderBlob& vs, App::ShaderBlob& fsh) {
+    if (real_data_available()) {
+        if (!App::load_shader("a656883b0cdb8ebc", &vs)) return false;   // vertex: gl_Position.xyz = attribute 0
+        return App::load_shader("062cfa5657f5388d", &fsh);              // fragment: colour (1, 0, 1, 1)
+    }
+    IsolatedFixture& fx = isolated_fixture();
+    if (!fx.ok) return false;
+    vs = App::ShaderBlob{fx.vs.code, fx.vs.control, "", "vertex"};
+    fsh = App::ShaderBlob{fx.fs.code, fx.fs.control, "", "fragment"};
+    return true;
 }
 
 // One run of the triangle with [nvn] gpl set to `gpl` and prewarm off, with its own key-file folder (so no run can read the files of
@@ -190,7 +295,7 @@ bool render_once(const char* gpl, uint64_t parts_wait, std::vector<uint8_t>* px,
 // gpl on, no key file yet: the program's two shader parts are built by the workers when its shaders are set, and the draw links them
 // with the vertex input and fragment output parts it makes itself.
 NXTEST(triangle_through_libraries) {
-    if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
+    if (!ensure_shader_source()) { nxtest::skip("no shader corpus or isolated fixture"); return; }
     TempDir td;
     const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
     PrewarmConfig cfg(keys, cache);
@@ -226,7 +331,7 @@ NXTEST(triangle_through_libraries) {
 
 // gpl = 0: no part is made, the draw builds the whole pipeline as it did before the libraries existed.
 NXTEST(whole_pipeline_when_off) {
-    if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
+    if (!ensure_shader_source()) { nxtest::skip("no shader corpus or isolated fixture"); return; }
     TempDir td;
     const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
     PrewarmConfig cfg(keys, cache);
@@ -251,7 +356,7 @@ NXTEST(whole_pipeline_when_off) {
 
 // The same triangle with the libraries on and off, prewarm off in both, so only the gpl setting differs: the two frames are byte-identical.
 NXTEST(same_picture_both_ways) {
-    if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
+    if (!ensure_shader_source()) { nxtest::skip("no shader corpus or isolated fixture"); return; }
     std::vector<uint8_t> on, off;
     bool on_active = false, off_active = true;
     REQUIRE(render_once("1", 2, &on, &on_active));
@@ -285,7 +390,7 @@ struct UpgradeConfig {
 
 // The triangle through the libraries, then again after the optimised replacement was built: the second draw finds it, uses it and draws the same picture.
 void upgrade_case(const char* mode) {
-    if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
+    if (!ensure_shader_source()) { nxtest::skip("no shader corpus or isolated fixture"); return; }
     TempDir td;
     const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
     PrewarmConfig cfg(keys, cache);
@@ -334,7 +439,7 @@ NXTEST(linked_pipeline_is_replaced_by_lto_link) { upgrade_case("lto"); }
 
 // gpl_upgrade = off: the linked pipeline stays.
 NXTEST(no_upgrade_when_off) {
-    if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
+    if (!ensure_shader_source()) { nxtest::skip("no shader corpus or isolated fixture"); return; }
     TempDir td;
     const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
     PrewarmConfig cfg(keys, cache);
@@ -358,3 +463,4 @@ NXTEST(no_upgrade_when_off) {
     CHECK_EQ(s.upgrades_queued, 0ull);
     app.shutdown();
 }
+

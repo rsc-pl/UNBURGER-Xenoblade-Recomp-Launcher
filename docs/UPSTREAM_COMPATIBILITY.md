@@ -119,7 +119,7 @@ The shared runtime is a CMake project:
 ```bash
 TASK_ROOT="${TASK_ROOT:-$HOME/xc2-builds}"
 cmake -S runtime-native -B "$TASK_ROOT/xc2-native-build" -G Ninja \
-  -DNXRT_BUILD_GFX=ON -DNXRT_BUILD_GAMES=ON -DNXRT_GAMES="xc2ns2;xc3ns2"
+  -DNXRT_BUILD_GFX=ON -DNXRT_BUILD_GAMES=ON -DNXRT_GAMES="xc2ns2;xc3ns2;xc1de;xcxns2"
 cmake --build "$TASK_ROOT/xc2-native-build"
 ```
 
@@ -128,9 +128,17 @@ cmake --build "$TASK_ROOT/xc2-native-build"
 | `NXRT_BUILD_TESTS` | `ON` | build `nxrt_tests` and register CTest entries |
 | `NXRT_BUILD_GFX` | `OFF` | graphics shell (SDL3, Vulkan, NVN front end) |
 | `NXRT_BUILD_GAMES` | `OFF` | build game modules under `games/` |
-| `NXRT_GAMES` | empty | semicolon-separated module ids |
+| `NXRT_GAMES` | `xc2ns2;xc3ns2;xc1de;xcxns2` | semicolon-separated module ids (only used when `NXRT_BUILD_GAMES` is on) |
 | `NXRT_TEST_GAME` | empty | module id used to run the tests |
 | `NXRT_BUILD_LIFT_TESTS` | `ON` | lift test programs with `nxrecomp` and run them with CTest |
+
+### Runtime build identity
+
+The About page reports the runtime identity passed as `NXRT_BUILD_COMMIT`. A build that knows the
+identity supplies it with `-DNXRT_BUILD_COMMIT=<identity>`; without a value the page reports
+`unknown`. Configuration never queries Git or another version-control system, so a build needs no
+repository metadata and works from an exported source tree. Keep this explicit input when the
+runtime CMake files are rebased; do not reintroduce automatic version detection.
 
 A bare runtime build stays game-independent. The shipped title adapters are `xc2ns2`, `xc3ns2`,
 `xc1de` and `xcxns2`. The native ELF link is driven by
@@ -284,9 +292,10 @@ work/updates/previous/app-invalid-*   an incomplete app/ moved aside
 ## Tests
 
 `cargo test -p launcher-core updates::` uses synthetic temporary directories and a fake HTTP
-transport, so nothing is downloaded. It covers `SHA256SUMS.txt` parsing and rejection, the
-launcher-release index, checksum and structural verification, managed versus unmanaged images,
-rollback and interrupted replacement.
+transport, so nothing is downloaded. It covers `SHA256SUMS.txt` parsing and rejection, GitHub
+release parsing and compatibility filtering, digest and checksum validation, the explicit release
+index, structural verification, managed versus unmanaged images, rollback and interrupted
+replacement.
 
 `launcher-core/tests/setup_integration.rs` runs the production `SystemRunner` and a real
 `/usr/bin/python3` with a controlled engine and a controlled native link, and proves the

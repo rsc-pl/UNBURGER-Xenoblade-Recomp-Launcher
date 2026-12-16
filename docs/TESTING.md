@@ -153,6 +153,25 @@ build directory, verifies the dependency closure and recovers a deleted archive:
 runtime-native/tests/native_runtime_prepare.sh
 ```
 
+The four-title hermetic build fixtures under `runtime-native/targets/shared/tests/` cover fresh
+and unchanged preparations, runtime implementation/header changes, generated-source changes,
+compiler configuration changes, explicit and automatic parallelism, recovery of unverified
+generated sources, and manifest/provenance publication consistency:
+
+```bash
+runtime-native/targets/shared/tests/test_implementation_contract.sh
+runtime-native/targets/shared/tests/test_migration_fixture.sh
+runtime-native/targets/xc1de/native/tests/test_boot_fixture.sh
+runtime-native/targets/xc2ns2/native/tests/test_boot_rebuild.sh
+runtime-native/targets/xc3ns2/native/tests/test_boot_fixture.sh
+runtime-native/targets/xcxns2/native/tests/test_boot_fixture.sh
+```
+
+The manifest parity test (`cargo test -p launcher-core --offline --test native_manifest_parity`)
+proves that the launcher's Rust writers and the shared Python writer produce byte-identical
+documents for all four titles. The fixtures report actual compiler/linker/archive invocation
+counts and observed worker concurrency.
+
 Run the graphics suite serially. Its scheduler-sampling test is load-sensitive and can fail when the
 machine is oversubscribed. `test_gfx_device.cpp::validation_layer_really_reports_errors` provokes a
 real validation error and asserts that the layer counted it. If the layer is absent, the graphics
@@ -197,11 +216,16 @@ source; there is no separate accepted artifact and no historical archive hash to
 ## AppImage
 
 `./build-appimage.sh` builds the release binary and the current-source harness, assembles the
-AppDir with the `runtime-native` source closure, creates the image and then extracts it to check
-the launcher, the four title build scripts, the harness archive and its manifest. The minimum
-resource set is: `spirv-val` is not required, .NET is not required on the target machine, and no
-game data or private input is read. See [`BUILD.md`](BUILD.md) for the prerequisites and the
-payload contents. A visual start remains an explicit manual step.
+AppDir with the `runtime-native` source closure, runs `packaging/verify_payload.py` against the
+launcher and the assembled AppDir, creates the image, and extracts it to check the launcher,
+the four title build scripts, the harness archive and its manifest. It then runs
+`packaging/verify_payload.py` again against the extracted payload. The compatibility check
+covers GLIBC, GLIBCXX and CXXABI ceilings, dependency closure, RPATH and RUNPATH entries,
+manifest identity and payload closure. Run its disposable self-test with
+`python3 packaging/verify_payload.py --self-test`. The minimum resource set is: `spirv-val` is
+not required, .NET is not required on the target machine, and no game data or private input is
+read. See [`BUILD.md`](BUILD.md) for the prerequisites and the payload contents. A visual start
+remains an explicit manual step.
 
 ## Fixtures and negative coverage
 

@@ -26,6 +26,7 @@
 #include "nvn_enums.h"
 #include "nvn_format.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_keyfile.h"
 #include "nvn_spirv_patch.h"
 #include "nvn_subgroup.h"
 #include "vk_gauges.h"
@@ -1271,7 +1272,9 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     } else {
         counters().pipelines_created.fetch_add(1);
         g_cache_dirty.store(true, std::memory_order_relaxed);
-    g_new_since_save.fetch_add(1, std::memory_order_relaxed);
+        // A create that returns in less than the driver-cache threshold came from the driver's cached blob: count only
+        // real compiles towards the big-cache save threshold, or every warm launch rewrites the whole cache.
+        if (ms_taken >= keyfile::kDriverCacheHitMs) g_new_since_save.fetch_add(1, std::memory_order_relaxed);
         g_pipes_created.add(1);
         NXLOG_D(kTag, "graphics pipeline created in %.1f ms (vs %s fs %s)", ms_taken, key.stage[0] ? key.stage[0]->hash.c_str() : "-",
                 key.stage[1] ? key.stage[1]->hash.c_str() : "-");
@@ -1279,7 +1282,9 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     return pipe;
 }
 
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, DeferPolicy may_defer) {
+namespace { bool never_defer_policy() { return false; } }
+
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, PipelineDemand demand, DeferPolicy may_defer) {
     const uint64_t h = key.hash();
     GfxFastSlot& fs = g_gfx_fast[h & (kGfxFastSlots - 1)];
     if (fs.gen == g_gfx_fast_gen && fs.hash == h && fs.key == key) {
@@ -1291,22 +1296,30 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, D
     }
     ensure_cache();
     auto& bucket = g_gfx[h];
-    for (auto& e : bucket)
-        if (e.first == key) {
-            counters().pipeline_cache_hits.fetch_add(1, std::memory_order_relaxed);
-            if (e.up && e.up->state.load(std::memory_order_acquire) != 0) {
-                gpl_take_upgrade(e.second, e.alt, e.up);
-                ++g_gfx_fast_gen;
-            }
-            if (e.alt && gpl_ab_whole()) return e.alt;
-            if (!e.up && !e.alt && e.second) {
-                fs.hash = h;
-                fs.gen = g_gfx_fast_gen;
-                fs.pipe = e.second;
-                fs.key = key;
-            }
-            return e.second;
+    for (size_t bi = 0; bi < bucket.size();) {
+        auto& e = bucket[bi];
+        if (!(e.first == key)) { ++bi; continue; }
+        counters().pipeline_cache_hits.fetch_add(1, std::memory_order_relaxed);
+        if (e.up && e.up->state.load(std::memory_order_acquire) != 0) {
+            gpl_take_upgrade(e.second, e.alt, e.up);
+            ++g_gfx_fast_gen;
         }
+        if (e.alt && gpl_ab_whole()) return e.alt;
+        if (!e.second) {
+            // A cached null from a pending link is not a pipeline: retry instead of skipping the draw.
+            bucket.erase(bucket.begin() + static_cast<std::ptrdiff_t>(bi));
+            continue;
+        }
+        if (!e.up && !e.alt) {
+            fs.hash = h;
+            fs.gen = g_gfx_fast_gen;
+            fs.pipe = e.second;
+            fs.key = key;
+        }
+        return e.second;
+    }
+    const bool required = !pipeline_may_defer(demand, nullptr);
+    const DeferPolicy policy = required ? &never_defer_policy : may_defer;
     prewarm_init();
     VkPipeline pipe = VK_NULL_HANDLE;
     std::shared_ptr<PipeUpgrade> later;          // the key file's whole pipeline, still being built: it replaces the linked one
@@ -1319,10 +1332,10 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, D
     }
     std::shared_ptr<PipeUpgrade> up;
     bool pending = false;
-    pipe = gpl_link(key, layout, later ? nullptr : &up, &pending, may_defer); // linked from shader parts compiled ahead (null: not eligible or a part failed)
+    pipe = gpl_link(key, layout, later ? nullptr : &up, &pending, policy); // linked from shader parts compiled ahead (null: not eligible or a part failed)
     if (later) up = later;
     prewarm_record(key);                         // every key a draw asked for: the next run builds it from boot
-    if (pending && !later) return VK_NULL_HANDLE;   // its parts are compiling in the background: the draw is skipped, the next one asks again
+    if (pending && !later) return VK_NULL_HANDLE;   // optional lookup whose parts are compiling in the background: skipped
     g_gfx_keys.add(1);                           // every path below adds one entry to the bucket
     if (pipe) {
         ++g_pipeline_count;
@@ -1334,9 +1347,8 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, D
         }
         return pipe;
     }
-    if (pending) {                               // (rare) parts gone missing between the check and the link: skipped until the whole pipeline is in
-        bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, up});
-        return VK_NULL_HANDLE;
+    if (pending) {                               // (rare) parts gone missing between the check and the link: build whole, never cache a null
+        pending = false;
     }
     NXFT("pipe.create");
     pipe = build_graphics_pipeline(key, layout);

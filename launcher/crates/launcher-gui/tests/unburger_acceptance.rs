@@ -635,3 +635,103 @@ fn the_release_notes_link_builds_at_the_minimum_window_and_largest_scale() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+// Force Update availability ----------------------------------------------------------------
+#[test]
+fn force_update_is_available_when_up_to_date_and_confirms_pinned_or_custom() {
+    let root = temp("force-availability");
+    let mut app = app(&root);
+    app.network_allowed = true;
+    app.translation.installed_on_disk = Some("v0.9.4".into());
+    app.translation.update = launcher_gui::model::UnburgerUpdateView::idle();
+
+    let unburger = app.unburger_download_availability();
+    assert!(
+        unburger.force_update.enabled,
+        "{:?}",
+        unburger.force_update.reason
+    );
+    assert!(!unburger.update.enabled);
+
+    for tab in [Tab::Overview, Tab::Mods] {
+        let actions = launcher_gui::model::page_actions_with_downloads(
+            tab,
+            &app.play_availability(),
+            &app.setup_availability(),
+            &app.import_availability(),
+            &app.proton_download_availability(),
+            &unburger,
+        );
+        let force = actions
+            .iter()
+            .find(|action| action.id == "mods.unburger_force_update")
+            .expect("the force update action is exposed");
+        assert!(force.is_enabled(), "{} hides force update", tab.label());
+    }
+
+    use launcher_unburger::UpdatePolicy;
+    assert!(!launcher_gui::model::force_update_needs_confirmation(
+        &UpdatePolicy::LatestCompatible
+    ));
+    assert!(launcher_gui::model::force_update_needs_confirmation(
+        &UpdatePolicy::Pinned("v0.9.4".into())
+    ));
+    assert!(launcher_gui::model::force_update_needs_confirmation(
+        &UpdatePolicy::LocalArchive
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// Force Update confirmation wiring ---------------------------------------------------------
+#[test]
+fn force_update_on_a_pinned_install_waits_for_confirmation() {
+    use launcher_unburger::manifest::{
+        write_unburger, CompileState, InstalledUnburger, LinkState, UnburgerManifest,
+    };
+    use launcher_unburger::{UpdatePolicy, TARGET_BUILD_ID_40, TARGET_GAME_VERSION};
+
+    let root = temp("force-confirm");
+    let paths = launcher_unburger::UnburgerPaths::new(&root, &root);
+    let manifest = UnburgerManifest {
+        schema: 1,
+        provider: launcher_unburger::REPO.into(),
+        repo_url: launcher_unburger::REPO_URL.into(),
+        target_game_version: TARGET_GAME_VERSION.into(),
+        target_build_id: TARGET_BUILD_ID_40.into(),
+        installed: Some(InstalledUnburger {
+            version: "V0.9.4".into(),
+            release_tag: "V0.9.4".into(),
+            asset_name: "Xenoblade-2-Unburger-SW2-0-9-4.zip".into(),
+            asset_url: "https://example.invalid/V0.9.4.zip".into(),
+            source: "github-release".into(),
+            archive_sha256: "a".repeat(64),
+            archive_bytes: 1,
+            payload_sha256: "b".repeat(64),
+            romfs_sha256: "c".repeat(64),
+            ips: Vec::new(),
+            target_build_id: TARGET_BUILD_ID_40.into(),
+            game_version: TARGET_GAME_VERSION.into(),
+            mod_name: "UNBURGER".into(),
+            enabled: true,
+            required_language: "Japanese".into(),
+            installed_at: "now".into(),
+            patched_exefs: None,
+            compile_state: CompileState::NotRequired,
+            link_state: LinkState::NotRequired,
+            compile_source: "test".into(),
+            update_policy: UpdatePolicy::Pinned("V0.9.4".into()),
+        }),
+        ..UnburgerManifest::default()
+    };
+    write_unburger(&paths.manifest, &manifest).unwrap();
+
+    let mut app = app(&root);
+    app.network_allowed = true;
+    app.translation.installed_on_disk = Some("V0.9.4".into());
+    app.request_unburger_force_update();
+    assert!(app.unburger_force_confirm);
+    assert!(app.unburger_update_session.is_none());
+    app.cancel_unburger_force_update();
+    assert!(!app.unburger_force_confirm);
+    let _ = std::fs::remove_dir_all(&root);
+}

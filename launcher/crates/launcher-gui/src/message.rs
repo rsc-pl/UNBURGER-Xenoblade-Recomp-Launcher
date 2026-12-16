@@ -149,8 +149,15 @@ pub enum Message {
     LauncherReleaseCheck,
     LauncherReleaseSelected(String),
     LauncherReleaseInstall,
+    /// Install the newest available release from the Overview notification. The Updates card
+    /// keeps installing the release the player selected.
+    LauncherReleaseInstallAvailable,
     LauncherReleaseCancel,
     LauncherReleaseRollback,
+    /// Show the notes of the available release on the Updates page.
+    LauncherReleaseShowNotes,
+    /// Open the official release download entry point for an unmanaged build.
+    LauncherReleaseOpenDownload,
     LauncherReleaseTick,
     ProtonCheck,
     ProtonReleaseSelected(String),
@@ -168,6 +175,10 @@ pub enum Message {
     UnburgerUpdateChecked(Result<launcher_unburger::UpdateCheck, String>),
     /// Apply the offered update using the shared update worker.
     UnburgerUpdate,
+    /// Request or confirm a fresh-discovery, fresh-download reinstall.
+    UnburgerForceUpdate,
+    UnburgerForceUpdateConfirm,
+    UnburgerForceUpdateCancel,
     UnburgerUpdateTick,
     /// Open the offered UNBURGER release page in the default browser.
     OpenUnburgerNotes,

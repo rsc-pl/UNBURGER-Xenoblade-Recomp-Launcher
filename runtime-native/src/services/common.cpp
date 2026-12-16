@@ -12,6 +12,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/game.h"
+#include "nxrt/host_path.h"
 #include "nxrt/ipc.h"
 #include "nxrt/kernel.h"
 #include "nxrt/log.h"
@@ -102,7 +103,7 @@ uint32_t ServiceEvent::new_handle() const {
 
 void ServiceEvent::signal() {
     st_->signaled = true;
-    kernel::notify_waitable_changed();
+    kernel::notify_waitable_changed(5, 0);   // ServiceEvent::signal
 }
 
 void ServiceEvent::clear() { st_->signaled = false; }
@@ -386,8 +387,9 @@ std::string save_dir() {
     if (!d.empty()) return d;
     const char* folder = game::info().save_folder;
 #ifdef _WIN32
-    const char* appdata = std::getenv("APPDATA");
-    return std::string(appdata && *appdata ? appdata : ".") + "\\" + (folder && *folder ? folder : "nxrt") + "\\save";
+    std::string appdata;
+    if (!host::getenv_utf8("APPDATA", &appdata) || appdata.empty()) appdata = ".";
+    return appdata + "\\" + (folder && *folder ? folder : "nxrt") + "\\save";
 #else
     // Linux: $XDG_DATA_HOME/<save_folder>/save (~/.local/share/...). The Windows form ".\\<folder>\\save" became one folder with
     // backslashes in its name, and the save journal's rename never committed there: every save was dropped at the next start.

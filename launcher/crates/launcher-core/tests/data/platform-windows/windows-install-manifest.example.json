@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "target": "native-windows",
+  "game": "xb2",
+  "lift": {
+    "tool": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "modules": {
+      "main": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sdk": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "subsdk0": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "subsdk1": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "subsdk2": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "subsdk3": "1111111111111111111111111111111111111111111111111111111111111111",
+      "rtld": "2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  },
+  "link": "3333333333333333333333333333333333333333333333333333333333333333",
+  "abi": {
+    "source": "nxrecomp_headers",
+    "version": 3,
+    "kAbiVersion": 3,
+    "headers": {
+      "nxrecomp/ctx.h": "4444444444444444444444444444444444444444444444444444444444444444",
+      "nxrecomp/funcs.h": "5555555555555555555555555555555555555555555555555555555555555555",
+      "nxrt/abi.h": "6666666666666666666666666666666666666666666666666666666666666666"
+    },
+    "count": 3,
+    "sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+  },
+  "cpu": "x86_64+cx16",
+  "stub": "8888888888888888888888888888888888888888888888888888888888888888",
+  "closure": "9999999999999999999999999999999999999999999999999999999999999999",
+  "runtime": {
+    "dll": {
+      "path": "xc2_rt.dll",
+      "size": 19454464,
+      "sha256": "164eaf57e2eda62fa4eb54e1166edbe56ec223b1ebf8392d8218285bb6d78eef",
+      "machine": "0x8664",
+      "format": "PE32+",
+      "exports_sha256": "abababababababababababababababababababababababababababababababab",
+      "build_stamp": "example-runtime-stamp"
+    },
+    "import_lib": {
+      "path": "xc2_rt.lib",
+      "sha256": "94f6c5d5636b14796ebec38ee91c4ad6d422275a97af4db83cd733fe244612b2"
+    },
+    "map": {
+      "path": "xc2_rt.map",
+      "sha256": "239e8754469af1b04e0b39e6f40d1843bceb8ffb5f4063228ac47c7c85d2a56c",
+      "sanitized": true
+    },
+    "abi_version": 3,
+    "runtime_dlls": ["xc2_rt.dll"],
+    "exports": ["xc2_rt_set_modules", "xc2_rt_main", "xc2_rt_build_stamp"]
+  },
+  "artifact": {
+    "path": "xc2_boot.exe",
+    "format": "PE32+",
+    "machine": "0x8664",
+    "subsystem": "console",
+    "high_entropy_va": false,
+    "size": 1234567,
+    "sha256": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+  },
+  "lift_reused_from": "build/install-manifest.json"
+}

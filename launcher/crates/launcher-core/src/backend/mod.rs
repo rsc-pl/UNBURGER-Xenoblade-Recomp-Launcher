@@ -111,9 +111,11 @@ pub struct LaunchTarget {
 /// The ExeFS directory the engine must read.
 ///
 /// Upstream has exactly one rule (`play.rs:253-258`; `xc2_setup.py:1343-1344,2327-2334`):
-/// `build/exefs-patched` is selected **only** when both `m3_state.json` and `main` exist there;
-/// otherwise the vanilla `exefs` directory is used. A half-written patch directory (state without
-/// a module, or a module without state) therefore never becomes a launch or hash input.
+/// `build/exefs-patched` is selected **only** when `m3_state.json` exists and does not record
+/// `active: false`, and `main` exists there; otherwise the vanilla `exefs` directory is used. A
+/// half-written patch directory (a module without state, or state without a module) therefore
+/// never becomes a launch input, and a staging copy left behind by an earlier install is ignored
+/// while the patch state is Original.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExefsResolution {
     /// Directory to pass as `--exefs`.
@@ -134,11 +136,14 @@ impl ExefsResolution {
 }
 
 /// Resolve the ExeFS directory from an install root. This is a pure probe: it only checks
-/// `is_file` and never creates, copies or guesses. Equivalent to upstream's expression
-/// `patched if (patched/m3_state.json).is_file() and (patched/main).is_file() else install/exefs`.
+/// `is_file` and never creates, copies or guesses. It uses the same patch-state rule as the lift
+/// and link ([`crate::setup::exefs_input`]): an active state selects `build/exefs-patched`,
+/// anything else keeps `install/exefs`.
 pub fn effective_exefs(install_root: &Path) -> ExefsResolution {
     let patched = install_root.join("build").join("exefs-patched");
-    if patched.join("m3_state.json").is_file() && patched.join("main").is_file() {
+    if crate::setup::exefs_input::staged_patch_is_active(install_root)
+        && patched.join("main").is_file()
+    {
         ExefsResolution {
             path: patched,
             patched: true,
@@ -496,6 +501,31 @@ mod tests {
         let patched = root.join("build").join("exefs-patched");
         std::fs::create_dir_all(&patched).unwrap();
         std::fs::write(patched.join("main"), b"patched").unwrap();
+        let resolution = effective_exefs(&root);
+        assert!(!resolution.patched);
+        assert_eq!(resolution.path, root.join("exefs"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_exefs_ignores_an_inactive_state_and_its_stale_modules() {
+        let root = exefs_fixture("inactive");
+        let patched = root.join("build").join("exefs-patched");
+        std::fs::create_dir_all(&patched).unwrap();
+        std::fs::write(patched.join("m3_state.json"), br#"{"active":false}"#).unwrap();
+        std::fs::write(patched.join("main"), b"stale").unwrap();
+        let resolution = effective_exefs(&root);
+        assert!(!resolution.patched);
+        assert_eq!(resolution.path, root.join("exefs"));
+        assert_eq!(resolution.label(), "vanilla");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn effective_exefs_keeps_the_original_tree_after_the_patch_is_removed() {
+        let root = exefs_fixture("removed");
+        std::fs::create_dir_all(root.join("exefs")).unwrap();
+        std::fs::write(root.join("exefs").join("main"), b"original").unwrap();
         let resolution = effective_exefs(&root);
         assert!(!resolution.patched);
         assert_eq!(resolution.path, root.join("exefs"));

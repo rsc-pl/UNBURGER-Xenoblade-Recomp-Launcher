@@ -27,6 +27,15 @@ The Rust workspace uses crates listed in `launcher/Cargo.lock` under their own l
 license metadata is available from the crate packages used to build the workspace. The launcher
 code itself is GPL-3.0-or-later.
 
+## Managed Python payload
+
+The packaged launcher carries a portable CPython 3.13.18 payload with the pinned
+`capstone==5.0.9`, `lz4==4.4.5` and `zstandard==0.25.0` binary wheels and the pinned upstream
+`nxrecomp` package. Its licence texts are shipped inside the payload under `licenses/` and
+`tools/python/LICENSE.txt`: PSF-2.0 (CPython), BSD-3-Clause (capstone), BSD-2-Clause (lz4),
+BSD-3-Clause (zstandard) and GPL-3.0-or-later (nxrecomp, with provenance in
+`licenses/NXRECOMP-PROVENANCE.txt`).
+
 ## Assets
 
 Fonts and images that are shipped with the runtime are recorded with their source and license in

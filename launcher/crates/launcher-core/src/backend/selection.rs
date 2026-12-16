@@ -409,8 +409,35 @@ fn copy_tree(from: &Path, to: &Path, stats: &mut CopyStats) -> Result<(), Migrat
                 path: to.to_path_buf(),
                 message: error.to_string(),
             })?;
+            return Ok(());
         }
-        return Ok(());
+        #[cfg(not(unix))]
+        {
+            // Windows has no byte-preserving symlink copy without a privilege; copy the link's
+            // target content so a migrated prefix keeps every file.
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                from.parent()
+                    .map(|parent| parent.join(&target))
+                    .unwrap_or(target)
+            };
+            let link_metadata = fs::metadata(&resolved).map_err(|error| MigrationError {
+                path: resolved.clone(),
+                message: error.to_string(),
+            })?;
+            if link_metadata.is_dir() {
+                copy_tree(&resolved, to, stats)?;
+            } else if link_metadata.is_file() {
+                fs::copy(&resolved, to).map_err(|error| MigrationError {
+                    path: to.to_path_buf(),
+                    message: error.to_string(),
+                })?;
+                stats.files += 1;
+                stats.bytes += link_metadata.len();
+            }
+            return Ok(());
+        }
     }
     if metadata.is_dir() {
         fs::create_dir_all(to).map_err(|error| MigrationError {

@@ -74,6 +74,9 @@ pub enum TranslationChoice {
     Original,
     /// Newest release with a uniquely compatible Switch 2 archive; older releases are searched.
     LatestCompatible,
+    /// Newest compatible official release with fresh metadata and a fresh archive download. The
+    /// action may reinstall the same version when its asset was replaced.
+    ForceLatest,
     /// A specific release tag, still requiring a compatible Switch 2 archive.
     Release(String),
     /// A player-provided official archive. It is validated, never executed.
@@ -248,7 +251,9 @@ impl UnburgerProvider {
     ) -> Result<SelectedPackage, String> {
         let update_policy = match choice {
             TranslationChoice::Original => UpdatePolicy::Unknown,
-            TranslationChoice::LatestCompatible => UpdatePolicy::LatestCompatible,
+            TranslationChoice::LatestCompatible | TranslationChoice::ForceLatest => {
+                UpdatePolicy::LatestCompatible
+            }
             TranslationChoice::Release(tag) => UpdatePolicy::Pinned(tag.clone()),
             TranslationChoice::LocalArchive(_) => UpdatePolicy::LocalArchive,
         };
@@ -275,7 +280,10 @@ impl UnburgerProvider {
                     update_policy: update_policy.clone(),
                 })
             }
-            TranslationChoice::LatestCompatible | TranslationChoice::Release(_) => {
+            TranslationChoice::LatestCompatible
+            | TranslationChoice::ForceLatest
+            | TranslationChoice::Release(_) => {
+                let fresh = matches!(choice, TranslationChoice::ForceLatest);
                 let mut releases = self.fetch_releases()?;
                 if let TranslationChoice::Release(tag) = choice {
                     releases.retain(|r| r.tag_name == *tag);
@@ -290,6 +298,7 @@ impl UnburgerProvider {
                     http: self.http.as_ref(),
                     dir: &dir,
                     ctx,
+                    fresh,
                     downloaded: std::cell::RefCell::new(BTreeMap::new()),
                 };
                 let selected = select_compatible_release(&releases, &mut probe)
@@ -449,10 +458,13 @@ impl UnburgerProvider {
     /// payload is replaced and the patched ExeFS, lift, link and shader artifacts stay valid.
     /// A changed effective patch set uses the full transactional install path and reports the
     /// affected modules. An update never changes the enabled state; a disabled mod stays disabled.
+    /// `force` marks a Force Update: it refreshes the payload and sets the policy to follow the
+    /// latest compatible release, while maintenance still comes only from the content difference.
     pub fn update(
         &self,
         package: &SelectedPackage,
         enable: bool,
+        force: bool,
     ) -> Result<InstallOutcome, String> {
         let context = self.install_context()?;
         self.validate_package_for_install(package, &context)?;
@@ -478,8 +490,13 @@ impl UnburgerProvider {
         if diff.exefs_changed {
             let _ = fs::remove_dir_all(&stage_root);
             let mut updated = package.clone();
-            // Follow the installed policy, not the concrete tag used for this one update.
-            updated.update_policy = installed.effective_update_policy();
+            // Follow the installed policy unless this is an explicit Force Update. In that case
+            // the freshly applied official release becomes the new latest-compatible baseline.
+            updated.update_policy = if force {
+                UpdatePolicy::LatestCompatible
+            } else {
+                installed.effective_update_policy()
+            };
             let mut outcome = self.install(&updated, effective_enable)?;
             let mut warnings = std::mem::take(&mut outcome.warnings);
             if let Some(tag) = updated
@@ -487,7 +504,7 @@ impl UnburgerProvider {
                 .as_ref()
                 .map(|release| release.tag_name.clone())
             {
-                self.refresh_voice_pack(Some(&tag), &mut warnings);
+                self.refresh_voice_pack(Some(&tag), &mut warnings, force);
             }
             outcome.warnings = warnings;
             return Ok(outcome);
@@ -557,7 +574,11 @@ impl UnburgerProvider {
             updated.compile_state = CompileState::NotRequired;
             updated.link_state = LinkState::NotRequired;
             updated.installed_at = timestamp();
-            updated.update_policy = installed.effective_update_policy();
+            updated.update_policy = if force {
+                UpdatePolicy::LatestCompatible
+            } else {
+                installed.effective_update_policy()
+            };
 
             manifest.previous = Some(installed.clone());
             manifest.installed = Some(updated.clone());
@@ -591,7 +612,7 @@ impl UnburgerProvider {
             .as_ref()
             .map(|release| release.tag_name.clone())
         {
-            self.refresh_voice_pack(Some(&tag), &mut warnings);
+            self.refresh_voice_pack(Some(&tag), &mut warnings, force);
         }
         Ok(InstallOutcome {
             installed: updated,
@@ -650,8 +671,9 @@ impl UnburgerProvider {
             .as_ref()
             .map(InstalledUnburger::effective_update_policy)
             .unwrap_or_default();
-        // The release index is fetched lazily: a pinned or local installation, a missing
-        // installation and a fresh automatic cache answer without a request.
+        // The release index is fetched lazily: a missing installation answers without a request
+        // and a fresh automatic cache can answer for any policy. A pinned or local installation
+        // still discovers a newer compatible release; its policy keeps it from being offered.
         update::check_from_fetch(
             &self.update_cache_path(),
             REPO,
@@ -689,7 +711,7 @@ impl UnburgerProvider {
     /// The player's voice language, the enable flag and both `nxrt.ini` keys are never changed.
     /// A failure keeps the old pack and records a warning instead of failing the translation
     /// update.
-    fn refresh_voice_pack(&self, tag: Option<&str>, warnings: &mut Vec<String>) {
+    fn refresh_voice_pack(&self, tag: Option<&str>, warnings: &mut Vec<String>, fresh: bool) {
         let Some(tag) = tag else {
             return;
         };
@@ -711,8 +733,17 @@ impl UnburgerProvider {
                 .ok_or_else(|| format!("release {tag} has no Switch 2 voice-subtitle asset"))?;
             let directory = self.paths.work.join("downloads");
             fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-            let destination = directory.join(format!("{}-{}", tag.replace('/', "_"), asset.name));
-            if !destination.is_file() {
+            let destination = if fresh {
+                directory.join(format!(
+                    "force-{}-{}-{}",
+                    unique_stamp(),
+                    tag.replace('/', "_"),
+                    asset.name
+                ))
+            } else {
+                directory.join(format!("{}-{}", tag.replace('/', "_"), asset.name))
+            };
+            if fresh || !destination.is_file() {
                 self.http
                     .download(&asset.browser_download_url, &destination)?;
             }
@@ -1854,6 +1885,7 @@ struct DownloadProbe<'a> {
     http: &'a dyn HttpClient,
     dir: &'a Path,
     ctx: &'a CompatibilityContext,
+    fresh: bool,
     downloaded: std::cell::RefCell<BTreeMap<String, PathBuf>>,
 }
 
@@ -1878,9 +1910,15 @@ impl CandidateProbe for DownloadProbe<'_> {
         {
             return Err("asset URL is not an official UNBURGER release URL".into());
         }
-        let dir = self.dir.join(&release.tag_name);
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let path = dir.join(&asset.name);
+        let path = if self.fresh {
+            self.dir
+                .join(format!("force-{}-{}", unique_stamp(), asset.name))
+        } else {
+            self.dir.join(&release.tag_name).join(&asset.name)
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         let size = self.http.download(&asset.browser_download_url, &path)?;
         if asset.size != 0 && size != asset.size {
             return Err(format!(

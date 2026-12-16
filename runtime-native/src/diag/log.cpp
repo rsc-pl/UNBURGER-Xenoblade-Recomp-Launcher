@@ -2,6 +2,7 @@
 #include "nxrt/log.h"
 
 #include "nxrt/config.h"
+#include "nxrt/host_path.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -59,8 +60,9 @@ Resolved resolve(const LogOptions& opt) {
     r.to_stderr = opt.to_stderr;
     r.stderr_all = opt.stderr_all;
     r.keep_previous = opt.keep_previous;
-    if (const char* e = std::getenv("NXRT_LOG")) {
-        r.path = e;
+    std::string log_env;
+    if (host::getenv_utf8("NXRT_LOG", &log_env)) {
+        r.path = log_env;
     } else if (config_has("log", "path")) {
         r.path = config_get_str("log", "path");
     }
@@ -75,12 +77,12 @@ Resolved resolve(const LogOptions& opt) {
 
 // Moves an existing file to <path>.prev, replacing any older .prev.
 void rotate_previous(const std::string& path) {
-    std::FILE* old = std::fopen(path.c_str(), "rb");
+    std::FILE* old = host::fopen_utf8(path, "rb");
     if (!old) return;
     std::fclose(old);
     std::string prev = path + ".prev";
-    std::remove(prev.c_str());
-    std::rename(path.c_str(), prev.c_str());
+    host::remove_utf8(prev);
+    host::rename_utf8(path, prev);
 }
 
 // Applies resolved settings: closes the old file, resets counters, opens the new file.
@@ -106,7 +108,7 @@ void apply(const Resolved& r, bool only_if_uninit) {
 
     if (!r.path.empty()) {
         if (r.keep_previous) rotate_previous(r.path);
-        if (std::FILE* f = std::fopen(r.path.c_str(), "w")) {
+        if (std::FILE* f = host::fopen_utf8(r.path, "w")) {
             g_file = f;
             g_path = r.path;
         } else {

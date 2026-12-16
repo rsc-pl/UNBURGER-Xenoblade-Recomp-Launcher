@@ -34,13 +34,59 @@ pub const REQUIRED_LANGUAGE: &str = "Japanese";
 pub const MOD_DIR_NAME: &str = "UNBURGER";
 pub const VOICE_PACK_CODE: &str = "unburger_en";
 
-/// Actual V0.9.4 names: `Xenoblade-2-Unburger-Switch2-0-9-4.zip` and
-/// `Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip` (note the trailing hyphen in the
-/// voice asset name). Matching is case-insensitive and version-agnostic.
-pub const SWITCH2_TRANSLATION_PREFIX: &str = "xenoblade-2-unburger-switch2-";
-pub const SWITCH1_TRANSLATION_PREFIX: &str = "xenoblade-2-unburger-switch1-";
-pub const SWITCH2_VOICE_PREFIX: &str = "xenoblade-2-voice-subtitles-unburger-switch2-";
-pub const SWITCH1_VOICE_PREFIX: &str = "xenoblade-2-voice-subtitles-unburger-switch1-";
+/// Xenoblade 2 asset stems. The shared classifier adds both edition markers and the voice form.
+pub const ASSET_STEMS: RepositoryAssetStems = RepositoryAssetStems {
+    translation: "xenoblade-2-unburger",
+    voice: Some("xenoblade-2-voice-subtitles-unburger"),
+};
+
+/// The repository-specific leading part of an official asset name, without an edition marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepositoryAssetStems {
+    /// Leading stem for a translation archive, e.g. `xenoblade-3-unburger`.
+    pub translation: &'static str,
+    /// Leading stem for an optional voice-subtitle archive.
+    pub voice: Option<&'static str>,
+}
+
+/// The edition marker that follows `stem` in `name`. Both the long `Switch1`/`Switch2` and the
+/// short `SW1`/`SW2` forms are accepted. The marker must end at a separator so an arbitrary name
+/// cannot match by accident.
+fn edition_after_stem(name: &str, stem: &str) -> Option<Edition> {
+    let rest = name.strip_prefix(stem)?.strip_prefix('-')?;
+    for (marker, edition) in [
+        ("switch2", Edition::Switch2),
+        ("sw2", Edition::Switch2),
+        ("switch1", Edition::Switch1),
+        ("sw1", Edition::Switch1),
+    ] {
+        if rest
+            .strip_prefix(marker)
+            .is_some_and(|suffix| suffix.starts_with('-'))
+        {
+            return Some(edition);
+        }
+    }
+    None
+}
+
+/// Classify one official asset name with the shared edition rules. A ZIP without a recognised
+/// translation or voice stem is `Other`; it is never a candidate by accident.
+pub fn classify_repository_asset(name: &str, stems: RepositoryAssetStems) -> AssetKind {
+    let lower = name.trim().to_ascii_lowercase();
+    if !lower.ends_with(".zip") {
+        return AssetKind::Other;
+    }
+    if let Some(voice) = stems.voice {
+        if let Some(edition) = edition_after_stem(&lower, voice) {
+            return AssetKind::VoiceSubtitles(edition);
+        }
+    }
+    if let Some(edition) = edition_after_stem(&lower, stems.translation) {
+        return AssetKind::Translation(edition);
+    }
+    AssetKind::Other
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edition {
@@ -69,23 +115,7 @@ impl AssetKind {
 /// Classify by the project's real asset names. A generic `*.zip` is `Other`; it is never a
 /// candidate by accident.
 pub fn classify_asset(name: &str) -> AssetKind {
-    let lower = name.trim().to_ascii_lowercase();
-    if !lower.ends_with(".zip") {
-        return AssetKind::Other;
-    }
-    if lower.starts_with(SWITCH2_VOICE_PREFIX) {
-        return AssetKind::VoiceSubtitles(Edition::Switch2);
-    }
-    if lower.starts_with(SWITCH1_VOICE_PREFIX) {
-        return AssetKind::VoiceSubtitles(Edition::Switch1);
-    }
-    if lower.starts_with(SWITCH2_TRANSLATION_PREFIX) {
-        return AssetKind::Translation(Edition::Switch2);
-    }
-    if lower.starts_with(SWITCH1_TRANSLATION_PREFIX) {
-        return AssetKind::Translation(Edition::Switch1);
-    }
-    AssetKind::Other
+    classify_repository_asset(name, ASSET_STEMS)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -393,14 +423,98 @@ mod tests {
     fn classifies_the_real_asset_names_and_never_treats_switch1_as_switch2() {
         let sw2 = classify_asset("Xenoblade-2-Unburger-Switch2-0-9-4.zip");
         let sw1 = classify_asset("Xenoblade-2-Unburger-Switch1-0-9-4.zip");
+        let short_sw2 = classify_asset("Xenoblade-2-Unburger-SW2-0-9.5.zip");
+        let short_sw1 = classify_asset("Xenoblade-2-Unburger-SW1-0-9.5.zip");
         let voice = classify_asset("Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip");
         assert!(sw2.is_switch2_translation());
+        assert!(short_sw2.is_switch2_translation());
         assert_eq!(
             classify_asset("Xenoblade-2-Unburger-0-9-4.zip"),
             AssetKind::Other
         );
         assert!(matches!(sw1, AssetKind::Translation(Edition::Switch1)));
+        assert!(matches!(
+            short_sw1,
+            AssetKind::Translation(Edition::Switch1)
+        ));
         assert!(voice.is_switch2_voice());
+        assert!(
+            classify_asset("Xenoblade-2-Voice-Subtitles-Unburger-SW2-0-9-5-.zip")
+                .is_switch2_voice()
+        );
+    }
+
+    #[test]
+    fn every_title_uses_the_shared_edition_classifier_for_short_and_legacy_stems() {
+        type Classifier = fn(&str) -> AssetKind;
+        let cases: [(Classifier, &str, &str, &str, &str); 4] = [
+            (
+                crate::profile::classify_asset,
+                "Xenoblade-2-Unburger-SW2-0-9.5.zip",
+                "Xenoblade-2-Unburger-SW1-0-9.5.zip",
+                "Xenoblade-2-Unburger-Switch2-0-9-4.zip",
+                "Xenoblade-2-Unburger-Switch1-0-9-4.zip",
+            ),
+            (
+                crate::xb1::classify_asset,
+                "Xenoblade-1-DE-Unburger-SW2-0-3-0.zip",
+                "Xenoblade-1-DE-Unburger-SW1-0-3.0.zip",
+                "Xenoblade-1-DE-Unburger-Switch2-0-2.zip",
+                "Xenoblade-1-DE-Unburger-Switch1-0-2.zip",
+            ),
+            (
+                crate::xb3::classify_asset,
+                "Xenoblade-3-Unburger-SW2-0-6.0.zip",
+                "Xenoblade-3-Unburger-SW1-0-6.0.zip",
+                "Xenoblade-3-Unburger-Switch2-0.5.0.zip",
+                "Xenoblade-3-Unburger-Switch1-0.5.0.zip",
+            ),
+            (
+                crate::xcx::classify_asset,
+                "Xenoblade-X-DE-Unburger-SW2-0-6.0.zip",
+                "Xenoblade-X-DE-Unburger-SW1-0-6.0.zip",
+                "Xenoblade-X-DE-Unburger-Switch2-0-5-0.zip",
+                "Xenoblade-X-DE-Unburger-Switch1-0-5-0.zip",
+            ),
+        ];
+        for (classify, short_switch2, short_switch1, legacy_switch2, legacy_switch1) in cases {
+            assert!(
+                matches!(
+                    classify(short_switch2),
+                    AssetKind::Translation(Edition::Switch2)
+                ),
+                "rejected {short_switch2}"
+            );
+            assert!(
+                matches!(
+                    classify(short_switch1),
+                    AssetKind::Translation(Edition::Switch1)
+                ),
+                "misclassified {short_switch1}"
+            );
+            assert!(
+                !classify(short_switch1).is_switch2_translation(),
+                "treated {short_switch1} as Switch 2"
+            );
+            assert!(
+                matches!(
+                    classify(legacy_switch2),
+                    AssetKind::Translation(Edition::Switch2)
+                ),
+                "rejected legacy {legacy_switch2}"
+            );
+            assert!(
+                matches!(
+                    classify(legacy_switch1),
+                    AssetKind::Translation(Edition::Switch1)
+                ),
+                "misclassified legacy {legacy_switch1}"
+            );
+            assert!(
+                !classify(legacy_switch1).is_switch2_translation(),
+                "treated legacy {legacy_switch1} as Switch 2"
+            );
+        }
     }
 
     #[test]

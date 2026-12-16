@@ -102,6 +102,7 @@ float fov_with_offset(float base_radians, double offset_degrees) {
 // ---- renderer tuning (every game: the NVN back end's sampler settings) ----------------------------------------------------------
 void display_tuning(const DisplaySettings& d) {
     gfx::tuning().anisotropy.store(d.anisotropy);
+    gfx::tuning().anisotropy_scope.store(d.anisotropy_scope == "material" ? 1 : 0);
     gfx::tuning().lod_bias.store(static_cast<float>(std::clamp(d.lod_bias, -2.0, 2.0)));
 }
 

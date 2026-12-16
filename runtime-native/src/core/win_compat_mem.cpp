@@ -322,6 +322,11 @@ void merge_around_locked(RegionTable& t, uintptr_t addr) {
 
 }  // namespace
 
+// Test hooks (declared by the tests): hold the region table mutex so the bounded arm timeout is
+// driven deterministically instead of through background mapping churn.
+void nxrt_test_ww_table_lock() { table().m.lock(); }
+void nxrt_test_ww_table_unlock() { table().m.unlock(); }
+
 // ============================================================================
 // VirtualAlloc / VirtualFree
 // ============================================================================
@@ -813,6 +818,48 @@ SIZE_T ResetWriteWatch(void* base_addr, SIZE_T region_size) {
     const uintptr_t hi = align_up(lo + region_size, kPageSize);
     std::lock_guard<std::mutex> lk(t.m);
     if (ww_collect_locked(lo, hi, nullptr, 0) == 0 && !ww_record_for(lo)) { set_errno_win(ERROR_INVALID_PARAMETER); return 1; }
+    ww_rearm_locked(t, lo, hi);
+    return 0;
+}
+
+// What ResetWriteWatch does, plus the check mem/write_watch.cpp's arm() used to make with one VirtualQuery per
+// mapping run, in a single acquisition of the region table. MapPhysicalMemory takes that table once per 64 KiB
+// granule, and each of those acquisitions inserts or erases a row of the table's sorted vector (one row per granule
+// of every pool, so each insert moves a large part of it), so asking twice left a first-use arming of one 4 KiB page
+// in that queue for tens of milliseconds. wait_ms bounds the queueing. On a timeout nothing has changed: the caller
+// reads the pool for that bind, which is always current, and retries on a later submission.
+int ww_arm_kernel(void* base, SIZE_T size, int armed, int wait_ms) {
+    if (!base || size == 0) return 1;
+    RegionTable& t = table();
+    const uintptr_t lo = align_down((uintptr_t)base, kPageSize);
+    const uintptr_t hi = align_up(lo + size, kPageSize);
+    std::unique_lock<std::mutex> lk(t.m, std::defer_lock);
+    if (!lk.try_lock()) {
+        if (wait_ms <= 0) {
+            lk.lock();
+        } else {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+            for (int i = 0;; ++i) {
+                if (lk.try_lock()) break;
+                if (std::chrono::steady_clock::now() >= until) return 2;
+                if (i < 16) YieldProcessor();
+                else if (i < 128) std::this_thread::yield();
+                else std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
+        }
+    }
+    // Only a page the CPU can write is worth arming: an uncommitted (or free) page takes no write watch, a page another
+    // view shows (a MapSharedMemory / MapTransferMemory view of heap pages) is not ours to take, and a reservation that is
+    // not write-watched has no record to re-arm (ResetWriteWatch refused those too).
+    for (uintptr_t at = lo; at < hi;) {
+        Region* r = find_row_locked(t, at);
+        if (!r || !(r->state & MEM_COMMIT) || r->type != MEM_PRIVATE) return 1;
+        if (r->protect & PAGE_GUARD) return 1;
+        const DWORD pr = r->protect & 0xffu;
+        if (pr != PAGE_READWRITE && pr != PAGE_EXECUTE_READWRITE && !(armed && pr == PAGE_READONLY)) return 1;
+        if (!ww_record_for(r->base)) return 1;
+        at = r->base + r->size;
+    }
     ww_rearm_locked(t, lo, hi);
     return 0;
 }

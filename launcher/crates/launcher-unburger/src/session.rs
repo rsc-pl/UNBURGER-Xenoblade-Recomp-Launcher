@@ -155,7 +155,7 @@ impl UnburgerInstaller for UnburgerProvider {
     }
 
     fn update(&self, package: &SelectedPackage, enable: bool) -> Result<InstallOutcome, String> {
-        UnburgerProvider::update(self, package, enable)
+        UnburgerProvider::update(self, package, enable, false)
     }
 }
 
@@ -286,6 +286,10 @@ impl UnburgerInstallSession {
                     } else {
                         "Selecting the newest compatible Switch 2 UNBURGER release".into()
                     }
+                }
+                TranslationChoice::ForceLatest => {
+                    "Selecting the newest compatible Switch 2 UNBURGER release for a force update"
+                        .into()
                 }
                 TranslationChoice::Release(tag) => {
                     if update {
@@ -457,18 +461,22 @@ pub enum UpdateRequest {
     Xc2 {
         choice: TranslationChoice,
         context: CompatibilityContext,
+        force_update: bool,
     },
     Xc3 {
         choice: Xb3TranslationChoice,
         context: Xb3CompatibilityContext,
+        force_update: bool,
     },
     Xc1 {
         choice: Xb1TranslationChoice,
         expected_build_id: Option<String>,
+        force_update: bool,
     },
     Xcx {
         choice: XcxTranslationChoice,
         expected_build_id: Option<String>,
+        force_update: bool,
     },
 }
 
@@ -595,9 +603,16 @@ impl UnburgerUpdateSession {
         let worker = thread::Builder::new()
             .name("xc2-unburger-update".into())
             .spawn(move || match (target, request) {
-                (UpdateTarget::Xc2 { paths, python }, UpdateRequest::Xc2 { choice, context }) => {
+                (
+                    UpdateTarget::Xc2 { paths, python },
+                    UpdateRequest::Xc2 {
+                        choice,
+                        context,
+                        force_update,
+                    },
+                ) => {
                     let provider = UnburgerProvider::new(paths, python);
-                    run_update_xc2(inner, &provider, &choice, &context, enable);
+                    run_update_xc2(inner, &provider, &choice, &context, enable, force_update);
                 }
                 (
                     UpdateTarget::Xc3 {
@@ -605,16 +620,21 @@ impl UnburgerUpdateSession {
                         python,
                         payload_root,
                     },
-                    UpdateRequest::Xc3 { choice, context },
+                    UpdateRequest::Xc3 {
+                        choice,
+                        context,
+                        force_update,
+                    },
                 ) => {
                     let provider = Xb3Provider::new(paths, python, payload_root);
-                    run_update_xc3(inner, &provider, &choice, &context, enable);
+                    run_update_xc3(inner, &provider, &choice, &context, enable, force_update);
                 }
                 (
                     UpdateTarget::Xc1 { paths },
                     UpdateRequest::Xc1 {
                         choice,
                         expected_build_id,
+                        force_update,
                     },
                 ) => {
                     let provider = Xb1Provider::new(paths);
@@ -624,6 +644,7 @@ impl UnburgerUpdateSession {
                         &choice,
                         expected_build_id.as_deref(),
                         enable,
+                        force_update,
                     );
                 }
                 (
@@ -631,6 +652,7 @@ impl UnburgerUpdateSession {
                     UpdateRequest::Xcx {
                         choice,
                         expected_build_id,
+                        force_update,
                     },
                 ) => {
                     let provider = XcxProvider::new(paths);
@@ -640,6 +662,7 @@ impl UnburgerUpdateSession {
                         &choice,
                         expected_build_id.as_deref(),
                         enable,
+                        force_update,
                     );
                 }
                 _ => finish_error(
@@ -697,6 +720,7 @@ fn run_update_xc2(
     choice: &TranslationChoice,
     context: &CompatibilityContext,
     enable: bool,
+    force: bool,
 ) {
     let package = match provider.select(choice, context) {
         Ok(package) => package,
@@ -719,7 +743,7 @@ fn run_update_xc2(
     if !begin_update_apply(&inner, selected, &package.source) {
         return;
     }
-    match provider.update(&package, enable) {
+    match provider.update(&package, enable, force) {
         Ok(outcome) => finish_update(
             &inner,
             outcome.installed.version,
@@ -736,6 +760,7 @@ fn run_update_xc3(
     choice: &Xb3TranslationChoice,
     context: &Xb3CompatibilityContext,
     enable: bool,
+    force: bool,
 ) {
     let package: Xb3SelectedPackage = match provider.select(choice, context) {
         Ok(package) => package,
@@ -758,7 +783,7 @@ fn run_update_xc3(
     if !begin_update_apply(&inner, selected, &package.source) {
         return;
     }
-    match provider.update(&package, enable) {
+    match provider.update(&package, enable, force) {
         Ok(outcome) => finish_update(
             &inner,
             outcome.installed.version,
@@ -775,6 +800,7 @@ fn run_update_xc1(
     choice: &Xb1TranslationChoice,
     expected_build_id: Option<&str>,
     enable: bool,
+    force: bool,
 ) {
     let package = match provider.select(choice, expected_build_id) {
         Ok(package) => package,
@@ -797,7 +823,7 @@ fn run_update_xc1(
     if !begin_update_apply(&inner, selected, &package.source) {
         return;
     }
-    match provider.update(&package, enable) {
+    match provider.update(&package, enable, force) {
         Ok(outcome) => finish_update(
             &inner,
             outcome.installed.version,
@@ -814,6 +840,7 @@ fn run_update_xcx(
     choice: &XcxTranslationChoice,
     expected_build_id: Option<&str>,
     enable: bool,
+    force: bool,
 ) {
     let package: XcxSelectedPackage = match provider.select(choice, expected_build_id) {
         Ok(package) => package,
@@ -836,7 +863,7 @@ fn run_update_xcx(
     if !begin_update_apply(&inner, selected, &package.source) {
         return;
     }
-    match provider.update(&package, enable) {
+    match provider.update(&package, enable, force) {
         Ok(outcome) => finish_update(
             &inner,
             outcome.installed.version,

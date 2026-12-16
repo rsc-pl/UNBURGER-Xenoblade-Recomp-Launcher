@@ -295,7 +295,10 @@ void nvnQueueSubmitCommands(NVNqueue* queue, int count, const NVNcommandHandle* 
             else note_unknown_handle(handles[i], count);
         }
     }
-    be::host_of<be::Queue>(queue)->last_serial.store(be::gpu::submit(lists));
+    const uint64_t serial = be::gpu::submit(lists);
+    auto& qs = be::host_of<be::Queue>(queue)->last_serial;
+    uint64_t prior = qs.load(std::memory_order_relaxed);
+    while (prior < serial && !qs.compare_exchange_weak(prior, serial, std::memory_order_release, std::memory_order_relaxed)) {}
     t_gprof.submit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(GuestNvnProf::clk::now() - t0).count();
     ++t_gprof.submits;
 }
@@ -369,7 +372,12 @@ void nvnQueuePresentTexture(NVNqueue* queue, NVNwindow* window, int index) {
         return;
     }
     const auto t0 = GuestNvnProf::clk::now();
-    if (index < 4) w->present_serial[index].store(be::gpu::last_serial());
+    if (index < 4) {
+        const uint64_t serial = be::gpu::last_serial();
+        auto& ps = w->present_serial[index];
+        uint64_t prior = ps.load(std::memory_order_relaxed);
+        while (prior < serial && !ps.compare_exchange_weak(prior, serial, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
     // A movie's pictures are handed over here, on the presenting guest thread, so the player's events are signalled from guest code
     // as the console does (media::movie_tick_guest).
     media::movie_tick_guest(abi::current_ctx());

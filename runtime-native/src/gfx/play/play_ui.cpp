@@ -165,10 +165,12 @@ constexpr const char* kGame3dUpEn[] = {
 };
 constexpr int kGame3dUpCount = static_cast<int>(sizeof kGame3dUpZh / sizeof kGame3dUpZh[0]);
 
-// DLSS models offered in F1. L / M stay ini-only (Default picks them where they apply; on DLAA they drew black lines).
-constexpr const char* kDlssPresetKeys[] = {"default", "K", "J"};
-constexpr const char* kDlssPresetZh[] = {"默认 (由驱动按模式选择)", "模型 K (Transformer，推荐)", "模型 J (Transformer，拖影更少)"};
-constexpr const char* kDlssPresetEn[] = {"Default (driver picks per mode)", "Model K (transformer, recommended)", "Model J (transformer, less ghosting)"};
+// DLSS models offered in F1. Auto lets the runtime pick per mode; J/K apply everywhere; L/M keep the documented matrix.
+constexpr const char* kDlssPresetKeys[] = {"default", "J", "K", "L", "M"};
+constexpr const char* kDlssPresetZh[] = {"自动 (运行时按模式选择)", "J (Transformer，拖影更少)", "K (Transformer，推荐)",
+                                         "L (仅超级性能模式)", "M (仅性能模式)"};
+constexpr const char* kDlssPresetEn[] = {"Auto (runtime default)", "J (transformer, less ghosting)", "K (transformer, recommended)",
+                                         "L (Ultra Performance only)", "M (Performance only)"};
 constexpr int kDlssPresetCount = static_cast<int>(sizeof kDlssPresetKeys / sizeof kDlssPresetKeys[0]);
 
 int dlss_preset_index(const std::string& k) {
@@ -634,6 +636,16 @@ void pane_end(const LiveStatus& live) {
         const char* up_txt = !dli.active_name.empty() ? dli.active_name.c_str()
                            : (!dli.upscaler.empty() ? dli.upscaler.c_str() : "-");
         ImGui::Text("%s: %s", tr("3D 超分", "3D Upscaler"), up_txt);
+        if (!dli.preset_requested.empty() && !dli.preset_effective.empty()) {
+            char model_line[320];
+            std::snprintf(model_line, sizeof model_line,
+                          tr("DLSS 模型: 请求 %s，生效 %s (%s)，实际 %s，运行时 %s",
+                             "DLSS model: requested %s, effective %s (%s), actual %s, runtime %s"),
+                          dli.preset_requested.c_str(), dli.preset_effective.c_str(), dli.ngx_mode.empty() ? "?" : dli.ngx_mode.c_str(),
+                          dli.actual_preset.empty() ? "unconfirmed" : dli.actual_preset.c_str(),
+                          dli.ngx_runtime_version.empty() ? "unknown" : dli.ngx_runtime_version.c_str());
+            ImGui::TextUnformatted(model_line);
+        }
         const nvn::VramLiveInfo vli = nvn::vram_live_info();
         if (vli.vram_total_mb > 0) {
             if (vli.budget_live) {
@@ -1182,9 +1194,9 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
             }
             int pidx = dlss_preset_index(g3d.dlss_preset);
             if (card_choice("dlss_preset", "DLSS 模型", "DLSS model",
-                            "DLSS 使用的 AI 模型（实时切换）。默认 = 驱动按模式自动选择；K 是 Transformer 模型，画质最好；J 拖影更少但更闪。",
-                            "Which AI model DLSS uses (applies live). Default lets the driver choose per mode; K is the transformer model and "
-                            "looks best; J ghosts less but flickers more.",
+                            "DLSS 使用的 AI 模型（实时切换）。自动 = 运行时按模式选择；J/K 适用于所有模式；L 仅适用于超级性能模式；M 仅适用于性能模式。",
+                            "Which AI model DLSS uses (applies live). Auto lets the runtime choose per mode; J and K apply to every mode; "
+                            "L applies only to Ultra Performance and M only to Performance.",
                             &pidx, kDlssPresetZh, kDlssPresetEn, kDlssPresetCount, false, true)) {
                 g3d.dlss_preset = kDlssPresetKeys[pidx];
                 mark(p);
@@ -1271,6 +1283,19 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                       &d.lod_bias, -2.0, 2.0, 0.25, "%+.2f")) {
         mark(p);
     }
+    {
+        static const char* const kScopeZh[] = {"全部过滤采样器", "仅游戏启用各向异性的材质"};
+        static const char* const kScopeEn[] = {"All filtering samplers", "Material samplers only"};
+        int scope = d.anisotropy_scope == "material" ? 1 : 0;
+        if (card_choice("aniso_scope", "各向异性作用范围", "Anisotropic scope",
+                        "「全部」保留现有行为，覆盖所有过滤采样器；「仅材质」只覆盖游戏本身要求各向异性的采样器，避免改变反射与模糊链采样。",
+                        "All keeps the existing behavior across every filtering sampler. Material applies the override only where the game's "
+                        "sampler already asks for anisotropy, leaving reflection and blur chains unchanged.",
+                        &scope, kScopeZh, kScopeEn, 2)) {
+            d.anisotropy_scope = scope ? "material" : "all";
+            mark(p);
+        }
+    }
     int astc = 1;
     for (int i = 0; i < kAstcCount; ++i)
         if (d.astc_quality == kAstcValues[i]) astc = i;
@@ -1286,6 +1311,27 @@ void tab_graphics(const LiveStatus& live, Page& p, float bottom_h) {
                     "Precompiles previously seen pipelines on background threads to reduce area-load stutter.",
                     &d.shader_prewarm, true)) {
         mark(p);
+    }
+    {
+        static const char* const kPrepVals[] = {"balanced", "smooth"};
+        static const char* const kPrepZh[] = {"平衡（保留现有行为，默认）", "流畅（优先游戏响应，猜测性准备让路）"};
+        static const char* const kPrepEn[] = {"Balanced (existing behavior, default)", "Smooth (gameplay responsiveness over speculative prep)"};
+        const std::string live_mode = nvn::prep_mode_live();
+        int idx = live_mode == "smooth" ? 1 : 0;
+        if (card_choice("prep_mode", "后台管线准备", "Background pipeline preparation",
+                        "「平衡」保留现有后台管线编译顺序；「流畅」让游戏已设置但尚未绘制的管线准备让位于下一帧需要的部分，可减少卡顿，代价是首次使用时的编译稍晚。切换实时生效并写入 nxrt.ini。",
+                        "Balanced keeps the existing background pipeline order. Smooth makes preparation for programs the game has set but not yet drawn with yield to the work the next frames need. Switches live and is saved to nxrt.ini.",
+                        &idx, kPrepZh, kPrepEn, 2, false, true)) {
+            const char* value = kPrepVals[idx];
+            std::string err;
+            if (!config_write("nvn", "prep_mode", value, &err)) {
+                set_notice(p, std::string(tr("无法写入 nvn/prep_mode：", "Could not save nvn/prep_mode: ")) + err, true);
+            } else if (nvn::set_prep_mode(value)) {
+                set_notice(p, std::string(tr("后台管线准备已实时切换：", "Background preparation switched live: ")) + tr(kPrepZh[idx], kPrepEn[idx]), false);
+            } else {
+                set_notice(p, tr("后台管线准备已保存，将在下次启动生效", "Background preparation saved; applies at the next start"), false);
+            }
+        }
     }
     if (card_toggle("fast_vram", "显存镜像加速", "Faster GPU memory",
                     "在独立显存保留常用缓冲副本（需额外最多 2 GiB 显存）。nxrt.ini 中的 [nvn] 设置优先于此项。",

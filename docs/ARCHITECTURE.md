@@ -191,8 +191,9 @@ under `work/native`), and the measured `NATIVE_BASE_ENV` table. The table includ
 `backend/xb3_native.rs` implements the same trait for `xc3_boot` but uses the different XB3 boot
 contract from `setup::xb3::boot_plan`:
 
-- absolute `--exefs build/exefs-patched`, run from the install root (the XB3 build does not create
-  the literal `work/native/exefs/<module>` links the XB2 boot opens);
+- absolute `--exefs` naming the tree the lift consumed (`build/exefs-patched` while a code patch
+  is active, otherwise `exefs`), run from the install root (the XB3 build does not create the
+  literal `work/native/exefs/<module>` links the XB2 boot opens);
 - the retail launch set (`XC2_301_BOOTPARAM`, `XC2_301_VAMM`), the Japanese language slot and
   `NXRT_AOC_DIR` are required;
 - RomFS is resolved from the player's own `romfs_source()`, not the XB2 `game/romfs-301` junction.
@@ -263,12 +264,14 @@ is in [`SETUP_PIPELINE.md`](SETUP_PIPELINE.md). The exact lift/compile/link inpu
 ### Toolchain and shader harness
 
 `launcher-core/src/toolchain/mod.rs` detects and provisions shared tools: the managed Python
-environment, `capstone`/`lz4`/`zstandard`, native Zig, the shader harness and optional
-`spirv-val`. Detection is read-only and returns one status plus a `ProvisionPlan` per downloadable
-component with its URL and checksum. Writes happen only through explicit install calls: a
-downloaded archive is checksum-verified, extracted into a fresh directory and renamed atomically; a
-project-built shader harness is verified through its generated manifest (and an optional sibling
-archive checksum) rather than a pinned artifact hash.
+environment (the verified launcher payload or managed venv), `capstone`/`lz4`/`zstandard`, native
+Zig, the shader harness and optional `spirv-val`. Detection is read-only and returns one status
+plus a `ProvisionPlan` per downloadable component with its URL and checksum. Writes happen only
+through explicit install calls: a downloaded archive is checksum-verified, extracted into a fresh
+directory and renamed atomically; a project-built shader harness is verified through its generated
+manifest (and an optional sibling archive checksum) rather than a pinned artifact hash. The
+launcher's managed Python payload is verified in place against its pinned manifest and its own
+per-file SHA-256 records; it is not copied into a tool cache.
 
 `setup/shader.rs` resolves one effective harness: explicit override, then
 `<install>/work/shader-harness/spirv_harness`, then the shared tools root. Only an ELF is accepted.
@@ -356,17 +359,21 @@ removal, cancellation and the running-game guard are specified in
 
 ## Updates, diagnostics and packaging
 
-- `updates::launcher_release` is the managed-AppImage release channel: it verifies the release
-  index, the download checksum and the candidate image, replaces only a managed `.AppImage`, keeps
-  the previous image for rollback and converges an interrupted replacement. A development,
-  extracted or otherwise unmanaged executable receives manual instructions instead. The release
-  index is configured with `XC2_LAUNCHER_RELEASE_INDEX`; without one the backend reports the
-  unconfigured state and does not invent an endpoint.
+- `updates::launcher_release` is the managed-AppImage release channel: it discovers releases from
+  the official GitHub Releases API, verifies the advertised asset SHA-256 and the downloaded
+  image, replaces only a managed `.AppImage`, keeps the previous image for rollback and converges
+  an interrupted replacement. Discovery reads numeric four-component tags, ignores drafts and
+  prereleases, accepts only a compatible Linux AppImage and omits a release whose asset has no
+  valid digest. A development, extracted or otherwise unmanaged executable receives the official
+  download link instead of an in-place replacement. `XC2_LAUNCHER_RELEASE_INDEX` remains an
+  explicit local-file or HTTPS override for development.
 - `diagnostics` builds a read-only report (versions, backend capability, setup facts, manifests,
   config validation, counts, OS/GPU facts, capped log tails) and can export a report archive. It
   never exports game dumps or saves without explicit consent. See [`DIAGNOSTICS.md`](DIAGNOSTICS.md).
-- `cargo build --release` produces the launcher binary. Packaging is `build-appimage.sh`; the
-  package payload, harness verification and release checks are described in [`BUILD.md`](BUILD.md).
+- `cargo build --release` produces the launcher binary. Packaging is `build-appimage.sh`; it runs
+  `packaging/verify_payload.py` to check symbol versions, dependency closure, search paths,
+  manifest identity and payload closure before and after image creation. The package payload,
+  harness verification and release checks are described in [`BUILD.md`](BUILD.md).
 
 ## Design constraints
 

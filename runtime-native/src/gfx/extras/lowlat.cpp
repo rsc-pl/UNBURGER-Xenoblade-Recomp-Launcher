@@ -15,6 +15,7 @@
 #include "nxrt/frame_limiter.h"
 #include "nxrt/game.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/gauge.h"
 #include "nxrt/log.h"
 
 namespace nxrt::extras {
@@ -27,6 +28,18 @@ std::atomic<uint64_t> g_boundary_paced_ns{0};
 std::atomic<uint64_t> g_presents{0};
 uint64_t g_boundary_presents = ~0ull;     // main thread only
 std::atomic<double> g_cap_fps{0};
+std::atomic<uint64_t> g_inflight_wait_ns{0};
+std::atomic<uint64_t> g_inflight_timeouts{0};
+
+// The hitch log shows the frames_ahead wait during a slow frame: the boundary hook blocks here when the
+// window still holds more simulated frames than the presenter has taken.
+const bool g_inflight_hitch = (nxrt::hitch_add_counter("game_inflight_wait_ms", []() -> uint64_t {
+                                   return g_inflight_wait_ns.load(std::memory_order_relaxed) / 1000000ull;
+                               }),
+                               nxrt::hitch_add_counter("game_inflight_timeouts", []() -> uint64_t {
+                                   return g_inflight_timeouts.load(std::memory_order_relaxed);
+                               }),
+                               true);
 
 uint64_t now_us() { return FrameLimiter::now_ns() / 1000ull; }
 double ms_since(uint64_t t_ns) { return static_cast<double>(FrameLimiter::now_ns() - t_ns) * 1e-6; }
@@ -284,7 +297,16 @@ void LowLatency::wait_in_flight() {
         // never be popped. Forget them instead of waiting 100 ms per frame.
         const uint64_t lp = s.last_present_ns.load(std::memory_order_relaxed);
         if (!lp || FrameLimiter::now_ns() - lp > 250000000ull) { s.pending.clear(); return; }
-        if (!s.cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return s.pending.size() <= limit; })) s.pending.clear();
+        if (s.pending.size() > limit) {
+            const uint64_t t0 = FrameLimiter::now_ns();
+            const bool ok = s.cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return s.pending.size() <= limit; });
+            const uint64_t t1 = FrameLimiter::now_ns();
+            if (t1 > t0) g_inflight_wait_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+            if (!ok) {
+                g_inflight_timeouts.fetch_add(1, std::memory_order_relaxed);
+                s.pending.clear();
+            }
+        }
     }
 }
 

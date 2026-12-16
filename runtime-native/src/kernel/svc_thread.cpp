@@ -165,7 +165,7 @@ void svc_signal_event(::Ctx* c) {              // w0 event handle (writable)
             NXLOG_I("sched", "svc signal event: handle 0x%x state %p", static_cast<uint32_t>(X(c, 0)), static_cast<void*>(e->state.get()));
     }
     e->state->signaled = true;
-    notify_waitable_changed();
+    notify_waitable_changed(4, 0);   // svcSignalEvent
     svc_ret(c, kOk);
 }
 
@@ -224,7 +224,7 @@ void svc_wait_synchronization(::Ctx* c) {      // x1 handles*, w2 count, x3 time
 
 void svc_cancel_synchronization(::Ctx* c) { svc_ret(c, cancel_synchronization(static_cast<uint32_t>(X(c, 0)))); }
 void svc_arbitrate_lock(::Ctx* c) { svc_ret(c, arbitrate_lock(static_cast<uint32_t>(X(c, 0)), X(c, 1), static_cast<uint32_t>(X(c, 2)))); }
-void svc_arbitrate_unlock(::Ctx* c) { svc_ret(c, arbitrate_unlock(X(c, 0))); }
+void svc_arbitrate_unlock(::Ctx* c) { svc_ret(c, arbitrate_unlock(X(c, 0), X(c, 30))); }
 // [kernel] pwk_log = 1: for each process-wide key a thread parks on, the guest return address it waits from - the only way to name
 // the guest code behind a stuck thread without symbols (the freeze dump gives the key, this gives who sleeps on it).
 void svc_wait_pwk(::Ctx* c) {
@@ -253,10 +253,10 @@ void svc_wait_pwk(::Ctx* c) {
     }
     svc_ret(c, wait_process_wide_key(X(c, 0), X(c, 1), static_cast<uint32_t>(X(c, 2)), static_cast<int64_t>(X(c, 3))));
 }
-void svc_signal_pwk(::Ctx* c) { signal_process_wide_key(X(c, 0), static_cast<int32_t>(X(c, 1))); }   // returns void on Horizon: x0 untouched
+void svc_signal_pwk(::Ctx* c) { signal_process_wide_key(X(c, 0), static_cast<int32_t>(X(c, 1)), X(c, 30)); }   // returns void on Horizon: x0 untouched
 void svc_get_system_tick(::Ctx* c) { X(c, 0) = system_tick(); }
 void svc_wait_for_address(::Ctx* c) { svc_ret(c, wait_for_address(X(c, 0), static_cast<uint32_t>(X(c, 1)), static_cast<int32_t>(X(c, 2)), static_cast<int64_t>(X(c, 3)))); }
-void svc_signal_to_address(::Ctx* c) { svc_ret(c, signal_to_address(X(c, 0), static_cast<uint32_t>(X(c, 1)), static_cast<int32_t>(X(c, 2)), static_cast<int32_t>(X(c, 3)))); }
+void svc_signal_to_address(::Ctx* c) { svc_ret(c, signal_to_address(X(c, 0), static_cast<uint32_t>(X(c, 1)), static_cast<int32_t>(X(c, 2)), static_cast<int32_t>(X(c, 3)), X(c, 30))); }
 void svc_nop_ok(::Ctx* c) { svc_ret(c, kOk); }
 void svc_nop_void(::Ctx*) {}
 

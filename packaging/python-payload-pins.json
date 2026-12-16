@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "payload_version": "3.13.18",
+  "payload_name": "python-payload-linux-x64-3.13.18",
+  "platform": "linux-x86_64",
+  "machine": "x86_64",
+  "glibc_ceiling": "2.35",
+  "python": {
+    "version": "3.13.18",
+    "major": 3,
+    "minor": 13,
+    "patch": 18,
+    "implementation": "cpython",
+    "abi": "cpython-313-x86_64-linux-gnu",
+    "source": "astral-sh/python-build-standalone",
+    "release": "20261211",
+    "asset": "cpython-3.13.18+20261211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "size": 31647880,
+    "sha256": "611aa9224aa2888f72cb561e68938a16fd6fdfef92a2bbdaee439adf54b61dca"
+  },
+  "dependencies": [
+    {
+      "name": "capstone",
+      "version": "5.0.9",
+      "license": "BSD-3-Clause",
+      "wheel": "capstone-5.0.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/d1/39/17747862222bb062e86b501f1f148d5ff589b77908b080d30f7f085cbfb7/capstone-5.0.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "size": 1485316,
+      "sha256": "273fd8d747d2e35c88f91450be51a603ecfaafb00d96d9f315dcb8689c86193e",
+      "license_source": "capstone-5.0.9.dist-info/LICENSE.TXT",
+      "license_target": "licenses/capstone-LICENSE.TXT"
+    },
+    {
+      "name": "lz4",
+      "version": "4.4.5",
+      "license": "BSD-2-Clause",
+      "wheel": "lz4-4.4.5-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/d2/fb/ba9256c48266a09012ed1d9b0253b9aa4fe9cdff094f8febf5b26a4aa2a2/lz4-4.4.5-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+      "size": 1368257,
+      "sha256": "451039b609b9a88a934800b5fc6ee401c89ad9c175abf2f4d9f8b2e4ef1afc64",
+      "license_source": "lz4-4.4.5.dist-info/licenses/LICENSE",
+      "license_target": "licenses/lz4-LICENSE"
+    },
+    {
+      "name": "zstandard",
+      "version": "0.25.0",
+      "license": "BSD-3-Clause",
+      "wheel": "zstandard-0.25.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/63/4b/e3678b4e776db00f9f7b2fe58e547e8928ef32727d7a1ff01dea010f3f13/zstandard-0.25.0-cp313-cp313-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+      "size": 5547173,
+      "sha256": "8e735494da3db08694d26480f1493ad2cf86e99bdd53e8e9771b2752a5c0246a",
+      "license_source": "zstandard-0.25.0.dist-info/licenses/LICENSE",
+      "license_target": "licenses/zstandard-LICENSE"
+    }
+  ],
+  "nxrecomp": {
+    "version": "0.4.0",
+    "license": "GPL-3.0-or-later",
+    "source_repository": "https://github.com/weile10000/xc2-ns2-recomp",
+    "source_tag": "v0.4.0",
+    "source_commit": "1732b2b64b9106bbce4e7942fb4553bd1167a127",
+    "source_package": "XC2-package-dist-0.4.0.zip",
+    "source_package_url": "https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.4.0/XC2-package-dist-0.4.0.zip",
+    "source_package_size": 250957764,
+    "source_package_sha256": "bcc356ba2d826f1f0ee5e82bd856a0ddd875b068c088ffe02b9292b3d2fed58a",
+    "source_subdirectory": "tools/python/Lib/site-packages",
+    "components": ["nxrecomp", "games"],
+    "tree_files": 36,
+    "tree_bytes": 336256,
+    "tree_sha256": "600bd099294676c71d0e159bf115125a1eda4c226438849f2813aa783a2c9576"
+  },
+  "required_imports": ["capstone", "lz4.block", "zstandard", "nxrecomp"],
+  "license_notices": {
+    "python_license": "tools/python/LICENSE.txt",
+    "bundled_tools": "licenses/BUNDLED_TOOLS.txt",
+    "python_license_copy": "licenses/PYTHON-PSF.txt",
+    "nxrecomp_gpl": "licenses/nxrecomp-GPL-3.0.txt",
+    "nxrecomp_provenance": "licenses/NXRECOMP-PROVENANCE.txt"
+  }
+}

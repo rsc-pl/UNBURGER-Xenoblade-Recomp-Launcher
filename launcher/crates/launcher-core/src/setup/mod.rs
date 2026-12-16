@@ -29,7 +29,9 @@ pub mod bootstrap;
 pub mod cache;
 pub mod doctor;
 pub mod dump;
+pub mod exefs_input;
 pub mod finalize;
+pub mod host_env;
 pub mod import;
 pub mod install_input;
 pub mod maintenance;
@@ -41,6 +43,7 @@ pub mod native_runtime;
 pub mod nup_session;
 pub mod orchestrator;
 pub mod prepare_signature;
+pub(crate) mod provenance;
 pub mod session;
 pub mod shader;
 pub mod shader_census;
@@ -66,6 +69,7 @@ pub use doctor::{
     MEMORY_PER_JOB_BYTES, MIN_FREE_BYTES,
 };
 pub use dump::{NupIdentity, NupPhase, NupProgress, NupTitle};
+pub use host_env::{HomebrewPrefix, HostEnvSnapshot, HostEnvironment, RejectedPrefix};
 pub use import::{
     detect_existing_install, imported_modules, migrate_layout, moved_payload_dirs, pe_imports,
     plan_import, AbiCheck, ExistingInstall, ImportPlan, ManifestState, MigrationNeed,
@@ -109,9 +113,17 @@ pub use shader::{
     ShaderHarness, ShaderHarnessError, ShaderHarnessInputs, ShaderPreflight,
 };
 pub use venv::{
-    command_plan, configure_nxrecomp, ensure_venv, nxrecomp_source, site_packages, VenvCommandPlan,
-    VenvError, VenvLayout, VenvOptions, VenvProvision, IMPORT_SNIPPET, NXRECOMP_LINK_DIR,
-    NXRECOMP_PTH, PIP_PACKAGES, REQUIRED_IMPORTS, VENV_RELATIVE_DIR,
+    bundled_managed_python, command_plan, configure_nxrecomp, elf_glibc_requirement, ensure_venv,
+    evaluate_payload_python, evaluate_python, find_managed_python_payload, interpreter_candidates,
+    managed_payload_python_path, managed_payload_roots, nxrecomp_source, payload_python_candidate,
+    select_interpreter_with, site_packages, verify_managed_python_payload, verify_payload_python,
+    PayloadPython, PythonInfo, PythonSelection, VenvCommandPlan, VenvError, VenvLayout,
+    VenvOptions, VenvProvision, VenvSource, IMPORT_SNIPPET, MANAGED_PAYLOAD_ABI,
+    MANAGED_PAYLOAD_DIR, MANAGED_PAYLOAD_MANIFEST, MANAGED_PAYLOAD_MANIFEST_SHA256,
+    MANAGED_PAYLOAD_VERSION, NXRECOMP_LINK_DIR, NXRECOMP_PTH, PAYLOAD_BUNDLED_TOOLS_RELATIVE,
+    PAYLOAD_GLIBC_CEILING, PAYLOAD_LICENSE_RELATIVE, PAYLOAD_PYTHON_DIR, PAYLOAD_PYTHON_RELATIVE,
+    PIP_PACKAGES, PYTHON_PROBE_SNIPPET, REQUIRED_IMPORTS, SUPPORTED_PYTHON_MINORS,
+    VENV_RELATIVE_DIR, VENV_SOURCE_MARKER,
 };
 pub use xb1::{
     boot_plan as xb1_boot_plan, ensure_xb1_nxrt_ini, probe_xb1_native_build,
@@ -422,12 +434,12 @@ pub enum GameInput {
 /// engine look for `nup_dump/exefs` and fail with "no NSO modules", even though the native doctor
 /// resolved `nup_dump/base/exefs` (`setup/doctor.rs` `exefs_and_romfs`).
 ///
-/// Return `root/base` when `root` is an extraction root with `base/exefs`; otherwise return
-/// `root` unchanged (a flat dump with `exefs/` at the top, a selected `exefs/` folder, or an
-/// already selected `base/`). The upstream `find_romfs` and `link_dlc` helpers also look at
-/// `dump.parent` (`xc2_setup.py:1992-2027`, `2063-2101`), so `updates/` and `dlc/` beside `base/`
-/// stay visible without copying anything.
-pub fn upstream_dump_arg(root: &Path) -> PathBuf {
+/// The folder that directly holds `exefs/` (or the ExeFS modules) for a selected dump root.
+///
+/// A flat dump or an already selected `exefs/` or `base/` is returned unchanged. A selected
+/// extraction root (`nup_dump/`) holding `base/` resolves to `nup_dump/base`; callers must keep
+/// the selected root itself for add-on and update lookup beside it.
+pub fn resolved_dump_base(root: &Path) -> PathBuf {
     if root.join("exefs").is_dir() || root.join("main").is_file() {
         return root.to_path_buf();
     }
@@ -436,6 +448,53 @@ pub fn upstream_dump_arg(root: &Path) -> PathBuf {
         return base;
     }
     root.to_path_buf()
+}
+
+/// Return `root/base` when `root` is an extraction root with `base/exefs`; otherwise return
+/// `root` unchanged (a flat dump with `exefs/` at the top, a selected `exefs/` folder, or an
+/// already selected `base/`). The upstream `find_romfs` and `link_dlc` helpers also look at
+/// `dump.parent` (`xc2_setup.py:1992-2027`, `2063-2101`), so `updates/` and `dlc/` beside `base/`
+/// stay visible without copying anything.
+pub fn upstream_dump_arg(root: &Path) -> PathBuf {
+    resolved_dump_base(root)
+}
+
+/// The add-on folders that can belong to a setup input, in the order the runtime resolves them.
+///
+/// The selected dump root stays authoritative: when the caller passes `nup_dump/base` directly,
+/// the add-on folder beside it (`nup_dump/dlc`) is still a candidate. Install-root folders are
+/// included for a resumed or promoted install whose ingest already linked the content.
+pub fn addon_dirs_for_input(input: &GameInput, install_root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    };
+    let push_beside_base = |root: &Path, push: &mut dyn FnMut(PathBuf)| {
+        push(root.join("dlc"));
+        if root.file_name().and_then(|name| name.to_str()) == Some("base") {
+            if let Some(parent) = root.parent() {
+                push(parent.join("dlc"));
+            }
+        }
+    };
+    match input {
+        GameInput::Dump(root) => push_beside_base(root, &mut push),
+        GameInput::Exefs { exefs, romfs } => {
+            if let Some(parent) = exefs.parent() {
+                push_beside_base(parent, &mut push);
+            }
+            if let Some(parent) = romfs.parent() {
+                push_beside_base(parent, &mut push);
+            }
+        }
+        GameInput::Nup(_) => {}
+    }
+    push(install_root.join("nup_dump").join("dlc"));
+    push(install_root.join("dump").join("dlc"));
+    push(install_root.join("game").join("dlc-301"));
+    dirs
 }
 
 /// Everything the process runner needs. Rust owns the process; the engine owns the work.
@@ -572,7 +631,12 @@ impl SetupEngine for UpstreamPythonSetup {
             args.push(request.skip.join(","));
         }
         let mut env = Vec::new();
-        if let Some(aoc) = &request.aoc_dir {
+        let aoc_dir = request.aoc_dir.clone().or_else(|| {
+            addon_dirs_for_input(&request.input, &request.install_root)
+                .into_iter()
+                .find(|dir| dir.is_dir())
+        });
+        if let Some(aoc) = aoc_dir {
             env.push(("XC2_AOC_DIR".into(), aoc.to_string_lossy().into_owned()));
         }
         // The engine and every Python child it spawns must use the launcher's managed native venv,
@@ -583,6 +647,12 @@ impl SetupEngine for UpstreamPythonSetup {
                 request.python.to_string_lossy().into_owned(),
             ));
         }
+        // The managed engine runs with the launcher's venv; inherited Python path variables
+        // from a shell profile must not redirect its imports.
+        env.push(("PYTHONNOUSERSITE".into(), "1".into()));
+        env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+        env.push(("PYTHONHOME".into(), String::new()));
+        env.push(("PYTHONPATH".into(), String::new()));
         Ok(SetupInvocation {
             program: request.python.clone(),
             args,
@@ -774,6 +844,52 @@ mod tests {
             "{:?}",
             inv.args
         );
+    }
+
+    #[test]
+    fn package_invocation_discovers_the_addon_folder_for_a_base_dump() {
+        let root = TempDir::new("invocation-aoc");
+        let base = root.0.join("nup_dump/base");
+        std::fs::create_dir_all(base.join("exefs")).unwrap();
+        std::fs::create_dir_all(base.join("romfs")).unwrap();
+        let dlc = root.0.join("nup_dump/dlc");
+        std::fs::create_dir_all(dlc.join("04007EF01F8AF001/romfs")).unwrap();
+        let req = SetupRequest {
+            python: "/usr/bin/python3".into(),
+            payload_root: "/g/app".into(),
+            install_root: root.0.clone(),
+            input: GameInput::Dump(base),
+            jobs: 1,
+            dry_run: false,
+            skip: vec![],
+            aoc_dir: None,
+        };
+        let inv = UpstreamPythonSetup::package().invocation(&req).unwrap();
+        assert!(
+            inv.env
+                .iter()
+                .any(|(key, value)| key == "XC2_AOC_DIR" && value == &dlc.to_string_lossy()),
+            "{:?}",
+            inv.env
+        );
+    }
+
+    #[test]
+    fn explicit_exefs_and_romfs_under_base_still_find_the_sibling_addons() {
+        let root = TempDir::new("exefs-base-aoc");
+        let base = root.0.join("nup_dump/base");
+        std::fs::create_dir_all(base.join("exefs")).unwrap();
+        std::fs::create_dir_all(base.join("romfs")).unwrap();
+        let dlc = root.0.join("nup_dump/dlc");
+        std::fs::create_dir_all(dlc.join("04007EF01F8AF001/romfs")).unwrap();
+        let dirs = addon_dirs_for_input(
+            &GameInput::Exefs {
+                exefs: base.join("exefs"),
+                romfs: base.join("romfs"),
+            },
+            &root.0,
+        );
+        assert!(dirs.iter().any(|dir| dir == &dlc), "{dirs:?}");
     }
 
     #[test]

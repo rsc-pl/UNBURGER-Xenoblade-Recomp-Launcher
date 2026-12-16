@@ -174,8 +174,13 @@ void present_on_render_thread(Window* w, int index, bool again) {
         static const int64_t screenshot_frame = nxrt::config_get_int("screenshot", "frame", -1);
         if (screenshot_frame > 0 && n == screenshot_frame) nxrt::screenshot::request("frame trigger");
     }
+    struct FrameAbandonGuard {
+        gfx::Renderer* renderer;
+        ~FrameAbandonGuard() { renderer->abandon_frame(); }
+    };
     gfx::FrameInfo fi;
     { NXFT("present.acquire"); nxrt::HitchTimer ht(nxrt::kHpRenderAcquire); if (!rend->begin_frame(&fi)) return; }
+    FrameAbandonGuard abandon{rend};
     ft::frame();
     Frame f;
     f.cb = fi.cmd;

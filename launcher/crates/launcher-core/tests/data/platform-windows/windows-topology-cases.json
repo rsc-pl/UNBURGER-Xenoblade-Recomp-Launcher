@@ -1,0 +1,107 @@
+{
+  "schema": "p32r2.windows-topology-cases/1",
+  "description": "Launcher scheduler policy resolution on Windows. Layout presets mirror the Linux sched tests; multi-group or CPU >= 64 topologies must report unsupported for a non-default mask policy and never truncate.",
+  "cases": [
+    {
+      "name": "default_never_writes_mask",
+      "topology": "x3d_like",
+      "vendor": "AuthenticAMD",
+      "policy": "default",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "default"}
+    },
+    {
+      "name": "cache_rich_on_96m_32m_amd",
+      "topology": "x3d_like",
+      "vendor": "AuthenticAMD",
+      "policy": "cache-rich",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "mask", "hex": "fe00fe", "cpus": "1-7,17-23"}
+    },
+    {
+      "name": "standard_on_96m_32m_amd",
+      "topology": "x3d_like",
+      "vendor": "AuthenticAMD",
+      "policy": "standard",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "mask", "hex": "ff00ff00", "cpus": "8-15,24-31"}
+    },
+    {
+      "name": "cache_rich_follows_l3_size_not_order",
+      "topology": "swapped",
+      "vendor": "AuthenticAMD",
+      "policy": "cache-rich",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "mask", "hex": "ff00ff00"}
+    },
+    {
+      "name": "restricted_affinity_intersects",
+      "topology": "x3d_like",
+      "vendor": "AuthenticAMD",
+      "allowed": "1-15",
+      "policy": "cache-rich",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "mask", "hex": "fe"}
+    },
+    {
+      "name": "intel_rejects_cache_policy",
+      "topology": "x3d_like",
+      "vendor": "GenuineIntel",
+      "policy": "cache-rich",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "unsupported", "reason_contains": "not reported as AMD"}
+    },
+    {
+      "name": "single_l3_group_unsupported",
+      "topology": "single_l3",
+      "vendor": "AuthenticAMD",
+      "policy": "cache-rich",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "unsupported", "reason_contains": "one L3 cache group"}
+    },
+    {
+      "name": "symmetric_l3_unsupported",
+      "topology": "symmetric",
+      "vendor": "AuthenticAMD",
+      "policy": "cache-rich",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "unsupported", "reason_contains": "same size"}
+    },
+    {
+      "name": "multi_processor_group_unsupported",
+      "topology": "x3d_like",
+      "vendor": "AuthenticAMD",
+      "policy": "cache-rich",
+      "min_cpus": 6,
+      "windows_groups": 2,
+      "expected": {"state": "unsupported", "reason_contains": "processor group"}
+    },
+    {
+      "name": "high_cpu_above_63_unsupported",
+      "topology": "high_cpu",
+      "vendor": "AuthenticAMD",
+      "policy": "cache-rich",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "unsupported", "reason_contains": "0-63"}
+    },
+    {
+      "name": "too_few_allowed_cpus_unsupported",
+      "topology": "x3d_like",
+      "vendor": "AuthenticAMD",
+      "allowed": "0-3,8-15",
+      "policy": "cache-rich",
+      "min_cpus": 6,
+      "windows_groups": 1,
+      "expected": {"state": "unsupported", "reason_contains": "at least 6"}
+    }
+  ]
+}

@@ -16,6 +16,7 @@
 
 #include "nxrt/abi.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
 #include "test_framework.h"
 NXTEST_GROUP(kernel_busy_mutex)
@@ -86,6 +87,34 @@ NXTEST(waiter_that_outranks_the_holder_does_not_starve_it) {
     CHECK(holder_done.load());
     CHECK_EQ(f.word()->load(), (uint32_t)1);
     CHECK_EQ((int)*f.disable(), 1);
+}
+
+// A contended lock on the game's presenting thread is timed as a host lock wait, so a slow frame can
+// separate a host mutex hold from an SVC wait.
+NXTEST(presenting_thread_host_lock_wait_is_timed) {
+    nxrt::kernel::install_busy_mutex_hle();
+    Fake f;
+    f.word()->store(1);                                       // held until the main thread releases it
+    const double before = nxrt::hitch_phase_total_ms(nxrt::kHpGameHostWait);
+    std::atomic<bool> waiter_started{false}, acquired{false};
+    std::thread waiter([&] {
+        nxrt::hitch_note_game_present();
+        waiter_started = true;
+        call_lock(f);
+        acquired = true;
+    });
+    while (!waiter_started) Sleep(1);
+    Sleep(30);
+    f.word()->store(0, std::memory_order_release);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!acquired && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) Sleep(1);
+    const bool got = acquired.load();
+    if (!got) f.word()->store(0);
+    waiter.join();
+    const double elapsed = nxrt::hitch_phase_total_ms(nxrt::kHpGameHostWait) - before;
+    CHECK_MSG(got, "the waiter did not get the busy mutex within 5 s");
+    CHECK_MSG(elapsed >= 10.0, "the host lock wait was not added to the presenting thread's phase");
+    CHECK_MSG(elapsed < 2000.0, "the host lock wait was unexpectedly long");
 }
 
 // ---- WFE / YIELD of the lifted code (nx_spin_hint in recomp ctx.h; src/kernel/busy_mutex.cpp) ---------------------------

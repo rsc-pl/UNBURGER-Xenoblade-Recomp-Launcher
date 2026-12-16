@@ -8,7 +8,7 @@ use iced::widget::scrollable::{Direction as ScrollDirection, Scrollbar};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     button, checkbox, column, container, pick_list, progress_bar, radio, row, scrollable, slider,
-    space, stack, text, text_input, Column, Row,
+    space, stack, text, text_input, tooltip, Column, Row,
 };
 use iced::{Alignment, Border, Color, Element, Fill, Length, Padding, Theme};
 use launcher_core::backend::BackendId;
@@ -27,8 +27,8 @@ use crate::message::Message;
 use crate::model::{
     about_facts, action_groups, filter_supported_actions, format_size, page_actions_with_downloads,
     play_card_order, setting_def, setting_matches_query, Action, ActionGroup, LogLevelChoice,
-    PlayCard, StepState, TranslationSelection, UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME,
-    UNBURGER_VOICE_STEM,
+    PlayCard, StepState, TranslationSelection, UNBURGER_FORCE_TOOLTIP, UNBURGER_MOD_NAME,
+    UNBURGER_VOICE_NAME, UNBURGER_VOICE_STEM,
 };
 use crate::nav::Tab;
 use crate::theme::{self, GameThemeChoice, MotionChoice, StatusTone, ThemeChoice};
@@ -458,19 +458,7 @@ fn page(app: &App, size: iced::Size) -> Element<'_, Message> {
             app,
             "Graphics",
             "Edits nxrt.ini graphics keys and writes them only when you press Save.",
-            &[
-                "settings.resolution",
-                "settings.operation_mode",
-                "settings.upscaler",
-                "settings.lock_render_size",
-                "settings.fsr_dll",
-                "settings.frame_gen",
-                "settings.present_mode",
-                "settings.hwdec_backend",
-                "settings.fps",
-                "settings.vsync_cap",
-                "settings.ultrawide",
-            ],
+            crate::model::graphics_setting_ids(),
         ),
         Tab::Audio => settings_page(
             app,
@@ -919,6 +907,78 @@ fn overview_page(app: &App) -> Element<'_, Message> {
         );
     }
     page = page.push(panel(app, play_body));
+
+    // Prominent launcher-update notification. It shows the same updater state and uses the same
+    // install operation as the Updates page; it never downloads without this explicit action.
+    let update = &overview.launcher_update;
+    if update.available_version.is_some() {
+        let available = update
+            .available_version
+            .clone()
+            .unwrap_or_else(|| "newer release".into());
+        let mut notice = Column::new().spacing(tokens.spacing.sm).width(Fill);
+        notice = notice.push(
+            row![
+                badge(app, "UPDATE", true),
+                text(format!("Launcher {available} is available")).size(tokens.typography.title),
+            ]
+            .spacing(tokens.spacing.md)
+            .align_y(Alignment::Center),
+        );
+        notice = notice.push(
+            text(format!(
+                "Installed launcher {} · available {available}",
+                update.installed_version
+            ))
+            .size(tokens.typography.body)
+            .color(tokens.palette.text_muted),
+        );
+        if let Some(error) = &update.error {
+            notice = notice.push(
+                text(error.clone())
+                    .size(tokens.typography.small)
+                    .color(tokens.palette.danger),
+            );
+        }
+        let busy = app.launcher_release_running();
+        let game_running = app.restart_blockers().game_running;
+        let can_install = update.available_version.is_some()
+            && app
+                .launcher_release
+                .mutation_reason(busy, game_running)
+                .is_none();
+        let mut actions = Row::new().spacing(tokens.spacing.md);
+        actions = actions.push(
+            button(text("Release notes").size(tokens.typography.label))
+                .padding(Padding::from([tokens.spacing.sm, tokens.spacing.lg]))
+                .style(theme::secondary_button(app.tokens()))
+                .on_press(Message::LauncherReleaseShowNotes),
+        );
+        if update.managed {
+            actions = actions.push(
+                button(text("Update launcher").size(tokens.typography.label))
+                    .padding(Padding::from([tokens.spacing.sm, tokens.spacing.lg]))
+                    .style(theme::primary_button(app.tokens()))
+                    .on_press_maybe(
+                        can_install.then_some(Message::LauncherReleaseInstallAvailable),
+                    ),
+            );
+        } else {
+            actions = actions.push(
+                button(text("Download official release").size(tokens.typography.label))
+                    .padding(Padding::from([tokens.spacing.sm, tokens.spacing.lg]))
+                    .style(theme::primary_button(app.tokens()))
+                    .on_press(Message::LauncherReleaseOpenDownload),
+            );
+            notice = notice.push(
+                text("This executable is not a managed AppImage, so it cannot be replaced in place. Download the official release image to enable automatic updates.")
+                    .size(tokens.typography.small)
+                    .color(tokens.palette.warning),
+            );
+        }
+        notice = notice.push(actions);
+        page = page.push(panel(app, notice));
+    }
 
     // Readiness details: one row per check, in contract order.
     let mut checks = Column::new().spacing(tokens.spacing.sm);
@@ -3551,8 +3611,17 @@ fn setting_control<'a>(app: &'a App, id: &'a str, draft: &str) -> Element<'a, Me
             if !options.iter().any(|value| value == draft) {
                 options.insert(0, draft.to_string());
             }
-            pick_list(options, Some(draft.to_string()), move |value| {
-                Message::SettingChanged(id.to_string(), value)
+            let labels: Vec<String> = options
+                .iter()
+                .map(|value| launcher_core::config::model::option_label(def.id, value))
+                .collect();
+            let selected = launcher_core::config::model::option_label(def.id, draft);
+            let labels_for_pick = labels;
+            let options_for_choice = options;
+            let id = def.id.to_string();
+            pick_list(labels_for_pick, Some(selected), move |label: String| {
+                let value = crate::model::selected_option_value(&id, &options_for_choice, &label);
+                Message::SettingChanged(id.clone(), value)
             })
             .style(theme::pick_list_style(app.tokens()))
             .text_size(scale * 11.5)
@@ -4085,8 +4154,52 @@ fn unburger_download_card(app: &App) -> Element<'_, Message> {
         } else {
             update_button
         });
+        let force = &availability.force_update;
+        let force_button = button(text("Force update").size(scale * 12.5))
+            .padding(Padding::from([scale * 5.0, scale * 9.0]))
+            .style(theme::secondary_button(app.tokens()));
+        let force_button = if force.enabled && !app.unburger_force_confirm {
+            force_button.on_press(Message::UnburgerForceUpdate)
+        } else {
+            force_button
+        };
+        let force_tip = force
+            .reason
+            .clone()
+            .unwrap_or_else(|| UNBURGER_FORCE_TOOLTIP.to_string());
+        update_actions = update_actions.push(tooltip(
+            force_button,
+            text(force_tip).size(scale * 11.0),
+            iced::widget::tooltip::Position::Top,
+        ));
     }
     body = body.push(update_actions);
+    if app.unburger_force_confirm {
+        body = body.push(
+            text(
+                "Force update will replace the pinned or custom UNBURGER install with the latest compatible official release.",
+            )
+            .size(scale * 12.0)
+            .color(app.tokens().palette.warning),
+        );
+        body = body.push(
+            Row::new()
+                .spacing(scale * 6.0)
+                .align_y(Alignment::Center)
+                .push(
+                    button(text("Confirm force update").size(scale * 12.5))
+                        .padding(Padding::from([scale * 5.0, scale * 9.0]))
+                        .style(theme::primary_button(app.tokens()))
+                        .on_press(Message::UnburgerForceUpdateConfirm),
+                )
+                .push(
+                    button(text("Cancel").size(scale * 12.5))
+                        .padding(Padding::from([scale * 5.0, scale * 9.0]))
+                        .style(theme::secondary_button(app.tokens()))
+                        .on_press(Message::UnburgerForceUpdateCancel),
+                ),
+        );
+    }
     if let Some(session) = &app.unburger_update_session {
         let snapshot = session.snapshot();
         if snapshot.state != launcher_unburger::UnburgerRunState::Idle {
@@ -4817,9 +4930,9 @@ fn launcher_release_card(app: &App) -> Element<'_, Message> {
     ));
     body = body.push(code_line(
         app,
-        "release index",
+        "update source",
         if page.snapshot.endpoint_configured {
-            "configured"
+            "GitHub Releases or override"
         } else {
             "not configured"
         },
@@ -4854,7 +4967,7 @@ fn launcher_release_card(app: &App) -> Element<'_, Message> {
         );
     }
 
-    let controls = row![
+    let mut controls = row![
         button(text("Check launcher updates").size(scale * 12.0))
             .padding(Padding::from([scale * 5.0, scale * 9.0]))
             .on_press_maybe(can_check.then_some(Message::LauncherReleaseCheck)),
@@ -4869,6 +4982,13 @@ fn launcher_release_card(app: &App) -> Element<'_, Message> {
             .on_press_maybe(can_rollback.then_some(Message::LauncherReleaseRollback)),
     ]
     .spacing(scale * 8.0);
+    if page.manual_instructions().is_some() {
+        controls = controls.push(
+            button(text("Download official release").size(scale * 12.0))
+                .padding(Padding::from([scale * 5.0, scale * 9.0]))
+                .on_press(Message::LauncherReleaseOpenDownload),
+        );
+    }
     body = body.push(controls);
 
     let mut releases = Column::new().spacing(scale * 6.0).width(Fill);

@@ -38,6 +38,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/gauge.h"
+#include "nxrt/host_path.h"
 #include "nxrt/input_source.h"
 #include "nxrt/log.h"
 #include "nxrt/nvn.h"
@@ -205,20 +206,20 @@ std::vector<std::string> overlay_font_search_paths(const std::string& exe_dir, c
         dirs.push_back(d);
     };
     if (!exe_dir.empty()) {
-        const fs::path exe(exe_dir);
+        const fs::path exe = host::path_from_utf8(exe_dir);
         add_dir(exe / "fonts");                   // release package / Proton: fonts beside the executable
         add_dir(exe / "app" / "fonts");           // launcher payload layout: app/ moved under the install root
         add_dir(exe / "assets" / "fonts");        // a checkout run of the runtime tree
         add_dir(exe.parent_path() / "fonts");    // executable in runtime/ while the package keeps fonts/ above it
     }
     if (!work_dir.empty()) {
-        const fs::path work(work_dir);
+        const fs::path work = host::path_from_utf8(work_dir);
         add_dir(work / "fonts");
         add_dir(work / "app" / "fonts");
         add_dir(work / "assets" / "fonts");
     }
     std::vector<std::string> out;
-    for (const fs::path& d : dirs) out.push_back((d / file_name).string());
+    for (const fs::path& d : dirs) out.push_back(host::path_to_utf8(d / host::path_from_utf8(file_name)));
     return out;
 }
 
@@ -816,13 +817,21 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         // carried at <root>/app/fonts was never opened and every CJK/HUD-symbol string became '?'.
         static const char* const kBundledFont = "SourceHanSansSC-Regular.otf";
         static const char* const kBundledSymbolFont = "DejaVuSans.ttf";
+#ifdef _WIN32
+        const std::filesystem::path exe_dir = host::path_from_utf8(host::executable_dir_utf8());
+#else
         std::filesystem::path exe_dir;
         {
             char b[MAX_PATH];
             const DWORD n = GetModuleFileNameA(nullptr, b, MAX_PATH);
             if (n && n < MAX_PATH) exe_dir = std::filesystem::path(std::string(b, n)).parent_path();
         }
+#endif
         const std::filesystem::path cwd = std::filesystem::current_path(ec);
+        const std::string exe_dir_utf8 = host::path_to_utf8(exe_dir);
+        const std::string cwd_utf8 = host::path_to_utf8(cwd);
+        std::string env_font;
+        const bool have_env_font = host::getenv_utf8("NXRT_OVERLAY_FONT", &env_font) && !env_font.empty();
         std::vector<std::string> bundled;
         const auto add_unique = [](std::vector<std::string>& v, const std::string& p) {
             if (p.empty()) return;
@@ -830,19 +839,17 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
                 if (seen == p) return;
             v.push_back(p);
         };
-        if (const char* env_font = std::getenv("NXRT_OVERLAY_FONT"); env_font && *env_font) {
-            add_unique(bundled, env_font);   // explicit override for diagnostics and the hermetic font tests
-        }
-        for (const std::string& p : overlay_font_search_paths(exe_dir.string(), cwd.string(), kBundledFont))
+        if (have_env_font) add_unique(bundled, env_font);   // explicit override for diagnostics and the hermetic font tests
+        for (const std::string& p : overlay_font_search_paths(exe_dir_utf8, cwd_utf8, kBundledFont))
             add_unique(bundled, p);
         // NXRT_OVERLAY_FONT pins the primary face (diagnostics, and the hermetic Atlas test that must prove the bundled
         // face on a machine which happens to have a system CJK font). Without it the system list below decides.
-        if (const char* env_font = std::getenv("NXRT_OVERLAY_FONT"); env_font && *env_font) {
-            if (std::filesystem::exists(env_font, ec) && !ec) {
+        if (have_env_font) {
+            if (std::filesystem::exists(host::path_from_utf8(env_font), ec) && !ec) {
                 ImFontConfig fc;
                 fc.FontNo = 0;
-                if (io.Fonts->AddFontFromFileTTF(env_font, 0.0f, &fc) != nullptr) {
-                    NXLOG_I(kTag, "overlay font loaded (NXRT_OVERLAY_FONT): %s", env_font);
+                if (io.Fonts->AddFontFromFileTTF(env_font.c_str(), 0.0f, &fc) != nullptr) {
+                    NXLOG_I(kTag, "overlay font loaded (NXRT_OVERLAY_FONT): %s", env_font.c_str());
                     s.font_primary_path = env_font;
                     font_loaded = true;
                 }
@@ -870,7 +877,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         };
         for (const char* path : kCjkFonts) {
             if (font_loaded) break;
-            if (std::filesystem::exists(path, ec) && !ec) {
+            if (std::filesystem::exists(host::path_from_utf8(path), ec) && !ec) {
                 ImFontConfig fc;
                 fc.FontNo = 0;
                 if (io.Fonts->AddFontFromFileTTF(path, 0.0f, &fc) != nullptr) {
@@ -884,7 +891,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
         // No system face at all: the bundled font is the primary face.
         if (!font_loaded) {
             for (const std::string& p : bundled) {
-                if (!std::filesystem::exists(p, ec) || ec) continue;
+                if (!std::filesystem::exists(host::path_from_utf8(p), ec) || ec) continue;
                 ImFontConfig fc;
                 fc.FontNo = 0;
                 if (io.Fonts->AddFontFromFileTTF(p.c_str(), 0.0f, &fc) != nullptr) {
@@ -905,11 +912,11 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
             // The bundled symbol face sits beside the bundled CJK face (and beside an NXRT_OVERLAY_FONT override). It
             // goes first so the shipped DejaVuSans.ttf, not whichever distro symbol font happens to exist, supplies the
             // HUD marks the CJK faces lack (U+2715 MULTIPLICATION X in the confirm-button labels).
-            for (const std::string& p : overlay_font_search_paths(exe_dir.string(), cwd.string(), kBundledSymbolFont))
+            for (const std::string& p : overlay_font_search_paths(exe_dir_utf8, cwd_utf8, kBundledSymbolFont))
                 add_unique(merge_fonts, p);
-            if (const char* env_font = std::getenv("NXRT_OVERLAY_FONT"); env_font && *env_font) {
-                const std::filesystem::path env_path(env_font);
-                add_unique(merge_fonts, (env_path.parent_path() / kBundledSymbolFont).string());
+            if (have_env_font) {
+                const std::filesystem::path env_path = host::path_from_utf8(env_font);
+                add_unique(merge_fonts, host::path_to_utf8(env_path.parent_path() / kBundledSymbolFont));
             }
 #ifdef _WIN32
             static const char* const kMergeFonts[] = {
@@ -932,7 +939,7 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
 #endif
             for (const std::string& p : merge_fonts) {
                 if (p == s.font_primary_path) continue;   // already the primary face
-                if (!std::filesystem::exists(p, ec) || ec) continue;
+                if (!std::filesystem::exists(host::path_from_utf8(p), ec) || ec) continue;
                 ImFontConfig mc;
                 mc.MergeMode = true;
                 mc.FontNo = 0;
@@ -959,13 +966,13 @@ std::unique_ptr<Overlay> Overlay::create(const Context& ctx, std::string* error)
                     force_bundled ? " (forced by NXRT_OVERLAY_FONT_BUNDLED)" : "");
             if (need_bundled) {
                 const bool primary_is_bundled =
-                    std::filesystem::path(s.font_primary_path).filename().string() == kBundledFont;
+                    host::path_to_utf8(host::path_from_utf8(s.font_primary_path).filename()) == kBundledFont;
                 bool bundled_merged = primary_is_bundled;
                 for (const std::string& p : bundled) {
                     if (p == s.font_primary_path) continue;
                     // The primary face is already the bundled font: merging the same file again adds nothing.
-                    if (primary_is_bundled && std::filesystem::path(p).filename().string() == kBundledFont) continue;
-                    if (!std::filesystem::exists(p, ec) || ec) continue;
+                    if (primary_is_bundled && host::path_to_utf8(host::path_from_utf8(p).filename()) == kBundledFont) continue;
+                    if (!std::filesystem::exists(host::path_from_utf8(p), ec) || ec) continue;
                     ImFontConfig mc;
                     mc.MergeMode = true;
                     mc.FontNo = 0;

@@ -94,9 +94,15 @@ pub enum UpdateAvailability {
     Pinned {
         installed: String,
         pinned: String,
+        /// The newest compatible repository release, reported for discovery only. A pinned
+        /// installation is never replaced automatically.
+        latest: Option<String>,
     },
     LocalArchive {
         installed: String,
+        /// The newest compatible repository release, reported for discovery only. A local
+        /// archive is never replaced automatically.
+        latest: Option<String>,
     },
     /// The mod is installed but disabled. An update keeps it disabled.
     Disabled {
@@ -172,12 +178,22 @@ impl UpdateCheck {
             UpdateAvailability::NewerIncompatible {
                 installed, latest, ..
             } => format!("{installed} installed · {latest} not compatible with this dump"),
-            UpdateAvailability::Pinned { installed, pinned } => {
-                format!("{installed} installed · pinned to {pinned}")
-            }
-            UpdateAvailability::LocalArchive { installed } => {
-                format!("{installed} installed from a local archive")
-            }
+            UpdateAvailability::Pinned {
+                installed,
+                pinned,
+                latest,
+            } => match latest {
+                Some(latest) => {
+                    format!("{installed} installed · pinned to {pinned} · {latest} available")
+                }
+                None => format!("{installed} installed · pinned to {pinned}"),
+            },
+            UpdateAvailability::LocalArchive { installed, latest } => match latest {
+                Some(latest) => {
+                    format!("{installed} installed from a local archive · {latest} available")
+                }
+                None => format!("{installed} installed from a local archive"),
+            },
             UpdateAvailability::Disabled { installed, latest } => match latest {
                 Some(latest) => format!("{installed} installed (disabled) · {latest} available"),
                 None => format!("{installed} installed (disabled)"),
@@ -383,11 +399,21 @@ pub fn is_prerelease(version: &str) -> bool {
     parse_version(version).is_some_and(|key| !key.prerelease.is_empty())
 }
 
+fn installed_version_key(installed: &InstalledUpdateFacts) -> Option<&str> {
+    [installed.version.as_str(), installed.release_tag.as_str()]
+        .into_iter()
+        .find(|value| parse_version(value).is_some())
+}
+
 fn release_is_newer(release: &GithubRelease, installed: &InstalledUpdateFacts) -> bool {
-    match compare_versions(&release.tag_name, &installed.version) {
-        Some(Ordering::Greater) => true,
-        Some(_) => false,
-        // A non-numeric tag is left out instead of being treated as newer.
+    match installed_version_key(installed) {
+        Some(version) => matches!(
+            compare_versions(&release.tag_name, version),
+            Some(Ordering::Greater)
+        ),
+        // A non-numeric installed version cannot be ordered. Discovery still lists the newest
+        // compatible release for a pinned or local record; the policy keeps it from being
+        // offered automatically.
         None => false,
     }
 }
@@ -431,33 +457,9 @@ pub fn evaluate_update(
         error: error.clone(),
     };
 
-    match policy {
-        UpdatePolicy::Pinned(tag) => {
-            return latest(
-                tag.clone(),
-                UpdateAvailability::Pinned {
-                    installed: installed.version.clone(),
-                    pinned: tag.clone(),
-                },
-            );
-        }
-        UpdatePolicy::LocalArchive => {
-            return UpdateCheck {
-                repo: repo.to_string(),
-                installed: Some(installed.version.clone()),
-                latest: None,
-                availability: UpdateAvailability::LocalArchive {
-                    installed: installed.version.clone(),
-                },
-                checked_at,
-                from_cache,
-                error,
-            };
-        }
-        UpdatePolicy::LatestCompatible | UpdatePolicy::Unknown => {}
-    }
-
-    let allow_prerelease = is_prerelease(&installed.version);
+    let policy_only = matches!(policy, UpdatePolicy::Pinned(_) | UpdatePolicy::LocalArchive);
+    let comparable_version = installed_version_key(installed).is_some();
+    let allow_prerelease = installed_version_key(installed).is_some_and(is_prerelease);
     let mut candidates: Vec<&GithubRelease> = releases
         .iter()
         .filter(|release| !release.draft)
@@ -467,7 +469,13 @@ pub fn evaluate_update(
             allow_prerelease || (!release.prerelease && !is_prerelease(&release.tag_name))
         })
         .filter(|release| switch2_translation_assets(release, installed.title))
-        .filter(|release| release_is_newer(release, installed))
+        .filter(|release| {
+            if policy_only && !comparable_version {
+                true
+            } else {
+                release_is_newer(release, installed)
+            }
+        })
         .collect();
     candidates.sort_by(
         |left, right| match compare_versions(&right.tag_name, &left.tag_name) {
@@ -479,7 +487,40 @@ pub fn evaluate_update(
                 .cmp(left.published_at.as_deref().unwrap_or("")),
         },
     );
-    let Some(newest) = candidates.first() else {
+    let newest = candidates.first().map(|release| release.tag_name.clone());
+    match policy {
+        UpdatePolicy::Pinned(tag) => {
+            return UpdateCheck {
+                repo: repo.to_string(),
+                installed: Some(installed.version.clone()),
+                latest: newest.clone(),
+                availability: UpdateAvailability::Pinned {
+                    installed: installed.version.clone(),
+                    pinned: tag.clone(),
+                    latest: newest,
+                },
+                checked_at,
+                from_cache,
+                error,
+            };
+        }
+        UpdatePolicy::LocalArchive => {
+            return UpdateCheck {
+                repo: repo.to_string(),
+                installed: Some(installed.version.clone()),
+                latest: newest.clone(),
+                availability: UpdateAvailability::LocalArchive {
+                    installed: installed.version.clone(),
+                    latest: newest,
+                },
+                checked_at,
+                from_cache,
+                error,
+            };
+        }
+        UpdatePolicy::LatestCompatible | UpdatePolicy::Unknown => {}
+    }
+    let Some(tag) = newest else {
         return UpdateCheck {
             repo: repo.to_string(),
             installed: Some(installed.version.clone()),
@@ -492,7 +533,6 @@ pub fn evaluate_update(
             error,
         };
     };
-    let tag = newest.tag_name.clone();
     if !installed.enabled {
         return latest(
             tag.clone(),
@@ -526,8 +566,9 @@ pub fn newer_incompatible(
 
 /// Combine a fetched result with the cache. A failed fetch keeps a cached *available* answer but
 /// never turns a stale "up to date" answer into a successful check. `fetch` is called only when
-/// the answer needs fresh release metadata: a pinned or local installation, a missing
-/// installation, and a fresh automatic check all answer without it.
+/// the answer needs fresh release metadata: a fresh automatic cache and a missing installation
+/// answer without it. A pinned or local installation still discovers a newer compatible official
+/// release; its policy keeps that release from being offered automatically.
 pub fn check_from_fetch<F>(
     cache_path: &Path,
     repo: &str,
@@ -543,9 +584,6 @@ where
     let Some(installed) = installed else {
         return UpdateCheck::not_installed(repo);
     };
-    if matches!(policy, UpdatePolicy::Pinned(_) | UpdatePolicy::LocalArchive) {
-        return evaluate_update(repo, Some(installed), policy, &[], now, false, None);
-    }
 
     let cache = read_cache(cache_path, repo);
     if !manual {
@@ -595,6 +633,20 @@ where
                 {
                     return cached;
                 }
+            }
+            // A pinned or local installation still has a known installed state. A failed
+            // discovery keeps that answer and reports the network failure instead of claiming
+            // the installation is unknown.
+            if matches!(policy, UpdatePolicy::Pinned(_) | UpdatePolicy::LocalArchive) {
+                return evaluate_update(
+                    repo,
+                    Some(installed),
+                    policy,
+                    &[],
+                    now,
+                    false,
+                    Some(error),
+                );
             }
             UpdateCheck {
                 repo: repo.to_string(),
@@ -859,6 +911,12 @@ mod tests {
         );
         assert_eq!(compare_versions("nightly", "1.0.0"), None);
         assert!(is_prerelease("v1.0.0-rc1"));
+        // A fourth numeric field is compared in order, not treated as part of the patch.
+        assert_eq!(
+            compare_versions("0.4.0.10", "0.4.0.9"),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(compare_versions("0.4.0", "0.4.0.0"), Some(Ordering::Equal));
     }
 
     #[test]
@@ -1022,7 +1080,7 @@ mod tests {
             "v0.9.5",
             "2026-12-10T00:00:00Z",
             false,
-            &["xenoblade-2-unburger-switch2-0-9-5.zip"],
+            &["xenoblade-2-unburger-sw2-0-9.5.zip"],
         )];
         let facts = installed("v0.9.4", true);
         let pinned = evaluate_update(
@@ -1036,9 +1094,14 @@ mod tests {
         );
         assert!(matches!(
             pinned.availability,
-            UpdateAvailability::Pinned { .. }
+            UpdateAvailability::Pinned {
+                latest: Some(_),
+                ..
+            }
         ));
+        assert_eq!(pinned.latest.as_deref(), Some("v0.9.5"));
         assert!(!pinned.update_available());
+        assert!(pinned.status_line().contains("v0.9.5 available"));
 
         let local = evaluate_update(
             "repo",
@@ -1051,8 +1114,14 @@ mod tests {
         );
         assert!(matches!(
             local.availability,
-            UpdateAvailability::LocalArchive { .. }
+            UpdateAvailability::LocalArchive {
+                latest: Some(_),
+                ..
+            }
         ));
+        assert_eq!(local.latest.as_deref(), Some("v0.9.5"));
+        assert!(!local.update_available());
+        assert!(local.status_line().contains("v0.9.5 available"));
 
         let disabled = evaluate_update(
             "repo",
@@ -1071,6 +1140,41 @@ mod tests {
             }
         ));
         assert!(disabled.update_available());
+    }
+
+    #[test]
+    fn every_title_recognises_the_published_switch2_asset_names() {
+        // The live catalogs mix `Switch2` and `SW2`; both markers are Switch 2, and every
+        // resolution still refuses the corresponding Switch 1 archive.
+        let cases = [
+            (
+                UpdateTitle::Xc2,
+                "Xenoblade-2-Unburger-SW2-0-9.5.zip",
+                "Xenoblade-2-Unburger-SW1-0-9.5.zip",
+            ),
+            (
+                UpdateTitle::Xc3,
+                "Xenoblade-3-Unburger-SW2-0-6.0.zip",
+                "Xenoblade-3-Unburger-SW1-0-6.0.zip",
+            ),
+            (
+                UpdateTitle::Xc1,
+                "Xenoblade-1-DE-Unburger-SW2-0-3-0.zip",
+                "Xenoblade-1-DE-Unburger-SW1-0-3.0.zip",
+            ),
+            (
+                UpdateTitle::Xcx,
+                "Xenoblade-X-DE-Unburger-SW2-0-6.0.zip",
+                "Xenoblade-X-DE-Unburger-SW1-0-6.0.zip",
+            ),
+        ];
+        for (title, switch2, switch1) in cases {
+            assert!(title.is_switch2_translation(switch2), "{title:?} {switch2}");
+            assert!(
+                !title.is_switch2_translation(switch1),
+                "{title:?} accepted {switch1}"
+            );
+        }
     }
 
     #[test]
@@ -1155,6 +1259,62 @@ mod tests {
             manual.availability,
             UpdateAvailability::UpToDate { .. }
         ));
+    }
+
+    #[test]
+    fn manual_refresh_bypasses_a_fresh_cache_and_finds_the_published_short_name() {
+        let cache = temp("manual-short-name").join("cache.json");
+        let old = vec![release(
+            "v0.9.4",
+            "2026-12-04T00:00:00Z",
+            false,
+            &["Xenoblade-2-Unburger-Switch2-0-9-4.zip"],
+        )];
+        // The live V0.9.5 catalog names the Switch 2 archive with the short marker.
+        let newer = vec![release(
+            "V0.9.5",
+            "2026-12-14T00:12:54Z",
+            false,
+            &[
+                "Xenoblade-2-Unburger-SW1-0-9.5.zip",
+                "Xenoblade-2-Unburger-SW2-0-9.5.zip",
+                "Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-5-.zip",
+            ],
+        )];
+        write_cache(&cache, "repo", &old, 100).unwrap();
+        let calls = std::cell::Cell::new(0usize);
+
+        let automatic = check_from_fetch(
+            &cache,
+            "repo",
+            Some(&installed("V0.9.4", true)),
+            &UpdatePolicy::LatestCompatible,
+            false,
+            150,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(newer.clone())
+            },
+        );
+        assert!(automatic.from_cache);
+        assert!(!automatic.update_available());
+        assert_eq!(calls.get(), 0);
+
+        let manual = check_from_fetch(
+            &cache,
+            "repo",
+            Some(&installed("V0.9.4", true)),
+            &UpdatePolicy::LatestCompatible,
+            true,
+            150,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(newer.clone())
+            },
+        );
+        assert!(!manual.from_cache);
+        assert_eq!(manual.update_tag(), Some("V0.9.5"));
+        assert_eq!(calls.get(), 1);
     }
 
     fn write_ips(path: &Path, payload: &[u8]) {

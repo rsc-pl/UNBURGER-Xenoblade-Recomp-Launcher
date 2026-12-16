@@ -149,6 +149,10 @@ fn native_install_prepared(root: &Path) {
     ] {
         write(&root.join("build/exefs-patched").join(module), b"module");
     }
+    write(
+        &root.join("build/exefs-patched/m3_state.json"),
+        br#"{"active":true}"#,
+    );
     let lift = launcher_core::setup::native_build::native_lift(root)
         .expect("the fixture lift inputs are complete");
     let manifest = format!(

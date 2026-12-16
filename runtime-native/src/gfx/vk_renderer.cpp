@@ -13,6 +13,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/gauge.h"
 #include "nxrt/gfx.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
@@ -192,7 +193,23 @@ struct Renderer::Impl {
     uint32_t cur_slot = 0, cur_image = 0;
     uint64_t frame_number = 0;
     bool in_frame = false;
+    bool fatal = false;   // an invariant could not be restored: stop presenting instead of reusing a signalled semaphore
     FrameInfo info;
+
+    // The acquired image and its binary semaphore are not reusable when the frame will not be
+    // submitted. Rebuild the swapchain and replace the slot's acquire semaphore. The slot fence
+    // stays signalled because no queue submission consumed it.
+    void abandon_acquired(Slot& slot) {
+        in_frame = false;
+        if (headless) return;
+        if (slot.acquire) {
+            vkDestroySemaphore(vk(), slot.acquire, nullptr);
+            vk_gauge_semaphores().sub(1);
+            slot.acquire = VK_NULL_HANDLE;
+        }
+        if (!create_semaphore(&slot.acquire)) fatal = true;
+        dirty = true;
+    }
 
     std::function<void(const FrameInfo&)> overlay;
 
@@ -697,7 +714,7 @@ Renderer::~Renderer() {
 bool Renderer::begin_frame(FrameInfo* out) {
     Impl& s = *impl_;
     if (s.in_frame) end_frame();   // a forgotten end_frame must not wedge the slot
-    if (s.dev->device_lost()) {
+    if (s.fatal || s.dev->device_lost()) {
         s.st.skipped++;
         return false;
     }
@@ -725,14 +742,17 @@ bool Renderer::begin_frame(FrameInfo* out) {
     if (s.kind != extras::OutputKind::Sdr8 && extras::hdr_state().metadata_serial != s.md_serial) s.apply_hdr_metadata();   // the game declared new levels
 
     Impl::Slot& slot = s.slots[s.cur_slot];
-    for (;;) {
-        if (s.dev->device_lost()) { s.st.skipped++; return false; }
-        const VkResult fr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, 2000000000ull);
-        if (fr == VK_SUCCESS) break;
-        if (fr == VK_TIMEOUT) continue;
-        s.dev->note_device_lost(fr, "Renderer::begin_frame(vkWaitForFences)");
-        s.st.skipped++;
-        return false;
+    {
+        nxrt::HitchTimer ht_fence(nxrt::kHpRenderAcquireFence);
+        for (;;) {
+            if (s.dev->device_lost()) { s.st.skipped++; return false; }
+            const VkResult fr = vkWaitForFences(s.vk(), 1, &slot.fence, VK_TRUE, 2000000000ull);
+            if (fr == VK_SUCCESS) break;
+            if (fr == VK_TIMEOUT) continue;
+            s.dev->note_device_lost(fr, "Renderer::begin_frame(vkWaitForFences)");
+            s.st.skipped++;
+            return false;
+        }
     }
     s.read_timestamps(slot);
 
@@ -743,11 +763,14 @@ bool Renderer::begin_frame(FrameInfo* out) {
         const auto t0 = std::chrono::steady_clock::now();
         uint64_t timeouts = 0;
         VkResult r = VK_TIMEOUT;
-        for (;;) {
-            if (s.dev->device_lost()) { s.st.skipped++; return false; }
-            r = vkAcquireNextImageKHR(s.vk(), s.swapchain, 2000000000ull, slot.acquire, VK_NULL_HANDLE, &idx);
-            if (r != VK_TIMEOUT) break;
-            ++timeouts;
+        {
+            nxrt::HitchTimer ht_image(nxrt::kHpRenderAcquireImage);
+            for (;;) {
+                if (s.dev->device_lost()) { s.st.skipped++; return false; }
+                r = vkAcquireNextImageKHR(s.vk(), s.swapchain, 2000000000ull, slot.acquire, VK_NULL_HANDLE, &idx);
+                if (r != VK_TIMEOUT) break;
+                ++timeouts;
+            }
         }
         const double acq_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (timeouts > 0 || acq_ms >= 100.0) {
@@ -778,11 +801,24 @@ bool Renderer::begin_frame(FrameInfo* out) {
             return false;
         }
     }
-    vkResetFences(s.vk(), 1, &slot.fence);
-    vkResetCommandPool(s.vk(), slot.pool, 0);
+    // The fence is reset immediately before the prepared submission in end_frame, never here:
+    // a frame that is acquired and then abandoned must not leave an unsignalled fence behind.
+    VkResult reset_pool = vkResetCommandPool(s.vk(), slot.pool, 0);
+    if (reset_pool != VK_SUCCESS) {
+        s.dev->note_device_lost(reset_pool, "Renderer::begin_frame(vkResetCommandPool)");
+        s.abandon_acquired(slot);
+        s.st.skipped++;
+        return false;
+    }
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(slot.cmd, &bi);
+    const VkResult begin_cmd = vkBeginCommandBuffer(slot.cmd, &bi);
+    if (begin_cmd != VK_SUCCESS) {
+        s.dev->note_device_lost(begin_cmd, "Renderer::begin_frame(vkBeginCommandBuffer)");
+        s.abandon_acquired(slot);
+        s.st.skipped++;
+        return false;
+    }
     if (slot.queries) {
         vkCmdResetQueryPool(slot.cmd, slot.queries, 0, 2);
         vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.queries, 0);
@@ -801,7 +837,22 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     Impl& s = *impl_;
     if (!s.in_frame) return;
     s.in_frame = false;
+    if (prefix) prefix->submitted = false;
     Impl::Slot& slot = s.slots[s.cur_slot];
+    // Until the queue accepts the submission, the acquired image and its binary semaphore are
+    // still this frame's responsibility. A normal failed submit, a throw in the overlay hook and
+    // an early return all release them through the same path.
+    bool consumed = false;
+    struct AcquiredGuard {
+        Impl& s;
+        Impl::Slot& slot;
+        const bool* consumed;
+        bool armed;
+        AcquiredGuard(Impl& si, Impl::Slot& sl, const bool* c) : s(si), slot(sl), consumed(c), armed(!si.headless) {}
+        ~AcquiredGuard() {
+            if (armed && !*consumed && !s.dev->device_lost()) s.abandon_acquired(slot);
+        }
+    } acquired(s, slot, &consumed);
     Impl::Target& t = s.targets[s.cur_image];
     if (s.overlay) {
         barrier(slot.cmd, t.image, kColorAtt, kColorAtt);
@@ -850,7 +901,8 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         slot.ts_pending = true;
     }
     s.dev->cmd_checkpoint(slot.cmd, "present_end");
-    vkEndCommandBuffer(slot.cmd);
+    const VkResult end_r = vkEndCommandBuffer(slot.cmd);
+    if (end_r != VK_SUCCESS) s.dev->note_device_lost(end_r, "Renderer::end_frame(vkEndCommandBuffer)");
 
     VkSemaphoreSubmitInfo waits[3] = {};
     uint32_t nwaits = 0;
@@ -934,18 +986,33 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     }
     VkResult submit_r = VK_ERROR_DEVICE_LOST;
     {
-        bool skip_submit = s.dev->device_lost();
+        bool skip_submit = s.dev->device_lost() || end_r != VK_SUCCESS;
+        if (end_r != VK_SUCCESS) submit_r = end_r;
+        if (!skip_submit && prefix && prefix->fail_submit) {
+            // The injected failure happens before the fence is reset and before the queue sees
+            // the work, so it can never rewrite an accepted result.
+            submit_r = static_cast<VkResult>(prefix->fail_submit);
+            skip_submit = true;
+        }
         if (!skip_submit && prefix && prefix->wait) {
             uint64_t tv = 0;
             const VkResult tr = vkGetSemaphoreCounterValue(s.vk(), prefix->wait, &tv);
             if (tr == VK_ERROR_DEVICE_LOST || (tr == VK_SUCCESS && tv == UINT64_MAX && prefix->wait_value < UINT64_MAX - 1024)) {
                 s.dev->note_device_lost(VK_ERROR_DEVICE_LOST, "Renderer::end_frame(timeline check)");
                 skip_submit = true;
+                submit_r = VK_ERROR_DEVICE_LOST;
             }
         }
         if (!skip_submit) {
             std::lock_guard<std::mutex> lk(s.dev->queue_mutex());
-            submit_r = vkQueueSubmit2(s.dev->queue(), 1, &si, slot.fence);
+            // Reset the fence only now: everything the frame needs is prepared and the submit
+            // is the very next operation.
+            const VkResult reset_fence = vkResetFences(s.vk(), 1, &slot.fence);
+            if (reset_fence != VK_SUCCESS) {
+                submit_r = reset_fence;
+            } else {
+                submit_r = vkQueueSubmit2(s.dev->queue(), 1, &si, slot.fence);
+            }
         }
         if (submit_r != VK_SUCCESS) {
             s.dev->note_device_lost(submit_r, "Renderer::end_frame(vkQueueSubmit2)");
@@ -957,6 +1024,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         }
         else if (probe_value) s.probe_published.store(probe_value);
         if (prefix) prefix->submitted = submit_r == VK_SUCCESS;
+        consumed = submit_r == VK_SUCCESS;
         if (submit_r == VK_SUCCESS && !s.headless) {
             VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             pi.waitSemaphoreCount = 1;
@@ -978,6 +1046,10 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
             } else if (pr != VK_SUCCESS) {
                 s.dev->note_device_lost(pr, "Renderer::end_frame(vkQueuePresentKHR)");
                 NXLOG_E(kTag, "vkQueuePresentKHR failed (%d)", static_cast<int>(pr));
+                // The image's presentation state is unknown. The GPU work is retained (the queue
+                // accepted it); rebuild the swapchain before the next acquire instead of reusing
+                // an image whose ownership the driver may not have returned.
+                if (!s.dev->device_lost()) s.dirty = true;
             }
         }
     }
@@ -1060,6 +1132,13 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
         s.cap_w = s.cap_h = nullptr;
         s.st.screenshots++;
     }
+}
+
+void Renderer::abandon_frame() {
+    Impl& s = *impl_;
+    if (!s.in_frame) return;
+    Impl::Slot& slot = s.slots[s.cur_slot];
+    s.abandon_acquired(slot);
 }
 
 void Renderer::set_overlay_hook(std::function<void(const FrameInfo&)> hook) { impl_->overlay = std::move(hook); }

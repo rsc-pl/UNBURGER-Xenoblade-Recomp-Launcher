@@ -9,8 +9,9 @@
 //!
 //! * only a managed `.AppImage` is replaced; a development binary, an extracted image and an
 //!   unmanaged file return instructions instead of writing anything;
-//! * the release index is never invented. Without `XC2_LAUNCHER_RELEASE_INDEX` the client reports
-//!   that no endpoint is configured;
+//! * release discovery reads the official GitHub Releases API by default. A local JSON file or an
+//!   HTTPS index URL selected with `XC2_LAUNCHER_RELEASE_INDEX` remains an explicit development
+//!   override; a release without a valid SHA-256 digest is never offered for installation;
 //! * the download is verified against the release's SHA-256 before any file next to the executable
 //!   is touched, and the candidate image is verified as an AppImage that contains the launcher;
 //! * the previous image is copied aside before the atomic rename and kept for one-click rollback;
@@ -248,6 +249,10 @@ pub struct LauncherRelease {
     pub published_at: Option<String>,
     #[serde(default)]
     pub notes: String,
+    /// Release page for release notes and, on an unmanaged build, the official download entry
+    /// point. `None` for an index that does not supply one.
+    #[serde(default)]
+    pub page_url: Option<String>,
     pub appimage: LauncherAsset,
 }
 
@@ -265,6 +270,17 @@ impl LauncherRelease {
                 "version {:?} is not numeric",
                 self.version
             )));
+        }
+        if let Some(url) = &self.page_url {
+            if !url.starts_with("https://")
+                || url
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control())
+            {
+                return Err(LauncherReleaseError::InvalidMetadata(format!(
+                    "release page {url:?} is not a usable HTTPS address"
+                )));
+            }
         }
         self.appimage.validate()
     }
@@ -313,26 +329,37 @@ impl ReleaseIndex {
     }
 }
 
-/// Where the release index is read from. The default is unconfigured: no update endpoint is
-/// available and the page shows that state.
+/// Where release metadata is read from. The production default is the official GitHub Releases
+/// API; a local JSON file or an HTTPS index is an explicit development override.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReleaseSourceConfig {
-    Unconfigured,
+    /// Production discovery through the repository's public GitHub Releases API.
+    GitHub,
+    /// Explicit local index used for offline development and tests.
     File(PathBuf),
+    /// Explicit HTTPS index.
     Https(String),
+    /// No source. Kept for a deliberately disabled updater and for tests.
+    Unconfigured,
 }
 
 impl ReleaseSourceConfig {
     pub fn from_env() -> Self {
-        match std::env::var_os(RELEASE_INDEX_ENV) {
-            None => Self::Unconfigured,
-            Some(value) if value.is_empty() => Self::Unconfigured,
+        Self::from_value(std::env::var_os(RELEASE_INDEX_ENV))
+    }
+
+    /// Pure mapping used by [`Self::from_env`] and by tests. An absent or empty override selects
+    /// the official API; an insecure HTTP override is ignored in favour of that default.
+    pub fn from_value(value: Option<std::ffi::OsString>) -> Self {
+        match value {
+            None => Self::GitHub,
+            Some(value) if value.is_empty() => Self::GitHub,
             Some(value) => {
                 let text = value.to_string_lossy().into_owned();
                 if text.starts_with("https://") {
                     Self::Https(text)
                 } else if text.starts_with("http://") {
-                    Self::Unconfigured
+                    Self::GitHub
                 } else {
                     Self::File(PathBuf::from(value))
                 }
@@ -405,6 +432,7 @@ impl ReleaseSource for HttpReleaseSource {
 
 pub fn source_from_config(config: &ReleaseSourceConfig) -> Box<dyn ReleaseSource> {
     match config {
+        ReleaseSourceConfig::GitHub => Box::new(crate::updates::github::GitHubReleaseSource::new()),
         ReleaseSourceConfig::Unconfigured => Box::new(UnconfiguredReleaseSource),
         ReleaseSourceConfig::File(path) => Box::new(FileReleaseSource::new(path.clone())),
         ReleaseSourceConfig::Https(url) => Box::new(HttpReleaseSource::new(url.clone())),
@@ -416,7 +444,7 @@ struct UnconfiguredReleaseSource;
 impl ReleaseSource for UnconfiguredReleaseSource {
     fn index(&self) -> Result<ReleaseIndex, LauncherReleaseError> {
         Err(LauncherReleaseError::NotConfigured(format!(
-            "no release index is configured; set {RELEASE_INDEX_ENV} to an HTTPS index URL or a local JSON file"
+            "no launcher update source is configured; set {RELEASE_INDEX_ENV} to an HTTPS index URL or a local JSON file"
         )))
     }
 }
@@ -1248,8 +1276,9 @@ pub struct LauncherReleaseSnapshot {
 }
 
 impl LauncherReleaseSnapshot {
+    /// Initial state that does not read the state file or hash the running image. The first check
+    /// fills in the recorded installed version, so constructing a session stays cheap at startup.
     pub fn new(installer: &LauncherInstaller, configured: bool) -> Self {
-        let state = installer.load_state().unwrap_or_default();
         Self {
             running: false,
             state: LauncherReleaseRunState::Idle,
@@ -1257,13 +1286,13 @@ impl LauncherReleaseSnapshot {
                 "No launcher update check has run in this session.".into()
             } else {
                 format!(
-                    "No launcher release index is configured. Set {RELEASE_INDEX_ENV} to an HTTPS \
+                    "No launcher update source is configured. Set {RELEASE_INDEX_ENV} to an HTTPS \
                      index or a local JSON file."
                 )
             },
             downloaded: 0,
             total: None,
-            installed_version: state.installed_version(),
+            installed_version: LAUNCHER_VERSION.to_string(),
             mode: installer.paths().mode(),
             releases: Vec::new(),
             selected_version: None,
@@ -1466,7 +1495,7 @@ impl LauncherReleaseSession {
                 Task::Rollback => LauncherReleaseRunState::Installing,
             };
             snapshot.message = match &task {
-                Task::Check => "Checking the launcher release index".into(),
+                Task::Check => "Checking the launcher release source".into(),
                 Task::Install(release) => {
                     format!("Downloading launcher {}", release.version)
                 }
@@ -1648,6 +1677,7 @@ mod tests {
             channel: Some("stable".into()),
             published_at: Some("2026-12-11T00:00:00Z".into()),
             notes: format!("Launcher {version} notes."),
+            page_url: Some(format!("https://example.invalid/releases/v{version}")),
             appimage: LauncherAsset {
                 name: format!("Xenoblade-Recomp-Launcher-{version}-x86_64.AppImage"),
                 url: format!("https://example.invalid/launcher-{version}.AppImage"),
@@ -1803,6 +1833,34 @@ mod tests {
     }
 
     #[test]
+    fn the_default_source_is_the_official_github_api() {
+        assert_eq!(
+            ReleaseSourceConfig::from_value(None),
+            ReleaseSourceConfig::GitHub
+        );
+        assert_eq!(
+            ReleaseSourceConfig::from_value(Some(std::ffi::OsString::new())),
+            ReleaseSourceConfig::GitHub
+        );
+        assert_eq!(
+            ReleaseSourceConfig::from_value(Some("http://example.invalid".into())),
+            ReleaseSourceConfig::GitHub
+        );
+        assert_eq!(
+            ReleaseSourceConfig::from_value(Some("https://example.invalid/index.json".into())),
+            ReleaseSourceConfig::Https("https://example.invalid/index.json".into())
+        );
+        assert_eq!(
+            ReleaseSourceConfig::from_value(Some("/tmp/index.json".into())),
+            ReleaseSourceConfig::File(PathBuf::from("/tmp/index.json"))
+        );
+        assert!(ReleaseSourceConfig::GitHub.is_configured());
+        let source = source_from_config(&ReleaseSourceConfig::GitHub);
+        // The default source is constructible without touching the network.
+        let _ = source;
+    }
+
+    #[test]
     fn a_file_index_is_loaded_and_validated() {
         let dir = TempDir::new("index");
         let body = image("0.3.7");
@@ -1866,6 +1924,13 @@ mod tests {
         bad_hash.appimage.sha256 = "abc".into();
         assert!(bad_hash.validate().is_err());
 
+        let mut bad_page = release("0.3.7", &body);
+        bad_page.page_url = Some("http://example.invalid/releases/v0.3.7".into());
+        assert!(matches!(
+            bad_page.validate(),
+            Err(LauncherReleaseError::InvalidMetadata(_))
+        ));
+
         let mut bad_name = release("0.3.7", &body);
         bad_name.appimage.name = "../escape.AppImage".into();
         assert!(bad_name.validate().is_err());
@@ -1879,6 +1944,23 @@ mod tests {
             ..ReleaseIndex::default()
         };
         assert!(unsupported.validate().is_err());
+    }
+
+    #[test]
+    fn a_missing_digest_blocks_installation_before_a_download_starts() {
+        let fixture = Fixture::new("missing-digest", &image("old"));
+        let body = image("new");
+        let mut candidate = release("0.4.0.3", &body);
+        candidate.appimage.sha256.clear();
+        let result = fixture
+            .installer(body)
+            .install(&candidate, granted(), &mut |_| DownloadControl::Continue);
+        assert!(matches!(
+            result,
+            Err(LauncherReleaseError::InvalidMetadata(_))
+        ));
+        assert_eq!(fixture.read(), image("old"));
+        assert!(!fixture.paths.downloads().exists());
     }
 
     #[test]

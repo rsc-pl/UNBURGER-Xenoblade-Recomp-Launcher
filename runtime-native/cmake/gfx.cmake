@@ -48,15 +48,17 @@ file(GLOB_RECURSE NXRT_GFX_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_gpu_stub[.]cpp$")   # unit-test stand-in of the GPU boundary (scripts/nvn_unit.ps1)
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_a2b_off[.]cpp$")    # the transcoder's stand-in (NXRT_ASTC2BC7=OFF above)
 add_library(nxrt_gfx STATIC ${NXRT_GFX_SOURCES})
-# The About page of the F1 menu shows the commit this build was made from (read when CMake configures; absent without git).
-find_package(Git QUIET)
-if(GIT_FOUND)
-    execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=10 HEAD
-        OUTPUT_VARIABLE NXRT_BUILD_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET RESULT_VARIABLE _nxrt_git_rc)
-    if(_nxrt_git_rc EQUAL 0 AND NXRT_BUILD_COMMIT)
-        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/play/play_ui_about.cpp" PROPERTIES COMPILE_DEFINITIONS "NXRT_BUILD_COMMIT=\"${NXRT_BUILD_COMMIT}\"")
-    endif()
+# The About page of the F1 menu shows the runtime identity this build was made from. The packager
+# or CI supplies it explicitly with -DNXRT_BUILD_COMMIT=<identity>; configuration itself never
+# queries a version-control system. An empty value reports "unknown".
+set(NXRT_BUILD_COMMIT "" CACHE STRING "Runtime identity shown on the About page (empty: unknown)")
+if(NXRT_BUILD_COMMIT)
+    set(_nxrt_build_commit "${NXRT_BUILD_COMMIT}")
+else()
+    set(_nxrt_build_commit "unknown")
 endif()
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/play/play_ui_about.cpp"
+    PROPERTIES COMPILE_DEFINITIONS "NXRT_BUILD_COMMIT=\"${_nxrt_build_commit}\"")
 target_include_directories(nxrt_gfx PUBLIC include src/gfx/nvn/third_party PRIVATE src/gfx src/gfx/nvn)
 target_link_libraries(nxrt_gfx PUBLIC nxrt nxrt_volk nxrt_vma nxrt_imgui nxrt_tiling nxrt_astc2bc7 nxrt_zstd SDL3::SDL3-static)
 if(UNIX AND NOT APPLE)
@@ -100,27 +102,64 @@ if(NXRT_BUILD_TESTS)
     if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/games/mpr")   # the prompt icon test reads Metroid's paks through games/mpr's pak reader
         list(FILTER NXRT_GFX_TEST_SOURCES EXCLUDE REGEX "test_prompts[.]cpp$")
     endif()
- # The tests of the registered test game's own code (games/<id>/tests) run in the same executable.
-    if(NXRT_TEST_GAME)
-        file(GLOB NXRT_GAME_TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/games/${NXRT_TEST_GAME}/tests/*.cpp")
-        list(APPEND NXRT_GFX_TEST_SOURCES ${NXRT_GAME_TEST_SOURCES})
-    endif()
-    add_executable(nxrt_gfx_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_main.cpp" ${NXRT_GFX_TEST_SOURCES})
-    target_include_directories(nxrt_gfx_tests PRIVATE tests src/gfx src/gfx/nvn)
-    target_link_libraries(nxrt_gfx_tests PRIVATE nxrt_gfx)
-    target_compile_definitions(nxrt_gfx_tests PRIVATE NXRT_GFX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/gfx")
+
+    # Title-specific test sources link their own game module and are compiled only into that title's executable.
+    # Keeping them out of the shared objects is what lets an XB1, XB2 or XB3 executable link without the XBX module.
+    set(NXRT_GFX_TITLE_TEST_FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_play_xc1_defaults.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_play_xc2_defaults.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_play_xc3_defaults.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_play_xcx_defaults.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_xcx_platform_contracts.cpp")
+    set(NXRT_GFX_SHARED_TEST_SOURCES ${NXRT_GFX_TEST_SOURCES})
+    list(REMOVE_ITEM NXRT_GFX_SHARED_TEST_SOURCES ${NXRT_GFX_TITLE_TEST_FILES})
+
+    # One set of shared test objects, linked into the base executable and into each title executable. The test
+    # main is compiled per executable because NXRT_TEST_GAME_REGISTER differs between them.
+    add_library(nxrt_gfx_test_objects OBJECT ${NXRT_GFX_SHARED_TEST_SOURCES})
+    target_include_directories(nxrt_gfx_test_objects PRIVATE tests src/gfx src/gfx/nvn)
+    target_link_libraries(nxrt_gfx_test_objects PRIVATE nxrt_gfx)
+    target_compile_definitions(nxrt_gfx_test_objects PRIVATE NXRT_GFX_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/gfx")
     if(NOT MSVC)
         # the tests drive the real GPU path; the Windows build maps a private 8 MiB stack and a symbol map
-        target_compile_options(nxrt_gfx_tests PRIVATE -fno-pie)
-        target_link_options(nxrt_gfx_tests PRIVATE -no-pie)
+        target_compile_options(nxrt_gfx_test_objects PRIVATE -fno-pie)
     endif()
+
     # The BC7 reference decoder of bc7enc_rdo (public domain; the same file the setup tool checks its texture cache with): the ASTC texture scene
     # works out its expected picture from the current encoder instead of a stored image (tests/gfx/test_nvn_scene_texture.cpp).
     set(NXRT_BC7_REF_DIR "${NXRT_TOOLS_DIR}/textures/third_party/bc7enc_rdo")
     if(EXISTS "${NXRT_BC7_REF_DIR}/bc7decomp_ref.cpp")
-        target_sources(nxrt_gfx_tests PRIVATE "${NXRT_BC7_REF_DIR}/bc7decomp_ref.cpp")
-        target_include_directories(nxrt_gfx_tests PRIVATE "${NXRT_BC7_REF_DIR}")
-        target_compile_definitions(nxrt_gfx_tests PRIVATE NXRT_HAVE_BC7_REF=1)
+        target_sources(nxrt_gfx_test_objects PRIVATE "${NXRT_BC7_REF_DIR}/bc7decomp_ref.cpp")
+        target_include_directories(nxrt_gfx_test_objects PRIVATE "${NXRT_BC7_REF_DIR}")
+        target_compile_definitions(nxrt_gfx_test_objects PRIVATE NXRT_HAVE_BC7_REF=1)
+    endif()
+
+    # The CTest entries of one executable: one per NXTEST_GROUP of the test sources given after the target name.
+    function(nxrt_gfx_register_group_tests target)
+        set(groups "")
+        foreach(src ${ARGN})
+            file(STRINGS "${src}" lines REGEX "^NXTEST_GROUP[(]")
+            foreach(l ${lines})
+                string(REGEX REPLACE "^NXTEST_GROUP[(]([a-z0-9_]+)[)].*$" "\\1" g "${l}")
+                list(APPEND groups ${g})
+            endforeach()
+        endforeach()
+        list(REMOVE_DUPLICATES groups)
+        foreach(g ${groups})
+            add_test(NAME ${g} COMMAND ${target} ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(${g} PROPERTIES TIMEOUT 300 ENVIRONMENT "NXRT_GFX_HIDDEN=1")
+        endforeach()
+        set(NXRT_GFX_REGISTERED_GROUPS ${groups} PARENT_SCOPE)
+    endfunction()
+
+    # The base executable: the shared tests under the canonical XCX registration (linked by the post-module block in
+    # CMakeLists.txt); the title-specific test sources live in the per-title executables.
+    add_executable(nxrt_gfx_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_main.cpp" $<TARGET_OBJECTS:nxrt_gfx_test_objects>)
+    target_include_directories(nxrt_gfx_tests PRIVATE tests src/gfx src/gfx/nvn)
+    target_link_libraries(nxrt_gfx_tests PRIVATE nxrt_gfx)
+    if(NOT MSVC)
+        target_compile_options(nxrt_gfx_tests PRIVATE -fno-pie)
+        target_link_options(nxrt_gfx_tests PRIVATE -no-pie)
     endif()
     if(MSVC)
         target_link_options(nxrt_gfx_tests PRIVATE /MAP /STACK:8388608 /DEBUG)
@@ -129,19 +168,53 @@ if(NXRT_BUILD_TESTS)
         add_custom_command(TARGET nxrt_gfx_tests POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:nxrt_gfx_tests>")
     endforeach()
 
-    set(NXRT_GFX_GROUPS "")
-    foreach(src ${NXRT_GFX_TEST_SOURCES})
-        file(STRINGS "${src}" lines REGEX "^NXTEST_GROUP[(]")
-        foreach(l ${lines})
-            string(REGEX REPLACE "^NXTEST_GROUP[(]([a-z0-9_]+)[)].*$" "\\1" g "${l}")
-            list(APPEND NXRT_GFX_GROUPS ${g})
+    nxrt_gfx_register_group_tests(nxrt_gfx_tests ${NXRT_GFX_SHARED_TEST_SOURCES})
+    set(NXRT_GFX_GROUPS ${NXRT_GFX_REGISTERED_GROUPS})
+
+    # One executable per shipped title, linked with that title's own module and registering it. The shared tests
+    # run in each (the play_config/play_engine groups are also registered under the title suffix), and the title's
+    # own test sources run only here. Defined as a function because the game module targets are created after this
+    # file is included; CMakeLists.txt calls it once the modules exist.
+    function(nxrt_gfx_add_title_tests _id _lib _reg)
+        if(NOT TARGET ${_lib} OR NOT TARGET nxrt_gfx_test_objects)
+            return()
+        endif()
+        set(_extra "")
+        if(_id STREQUAL "xc1de")
+            list(APPEND _extra "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_play_xc1_defaults.cpp")
+        elseif(_id STREQUAL "xc2ns2")
+            list(APPEND _extra "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_play_xc2_defaults.cpp")
+        elseif(_id STREQUAL "xc3ns2")
+            list(APPEND _extra "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_play_xc3_defaults.cpp")
+        elseif(_id STREQUAL "xcxns2")
+            list(APPEND _extra "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_play_xcx_defaults.cpp"
+                              "${CMAKE_CURRENT_SOURCE_DIR}/tests/gfx/test_xcx_platform_contracts.cpp")
+        endif()
+        file(GLOB _game_tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/games/${_id}/tests/*.cpp")
+        add_executable(nxrt_gfx_tests_${_id} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_main.cpp"
+                                             $<TARGET_OBJECTS:nxrt_gfx_test_objects> ${_extra} ${_game_tests})
+        target_include_directories(nxrt_gfx_tests_${_id} PRIVATE tests src/gfx src/gfx/nvn)
+        target_link_libraries(nxrt_gfx_tests_${_id} PRIVATE nxrt_gfx ${_lib})
+        target_compile_definitions(nxrt_gfx_tests_${_id} PRIVATE NXRT_TEST_GAME_REGISTER=${_reg})
+        if(NOT MSVC)
+            target_compile_options(nxrt_gfx_tests_${_id} PRIVATE -fno-pie)
+            target_link_options(nxrt_gfx_tests_${_id} PRIVATE -no-pie)
+        endif()
+        if(MSVC)
+            target_link_options(nxrt_gfx_tests_${_id} PRIVATE /MAP /STACK:8388608 /DEBUG)
+        endif()
+        foreach(dll ${NXRT_A2B_DLLS})
+            add_custom_command(TARGET nxrt_gfx_tests_${_id} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${dll}" "$<TARGET_FILE_DIR:nxrt_gfx_tests_${_id}>")
         endforeach()
-    endforeach()
-    list(REMOVE_DUPLICATES NXRT_GFX_GROUPS)
-    foreach(g ${NXRT_GFX_GROUPS})
-        add_test(NAME ${g} COMMAND nxrt_gfx_tests ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
-        set_tests_properties(${g} PROPERTIES TIMEOUT 300 ENVIRONMENT "NXRT_GFX_HIDDEN=1")
-    endforeach()
+
+        nxrt_gfx_register_group_tests(nxrt_gfx_tests_${_id} ${_extra} ${_game_tests})
+        # The shared play groups under the title's registration: the base table must work for every title.
+        foreach(g play_config play_engine)
+            add_test(NAME ${g}_${_id} COMMAND nxrt_gfx_tests_${_id} ${g} WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(${g}_${_id} PROPERTIES TIMEOUT 300 ENVIRONMENT "NXRT_GFX_HIDDEN=1")
+        endforeach()
+    endfunction()
+
     # Timing oracles must not share the machine with another test of this suite.
     foreach(g gfx_limiter gfx_pacing)
         if(TEST ${g})
@@ -151,11 +224,16 @@ if(NXRT_BUILD_TESTS)
     if(TEST gfx_pacing)
         set_tests_properties(gfx_pacing PROPERTIES TIMEOUT 900)   # up to four attempts per case on a busy GPU
     endif()
-    message(STATUS "nxrt gfx test groups: ${NXRT_GFX_GROUPS}")
+    message(STATUS "nxrt gfx base test groups (each title executable adds its own): ${NXRT_GFX_GROUPS}")
 endif()
 
-# The pre-game launcher (apps/launcher) is plain Win32; on Linux it is not built (the Rust/GTK setup
-# engine owns the launcher, and the Win32 UI code does not belong in the native shell).
-if(WIN32)
-    include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+# The pre-game launcher (apps/launcher) is plain Win32 and is not part of the product launcher. On Linux
+# it is not built; on Windows it is built only when its sources exist and this option is on.
+option(NXRT_BUILD_WIN32_LAUNCHER "Build the legacy Win32 pre-game launcher from apps/launcher" OFF)
+if(WIN32 AND NXRT_BUILD_WIN32_LAUNCHER)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/apps/launcher/main.cpp")
+        include(${CMAKE_CURRENT_LIST_DIR}/launcher.cmake)
+    else()
+        message(FATAL_ERROR "NXRT_BUILD_WIN32_LAUNCHER is ON but apps/launcher/main.cpp is absent")
+    endif()
 endif()

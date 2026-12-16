@@ -53,7 +53,8 @@ std::atomic<uint64_t> g_unknown_total{0};
 std::atomic<int64_t> g_log_limit{-1};
 
 // [diag] wait_sites (env NXRT_DIAG_WAIT_SITES=1): every svc that takes 20 us or more is counted against its thread, its number and the first two
-// return addresses in main (frame-pointer walk); the 12 sites with the most time are logged every 10 s (time since the previous dump).
+// return addresses in main (frame-pointer walk); the eight sites with the most time, then up to eight of the guest main thread's largest,
+// are logged every 10 s (time since the previous dump).
 struct WaitSite { uint64_t n = 0, ns = 0, req_ns = 0; };
 std::mutex g_ws_lock;
 std::map<std::tuple<std::string, uint32_t, uint64_t, uint64_t>, WaitSite> g_ws;
@@ -62,22 +63,35 @@ bool wait_sites_on() {
     static const bool on = config_get_bool("diag", "wait_sites", false);
     return on;
 }
-void wait_site_record(::Ctx* c, uint32_t number, uint64_t req, uint64_t t0, uint64_t t1) {
+// First two return addresses in the main module from a bounded frame-pointer walk with a 256 KiB stack-range guard.
+// Shared by [diag] wait_sites and the hitch line's slow-call attribution; both call it only on a slow path.
+void capture_main_site(uint64_t lr, uint64_t fp, uint64_t sp, uint64_t site[2]) {
     static Module* main_mod = module_by_name("main");
-    uint64_t site[2] = {0, 0};
+    site[0] = site[1] = 0;
     int k = 0;
-    if (main_mod && main_mod->contains(c->x[30])) site[k++] = c->x[30];
-    uint64_t fp = c->x[29];
-    const uint64_t sp = c->x[31];
+    if (main_mod && main_mod->contains(lr)) site[k++] = lr;
     for (int depth = 0; depth < 12 && k < 2 && fp && (fp & 7) == 0; ++depth) {
         if (fp < sp || fp - sp > (256u << 10)) break;     // frames live just above sp on the thread's own stack: no VirtualQuery per step
-        uint64_t next, lr;
+        uint64_t next, lr2;
         std::memcpy(&next, reinterpret_cast<const void*>(fp), 8);
-        std::memcpy(&lr, reinterpret_cast<const void*>(fp + 8), 8);
-        if (main_mod && main_mod->contains(lr) && (k == 0 || site[k - 1] != lr)) site[k++] = lr;
+        std::memcpy(&lr2, reinterpret_cast<const void*>(fp + 8), 8);
+        if (main_mod && main_mod->contains(lr2) && (k == 0 || site[k - 1] != lr2)) site[k++] = lr2;
         if (next <= fp) break;
         fp = next;
     }
+}
+int64_t svc_wait_req_ns(uint32_t number, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3) {
+    switch (number) {
+        case 0x0B: return static_cast<int64_t>(x0);      // SleepThread(ns)
+        case 0x18:                                       // WaitSynchronization(handles, count, timeout)
+        case 0x1C:                                       // WaitProcessWideKeyAtomic(mutex, key, tag, timeout)
+        case 0x34: return static_cast<int64_t>(x3);      // WaitForAddress(address, value, mask, timeout)
+        default: return 0;
+    }
+}
+void wait_site_record(::Ctx* c, uint32_t number, uint64_t req, uint64_t t0, uint64_t t1) {
+    uint64_t site[2] = {0, 0};
+    capture_main_site(c->x[30], c->x[29], c->x[31], site);
     const kernel::KThread* th = kernel::current_thread();
     std::lock_guard<std::mutex> lk(g_ws_lock);
     WaitSite& w = g_ws[{th ? th->name : std::string("?"), number, site[0], site[1]}];
@@ -174,17 +188,142 @@ static void report_unknown(::Ctx* c, uint32_t number, uint64_t pc) {
 namespace {
 std::atomic<void (*)()> g_busy_hook{nullptr};
 
+std::string handle_desc(uint32_t h) {
+    auto o = kernel::handle_get(h);
+    if (!o) return "unknown";
+    switch (o->type()) {
+        case kernel::ObjType::Thread:
+            if (auto t = std::dynamic_pointer_cast<kernel::KThread>(o)) return "thread " + t->name;
+            return "thread";
+        case kernel::ObjType::Event: return "event";
+        case kernel::ObjType::Session: return "session";
+        case kernel::ObjType::SharedMemory:
+            if (auto m = std::dynamic_pointer_cast<kernel::KSharedMemory>(o); m && !m->name.empty()) return "shared memory " + m->name;
+            return "shared memory";
+        case kernel::ObjType::TransferMemory: return "transfer memory";
+        case kernel::ObjType::Process: return "process";
+        case kernel::ObjType::Port: return "port";
+        default: return "object";
+    }
+}
+bool read_guest_u32(uint64_t addr, uint32_t& value) {
+    if (!addr || (addr & 3) || !mem::is_mapped(addr, 4)) return false;
+    value = __atomic_load_n(reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(addr)), __ATOMIC_RELAXED);
+    return true;
+}
+// A bounded target description for a slow call on the presenting thread: the wait object (handle type or name, key, mutex
+// owner word or address) lets the log name the owner as well as the primitive. It allocates only on this slow path.
+void format_guest_wait_target(uint32_t number, uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3, char* out, size_t cap,
+                              const kernel::WaitCause* cause = nullptr) {
+    out[0] = '\0';
+    switch (number) {
+        case 0x18: {   // WaitSynchronization(handles*, count, timeout)
+            const uint32_t count = static_cast<uint32_t>(x2);
+            if (cause && cause->kind == 4 && (cause->sync_handles || cause->sync_object_handle ||
+                                              cause->sync_object_type || cause->sync_result || cause->sync_index >= 0)) {
+                std::snprintf(out, cap, "winner index %d handle 0x%llx type %u gen %llu result 0x%x of %u handle(s)",
+                              cause->sync_index, static_cast<unsigned long long>(cause->sync_object_handle),
+                              cause->sync_object_type, static_cast<unsigned long long>(cause->sync_object_generation),
+                              cause->sync_result, cause->sync_handles);
+            } else if (count && x1 && mem::is_mapped(x1, 4)) {
+                uint32_t h = 0;
+                std::memcpy(&h, reinterpret_cast<const void*>(x1), 4);
+                std::snprintf(out, cap, "%u handle(s), requested-order first 0x%x %s (not a winner)", count, h, handle_desc(h).c_str());
+            } else std::snprintf(out, cap, "%u handle(s)", count);
+            break;
+        }
+        case 0x1A: {   // ArbitrateLock(owner, mutex addr, tag)
+            uint32_t v = 0;
+            const bool ok = read_guest_u32(x1, v);
+            std::snprintf(out, cap, "mutex 0x%llx%s", static_cast<unsigned long long>(x1), ok ? "" : " (unreadable)");
+            if (ok) {
+                const size_t n = std::strlen(out);
+                std::snprintf(out + n, cap - n, " = 0x%08x owner 0x%x", v, v & ~kernel::kHandleWaitMask);
+            }
+            break;
+        }
+        case 0x1C: {   // WaitProcessWideKeyAtomic(mutex, key, tag, timeout)
+            uint32_t v = 0;
+            const bool ok = read_guest_u32(x0, v);
+            std::snprintf(out, cap, "key 0x%llx mutex 0x%llx", static_cast<unsigned long long>(x1), static_cast<unsigned long long>(x0));
+            if (ok) {
+                const size_t n = std::strlen(out);
+                std::snprintf(out + n, cap - n, " = 0x%08x owner 0x%x", v, v & ~kernel::kHandleWaitMask);
+            }
+            break;
+        }
+        case 0x34:     // WaitForAddress(address, value, mask, timeout)
+            std::snprintf(out, cap, "address 0x%llx value 0x%x mask 0x%x", static_cast<unsigned long long>(x0), static_cast<uint32_t>(x1),
+                          static_cast<uint32_t>(x2));
+            break;
+        case 0x21: case 0x22: case 0x23:   // SendSyncRequest(WithUserBuffer), SendAsyncRequestWithUserBuffer
+            std::snprintf(out, cap, "session handle 0x%x", static_cast<uint32_t>(x0));
+            break;
+        default: break;
+    }
+}
+// QPC ticks to nanoseconds for the SVC timer's thresholds; the hitch line itself keeps raw ticks.
+uint64_t svc_ticks_to_ns(uint64_t ticks) {
+    static const uint64_t hz = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? static_cast<uint64_t>(f.QuadPart) : 1000000000ull;
+    }();
+    return ticks ? static_cast<uint64_t>(static_cast<double>(ticks) * 1e9 / static_cast<double>(hz)) : 0;
+}
+
 // The hitch line's split of the game's presenting thread: time in system calls, and of it IPC (services, file reads) and waits.
+// The same timer also feeds bounded producer-side attribution for a thread that has delivered a traced wait.
 struct GameSvcTimer {
-    uint64_t t0;
-    uint32_t number;
-    explicit GameSvcTimer(uint32_t n) : t0(hitch_on_game_present_thread() ? hitch_ticks() : 0), number(n) {}
+    uint64_t t0 = 0;
+    uint32_t number = 0;
+    uint64_t x0 = 0, x1 = 0, x2 = 0, x3 = 0, lr = 0, fp = 0, sp = 0, wait_seq = 0;
+    bool presenting = false, producer = false;
+    explicit GameSvcTimer(::Ctx* c, uint32_t n) : number(n) {
+        presenting = hitch_on_game_present_thread();
+        producer = kernel::producer_trace_active();
+        if (!presenting && !producer) return;
+        t0 = hitch_ticks();
+        lr = c->x[30]; fp = c->x[29]; sp = c->x[31];
+        if (presenting) {
+            x0 = c->x[0]; x1 = c->x[1]; x2 = c->x[2]; x3 = c->x[3];
+        }
+        if (producer) {
+            const kernel::KThread* th = kernel::current_thread();
+            wait_seq = th ? th->wait_trace_seq : 0;
+        }
+    }
     ~GameSvcTimer() {
         if (!t0) return;
-        const uint64_t d = hitch_ticks() - t0;
+        const uint64_t t1 = hitch_ticks();
+        const uint64_t d = t1 - t0;
+        if (producer) {
+            uint64_t site[2] = {0, 0};
+            if (svc_ticks_to_ns(d) >= 200000ull) capture_main_site(lr, fp, sp, site);
+            kernel::producer_note_svc(number, t0, t1, lr, site[0], site[1], wait_seq);
+        }
+        if (!presenting) return;
         hitch_phase_add(kHpGameSvc, d);
         if (number >= 0x21 && number <= 0x23) hitch_phase_add(kHpGameIpc, d);   // SendSyncRequest(WithUserBuffer), SendAsyncRequestWithUserBuffer
-        else if (number == 0x0B || number == 0x18 || number == 0x1A || number == 0x1C || number == 0x34) hitch_phase_add(kHpGameWait, d);
+        else if (number == 0x0B || number == 0x18 || number == 0x1A || number == 0x1C || number == 0x34) {
+            hitch_phase_add(kHpGameWait, d);
+            if (number == 0x0B) hitch_phase_add(kHpGameWaitSleep, d);
+            else if (number == 0x18) hitch_phase_add(kHpGameWaitSync, d);
+            else if (number == 0x1A) hitch_phase_add(kHpGameWaitLock, d);
+            else if (number == 0x1C) hitch_phase_add(kHpGameWaitCv, d);
+            else hitch_phase_add(kHpGameWaitAddr, d);
+        }
+        if (svc_ticks_to_ns(d) < 1000000ull) return;     // only calls >= 1 ms enter the bounded slow-call ring
+        uint64_t site[2] = {0, 0};
+        capture_main_site(lr, fp, sp, site);
+        const kernel::KThread* th = kernel::current_thread();
+        kernel::WaitCause wc;
+        const bool has_cause = th && (number == 0x18 || number == 0x1A || number == 0x1C || number == 0x34) && kernel::last_wait_cause(th, &wc) && wc.kind;
+        char target[160];
+        format_guest_wait_target(number, x0, x1, x2, x3, target, sizeof target, has_cause ? &wc : nullptr);
+        const int64_t req = svc_wait_req_ns(number, x0, x1, x2, x3);
+        hitch_note_guest_wait(number, t0, t1, req > 0 ? static_cast<uint64_t>(req) : 0, site[0], site[1], th ? th->name.c_str() : "?",
+                              target, has_cause ? &wc : nullptr);
     }
     GameSvcTimer(const GameSvcTimer&) = delete;
     GameSvcTimer& operator=(const GameSvcTimer&) = delete;
@@ -211,7 +350,7 @@ void media_drain_signals(::Ctx* c);
 }
 
 void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc) {
-    GameSvcTimer game_timer(number);
+    GameSvcTimer game_timer(c, number);
     nxrt::media::media_drain_signals(c);
     if (kernel::KThread* self = kernel::current_thread()) self->last_proc.store(static_cast<int>(GetCurrentProcessorNumber()), std::memory_order_relaxed);   // the starvation line
     if (auto fn = g_busy_hook.load(std::memory_order_relaxed)) fn();
@@ -224,7 +363,8 @@ void svc_dispatch(::Ctx* c, uint32_t number, uint64_t pc) {
         return;
     }
     if (wait_sites_on()) {
-        const uint64_t req = number == 0x0B ? c->x[0] : number == 0x18 || number == 0x1C ? c->x[3] : 0;   // SleepThread / WaitSynchronization / WaitProcessWideKeyAtomic timeout
+        const int64_t req_signed = svc_wait_req_ns(number, c->x[0], c->x[1], c->x[2], c->x[3]);
+        const uint64_t req = req_signed > 0 ? static_cast<uint64_t>(req_signed) : 0;
         const uint64_t t0 = ft::now_ns();
         h(c);
         note_fail(c, number, pc);

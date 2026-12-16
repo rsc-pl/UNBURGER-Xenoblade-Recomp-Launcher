@@ -1832,6 +1832,7 @@ fn test_launcher_release(version: &str) -> LauncherRelease {
         channel: Some("stable".into()),
         published_at: Some("2026-12-10T00:00:00Z".into()),
         notes: format!("Launcher {version} notes."),
+        page_url: Some(format!("https://example.invalid/releases/v{version}")),
         appimage: LauncherAsset {
             name: format!("Xenoblade-Recomp-Launcher-{version}-x86_64.AppImage"),
             url: "https://example.invalid/launcher.AppImage".into(),
@@ -1981,6 +1982,75 @@ fn launcher_release_page_keeps_a_selection_until_an_outcome_names_the_active_ima
     page.apply_snapshot(&restored);
     assert_eq!(page.selected_version(), Some("0.3.6"));
     assert!(!page.can_install(false, false));
+}
+
+#[test]
+fn overview_and_updates_share_the_launcher_release_state() {
+    let root = setup_fixture("launcher-release-shared");
+    let mut app = App::new(GuiServices::headless(root.clone()));
+    let installed = "0.3.6";
+    let available = next_product_release();
+    let mut page = LauncherReleasePage::unchecked(true, LauncherMode::ManagedAppImage);
+    page.apply_snapshot(&test_launcher_snapshot(
+        vec![test_launcher_release(&available)],
+        installed,
+    ));
+    app.launcher_release = page;
+
+    let overview = app.overview();
+    assert_eq!(overview.launcher_update.installed_version, installed);
+    assert_eq!(
+        overview.launcher_update.available_version.as_deref(),
+        Some(available.as_str())
+    );
+    assert!(overview.launcher_update.managed);
+    assert_eq!(
+        overview.launcher_update.download_url.as_deref(),
+        Some("https://example.invalid/launcher.AppImage")
+    );
+    assert!(overview
+        .launcher_update
+        .release_page_url
+        .as_deref()
+        .unwrap()
+        .contains(&available));
+    assert_eq!(
+        app.launcher_release.snapshot.available_version(),
+        Some(available.as_str())
+    );
+
+    let _ = update(&mut app, Message::LauncherReleaseShowNotes);
+    assert_eq!(app.tab, Tab::Updates);
+    assert_eq!(
+        app.launcher_release.selected_version(),
+        Some(available.as_str())
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_unmanaged_launcher_offers_the_official_download_instead_of_replacing_itself() {
+    let root = setup_fixture("launcher-release-unmanaged-download");
+    let mut app = App::new(GuiServices::headless(root.clone()));
+    let available = next_product_release();
+    let mut snapshot = test_launcher_snapshot(vec![test_launcher_release(&available)], "0.3.6");
+    snapshot.mode = LauncherMode::Unmanaged("install a release image".into());
+    let mut page = LauncherReleasePage::unchecked(true, snapshot.mode.clone());
+    page.apply_snapshot(&snapshot);
+    app.launcher_release = page;
+
+    let overview = app.overview();
+    assert!(!overview.launcher_update.managed);
+    assert_eq!(
+        overview.launcher_update.download_url.as_deref(),
+        Some("https://example.invalid/launcher.AppImage")
+    );
+    assert!(app
+        .launcher_release
+        .mutation_reason(false, false)
+        .unwrap()
+        .contains("install a release image"));
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

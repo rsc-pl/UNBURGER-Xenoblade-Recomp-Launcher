@@ -45,6 +45,8 @@
 #include "nxrt/kernel.h"
 #include "nxrt/svc.h"
 #include "nxrt/config.h"
+#include "nxrt/frame_limiter.h"
+#include "nxrt/gauge.h"
 #include "nxrt/jc2_mouse.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/hooks.h"
@@ -98,6 +100,18 @@ namespace {
 
 constexpr const char* kTag = "play";
 constexpr uint64_t kMs = 1000000ull;
+
+// The hitch log splits the frame-boundary waits: how long the limiter slept at the boundary and how long
+// the low-latency hook (frames_ahead, GPU frame ahead, input marker) took on the main thread.
+std::atomic<uint64_t> g_main_limiter_wait_ns{0};
+std::atomic<uint64_t> g_main_sim_begin_ns{0};
+const bool g_main_pacing_hitch = (nxrt::hitch_add_counter("game_limiter_wait_ms", []() -> uint64_t {
+                                      return g_main_limiter_wait_ns.load(std::memory_order_relaxed) / 1000000ull;
+                                  }),
+                                  nxrt::hitch_add_counter("game_sim_begin_ms", []() -> uint64_t {
+                                      return g_main_sim_begin_ns.load(std::memory_order_relaxed) / 1000000ull;
+                                  }),
+                                  true);
 
 // SDL mouse button (1 left, 2 middle, 3 right, 4 X1, 5 X2) to nn::hid::MouseButton (Left 0, Right 1, Middle 2, Forward 3, Back 4).
 uint32_t jc2_button_bit(uint8_t b) {
@@ -348,6 +362,28 @@ G& g() {
 }
 
 uint64_t now_ns() { return FrameLimiter::now_ns(); }
+
+void pace_boundary(G& st, extras::LowLatency* ll) {
+    if (extras::pace_in_main()) {
+        if (ll) ll->wait_in_flight();
+        // With Reflex on and a frame cap, the Reflex sleep that follows is the limiter (minimum interval between simulation starts)
+        if (!(ll && ll->paces_frames())) {
+            NXFT("limiter.main");
+            st.limiter.begin_frame_nohook();
+            if (const uint64_t waited = st.limiter.last_wait_ns(); waited > 0)
+                g_main_limiter_wait_ns.fetch_add(waited, std::memory_order_relaxed);
+        }
+        extras::pace_boundary_done();
+    }
+    // low latency: the sleep that lets the frame start as late as the GPU allows, then the input sample marker; the events are pumped right after
+    if (ll) {
+        const uint64_t t0 = FrameLimiter::now_ns();
+        ll->sim_begin();
+        const uint64_t t1 = FrameLimiter::now_ns();
+        if (t1 > t0) g_main_sim_begin_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+        ll->input_sample();
+    }
+}
 
 // [gfx] present_mode (nxrt.ini) is the mode the settings page writes and the only one a player can reach; [display] vsync
 // (controls.ini) is what this function knew before that key existed. The explicit key wins. Without it the renderer used
@@ -1279,20 +1315,7 @@ int update_hook(::Ctx*, uint64_t, void*) {
     // second), and per iteration the limiter took several slots per frame while the in-flight list (one id per sim_begin, one popped per
     // present) filled up until wait_in_flight held the main thread for presents that only come after more main-loop work.
     const bool frame_start = extras::pace_boundary_due();
-    if (frame_start) {
-        extras::LowLatency* ll = extras::lowlat();
-        if (extras::pace_in_main()) {
-            if (ll) ll->wait_in_flight();
-            // With Reflex on and a frame cap, the Reflex sleep that follows is the limiter (minimum interval between simulation starts)
-            if (!(ll && ll->paces_frames())) { NXFT("limiter.main"); st.limiter.begin_frame_nohook(); }
-            extras::pace_boundary_done();
-        }
-        // low latency: the sleep that lets the frame start as late as the GPU allows, then the input sample marker; the events are pumped right after
-        if (ll) {
-            ll->sim_begin();
-            ll->input_sample();
-        }
-    }
+    if (frame_start) pace_boundary(st, extras::lowlat());
     const uint64_t now = now_ns();
     st.frames++;
     st.update_seq++;
@@ -2200,16 +2223,7 @@ void frame_boundary_tick() {
     // what makes the count below a frame count and not a count of calls into this function.
     st.boundary_frames.fetch_add(1, std::memory_order_relaxed);
     st.boundary_ns.store(now_ns(), std::memory_order_relaxed);
-    extras::LowLatency* ll = extras::lowlat();
-    if (extras::pace_in_main()) {
-        if (ll) ll->wait_in_flight();
-        if (!(ll && ll->paces_frames())) { NXFT("limiter.main"); st.limiter.begin_frame_nohook(); }
-        extras::pace_boundary_done();
-    }
-    if (ll) {
-        ll->sim_begin();
-        ll->input_sample();
-    }
+    pace_boundary(st, extras::lowlat());
 }
 
 FrameClock frame_clock() {

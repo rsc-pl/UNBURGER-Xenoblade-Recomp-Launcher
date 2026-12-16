@@ -17,6 +17,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/game.h"
+#include "nxrt/host_path.h"
 
 namespace nxrt::play {
 namespace {
@@ -483,6 +484,15 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
                     return false;
                 }
                 s->display.anisotropy = static_cast<int>(x);
+                return true;
+            }
+            if (k == "anisotropy_scope") {
+                const std::string q = lower(v);
+                if (q != "all" && q != "material") {
+                    *msg = "anisotropy_scope must be all or material, got " + v;
+                    return false;
+                }
+                s->display.anisotropy_scope = q;
                 return true;
             }
             if (k == "lod_bias") return set_real(-2.0, 2.0, &s->display.lod_bias);
@@ -996,6 +1006,7 @@ std::string format_settings(const Settings& s) {
     kv("fov_offset", num_exact(s.display.fov_offset));
     kv("dynamic_resolution", flag(s.display.dynamic_resolution));
     kv("anisotropy", std::to_string(s.display.anisotropy));
+    kv("anisotropy_scope", s.display.anisotropy_scope);
     kv("lod_bias", num_exact(s.display.lod_bias));
     kv("bloom", flag(s.display.bloom));
     kv("chromatic_aberration", flag(s.display.chromatic_aberration));
@@ -1079,7 +1090,8 @@ bool load_settings(const std::string& path, Settings* out, std::string* err) {
     namespace fs = std::filesystem;
     if (err) err->clear();
     std::error_code ec;
-    const bool exists = fs::exists(path, ec);
+    const fs::path fs_path = host::path_from_utf8(path);
+    const bool exists = fs::exists(fs_path, ec);
     if (ec) {
         *out = default_settings();
         if (err) *err = "cannot check " + path + ": " + ec.message();
@@ -1090,7 +1102,7 @@ bool load_settings(const std::string& path, Settings* out, std::string* err) {
         return false;
     }
 
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(fs_path, std::ios::binary);
     if (!in) {
         *out = default_settings();
         if (err) *err = "cannot open " + path;
@@ -1113,7 +1125,7 @@ bool load_settings(const std::string& path, Settings* out, std::string* err) {
 bool save_settings(const std::string& path, const Settings& s, std::string* err) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path target(path);
+    const fs::path target = host::path_from_utf8(path);
     if (target.has_parent_path()) {
         fs::create_directories(target.parent_path(), ec);
         if (ec) {
@@ -1125,7 +1137,7 @@ bool save_settings(const std::string& path, const Settings& s, std::string* err)
     // the bindings sections are written whole (an input may appear in several lines).
     std::string text = format_settings(s);
     {
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(target, std::ios::binary);
         if (in) {
             std::string old((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             if (old.compare(0, 3, "\xEF\xBB\xBF") == 0) old.erase(0, 3);
@@ -1138,8 +1150,9 @@ bool save_settings(const std::string& path, const Settings& s, std::string* err)
     }
     // Write the whole file to a temp name first, then rename it over the target, so a crash never leaves half a file.
     const std::string tmp = path + ".tmp";
+    const fs::path fs_tmp = host::path_from_utf8(tmp);
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        std::ofstream out(fs_tmp, std::ios::binary | std::ios::trunc);
         if (!out) {
             if (err) *err = "cannot write " + tmp;
             return false;
@@ -1148,14 +1161,14 @@ bool save_settings(const std::string& path, const Settings& s, std::string* err)
         out.flush();
         if (!out) {
             if (err) *err = "cannot write " + tmp;
-            fs::remove(tmp, ec);
+            fs::remove(fs_tmp, ec);
             return false;
         }
     }
-    fs::rename(tmp, target, ec);   // replaces an existing file on Windows
+    fs::rename(fs_tmp, target, ec);   // replaces an existing file on Windows
     if (ec) {
         std::error_code rm_ec;
-        fs::remove(tmp, rm_ec);
+        fs::remove(fs_tmp, rm_ec);
         if (err) *err = "cannot replace " + path + ": " + ec.message();
         return false;
     }

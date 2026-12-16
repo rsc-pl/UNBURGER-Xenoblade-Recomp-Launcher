@@ -6,6 +6,8 @@
 // Any other module is reported by name and offset.
 #include "nxrt/symbols.h"
 
+#include "nxrt/host_path.h"
+
 #ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
@@ -368,9 +370,13 @@ std::shared_ptr<Table> table_from_text(const std::string& text) {
 }
 
 std::string module_path(HMODULE mod) {
+#ifdef _WIN32
+    return host::module_path_utf8(mod);
+#else
     char buf[1024];
     const DWORD n = GetModuleFileNameA(mod, buf, sizeof buf);
     return n == 0 || n >= sizeof buf ? std::string() : std::string(buf, n);
+#endif
 }
 
 std::string file_name_of(const std::string& path) {
@@ -471,7 +477,7 @@ std::mutex g_path_mu;
 std::string g_loaded_path;
 
 bool read_file(const std::string& path, std::string& text) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(host::path_from_utf8(path), std::ios::binary);
     if (!f) return false;
     text.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     return true;
@@ -774,9 +780,7 @@ SymbolInfo symbols_lookup(uint64_t host_addr) {
         return info;
     }
 
-    char path[1024];
-    DWORD n = GetModuleFileNameA(mod, path, sizeof path);
-    std::string full = n ? std::string(path, n) : std::string();
+    const std::string full = module_path(mod);
     size_t slash = full.find_last_of("\\/");
     info.module = slash == std::string::npos ? full : full.substr(slash + 1);
     if (info.module.empty()) info.module = "?";

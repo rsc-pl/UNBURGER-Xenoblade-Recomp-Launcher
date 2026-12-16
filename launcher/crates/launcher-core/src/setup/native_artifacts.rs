@@ -35,11 +35,11 @@ pub const MODULES: [&str; 7] = [
 /// the mods snapshot compared two incompatible schemas and reported a rebuild forever.
 pub const RECOMPILE_PENDING_FILE: &str = "recompile_pending.json";
 
-/// The ExeFS copy the headless prefill reads. Same rule as Play: the patched copy only when both
-/// `m3_state.json` and `main` exist, otherwise the vanilla dump. Read-only.
+/// The ExeFS copy the headless prefill reads. Same rule as Play and the link: the staged copy
+/// only while `m3_state.json` records an active patch, otherwise the vanilla dump. Read-only.
 pub fn exefs_for_prefill(install_root: &Path) -> PathBuf {
     let patched = install_root.join("build").join("exefs-patched");
-    if patched.join("m3_state.json").is_file() && patched.join("main").is_file() {
+    if super::exefs_input::staged_patch_is_active(install_root) && patched.join("main").is_file() {
         patched
     } else {
         install_root.join("exefs")

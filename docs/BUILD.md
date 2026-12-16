@@ -9,9 +9,11 @@ Build directories can live outside the source tree.
 |---|---|
 | Linux x86_64 with X11 or Wayland | the supported platform |
 | Rust stable, edition 2021 | launcher, built with `Cargo.lock` |
-| C/C++ compiler and Ninja | native runtime |
+| C/C++ compiler and Ninja | native runtime; `clang++` is the default unless `CXX` is set |
 | CMake 3.25 or newer | native runtime |
-| Python 3 and Zig, both native Linux | native link at Setup time; not needed to build the launcher |
+| pkg-config with opus, vpx, vorbis, ogg and dav1d development packages | native runtime link at Setup time; for example `libopus-dev`, `libvpx-dev`, `libvorbis-dev`, `libogg-dev` and `libdav1d-dev` |
+| Python 3, binutils (`ar`, `readelf`, `strings`), `flock` and findutils | native runtime build steps and release packaging |
+| Native Linux Zig | Proton (Windows-target) link at Setup time; also the default launcher GLIBC profile |
 | .NET SDK 10 | rebuilding the shader harness; players receive a self-contained binary |
 | Vulkan loader and drivers | runtime and graphics tests |
 | Khronos validation layer | graphics tests |
@@ -51,6 +53,26 @@ remain independent SemVer, as do the upstream, game, UNBURGER, harness and depen
 
 ## Native runtime
 
+### Build parallelism
+
+The native runtime and title boot builds use bounded worker pools instead of one compile process:
+
+- **Where the count comes from.** Setup computes the job count (effective logical CPUs minus one,
+  capped by a 24 GiB default memory budget at 2 GiB per job and by at most 32 jobs) and writes it
+  as `NXRT_BUILD_JOBS` for CMake/Ninja and `NXRT_LIFT_JOBS` for the title builder. The doctor
+  reports the selected count and reason. The launcher does not read an automation environment's
+  `XC2_AGENT_JOBS`; that variable remains a separate explicit override for automated runs.
+- **Override precedence.** Lift, lifter and boot compilation honour `LIFT_JOBS`, then
+  `XC2_AGENT_JOBS`, then `NXRT_LIFT_JOBS`, then an automatic count from effective CPU affinity
+  (including a cgroup CPU quota) and the memory budget. Runtime CMake builds honour
+  `CMAKE_BUILD_PARALLEL_LEVEL`, then `NXRT_BUILD_JOBS`, then `XC2_AGENT_JOBS`, then the same
+  automatic count. Invalid or non-positive values are ignored with a notice.
+- **Pools.** The lift driver receives the selected count, lifted C++ translation units compile
+  through a bounded pool, boot objects compile through the same pool with their per-object
+  `-MMD` dependency files and markers, and CMake/Ninja `-- -j N` uses the runtime count. No title
+  build runs one compiler process at a time on a multi-core host unless the selected count or an
+  explicit override is 1.
+
 The shared runtime is built with CMake. A plain build has no graphics shell and is sufficient for
 the runtime tests. The examples use `TASK_ROOT` for a directory outside the source tree; create it
 first:
@@ -89,6 +111,20 @@ it does not silently disable the renderer.
 The graphics suite requires the Khronos validation layer and must run serially (`-j1`); without the
 layer its groups fail explicitly. See [`TESTING.md`](TESTING.md).
 
+Setup checks its host tools before it configures the runtime: CMake, Ninja, a C/C++ compiler,
+`pkg-config` with the opus, vpx, vorbis, ogg and dav1d modules, Python 3, `ar`, `flock`, `find`
+and `xargs`. A missing tool or development package fails with the missing item named, the effective
+`pkg-config` executable and the search paths.
+
+Discovery starts from the inherited environment and keeps explicit `PKG_CONFIG`, `PKG_CONFIG_PATH`,
+`HOMEBREW_PREFIX`, `CC` and `CXX` overrides in front. A working system installation is preserved;
+when the media modules are missing it validates and uses a supported x86_64 Homebrew prefix,
+appending its `bin` directory and `pkg-config` directories. Repeated or empty `PKG_CONFIG_PATH`
+entries are normalized without reordering the explicit entries. The doctor and the native build
+scripts apply the same rules. The boot link adds the Homebrew library directory and an rpath only
+when its packages were used, and the matching runtime launch keeps that directory in
+`LD_LIBRARY_PATH` without replacing inherited entries.
+
 Setup builds the same production runtime without a separate manual step. Every title build script
 sources `runtime-native/targets/shared/prepare_runtime_build.sh`, which uses one managed build
 directory: `NXRT_GFX_BUILD` when set, otherwise
@@ -99,6 +135,29 @@ prepared directory is reused, and Ninja rebuilds only what a source or dependenc
 stale. The launcher resolves the same directory, so a link identity always describes the archives
 the executable contains. `runtime-native/tests/native_runtime_prepare.sh` runs that preparation
 from an empty build directory and checks the closure; `scripts/run-acceptance.sh` includes it.
+
+The runtime archives are rebuilt through the same managed CMake tree the title build script
+prepares. Changes to runtime C++ implementation files rebuild only the affected runtime objects and
+archives; a runtime header rebuilds the objects whose compiler depfiles include it. The title
+script packages the updated archives and relinks the executable without recompiling generated
+game objects, and all four title scripts perform the same post-build freshness check and input-set
+fingerprint.
+
+Title builds track each lifted C++ object separately with a compiler depfile and object marker, so
+a changed generated source recompiles only its object and archive before the relink. Boot objects
+are tracked by content identities and their own depfiles; editing a build script comment does not
+invalidate them, while a changed flag, define, include or compiler identity does. A generation
+pointer lost from `work/native/obj/state.json` is bootstrapped from the validated
+`build-identity.json` state rather than forcing a full rebuild.
+
+The native install manifest (`<install>/build/native/install-manifest.json`) is produced by one
+canonical writer shared by all four title scripts and the launcher, with byte-identical output.
+It records the lift, ABI, stub, runtime closure, compiler identity, artifact identity and link
+hash. A compiler or runtime closure change invalidates link reuse. Generated sources are
+authenticated by `work/native/logs/lift-provenance.json`; fresh or changed generated output is
+recorded with its lifter proof, per-module records let one changed module publish without
+relifting every module, and unverified legacy output is re-derived by a tracked lift while the
+previous bytes are preserved under `work/native/recovery/lift-before-provenance-recovery`.
 
 To include a title module in the native build:
 
@@ -159,9 +218,11 @@ compression are not part of it.
 Production identity is the semantic version `0.3.6-p18` plus that manifest. The release bundle is
 `spirv-harness-linux-x64-0.3.6-p18.tar.xz`; its SHA-256 is computed after the bundle is written
 and recorded in a sibling `.sha256` file and in the package manifest. The launcher verifies the
-bundle's own `manifest.json` before extraction and verifies the installed files before use. No
-historical archive hash is required, and a locally built bundle is not rejected for having a
-different checksum.
+bundle's own `manifest.json` before extraction and verifies the installed files before use. An
+installed bundle is selected by that verified manifest identity, not by its directory name alone:
+an install with the same source identity is reused, and a different identity is installed beside
+an older same-version directory. No historical archive hash is required, and a locally built bundle is not rejected for
+having a different checksum.
 
 `shader-harness/build.sh` is incremental: it reuses an existing output when the source digest,
 the harness version, the producing SDK and every recorded file's size and SHA-256 still match,
@@ -178,7 +239,7 @@ manifest-less legacy harness keeps its conservative byte identity.
 
 ```bash
 ./build-appimage.sh --help
-./build-appimage.sh              # GLIBC 2.39 (default release profile)
+./build-appimage.sh              # GLIBC 2.35 (default release profile)
 ./build-appimage.sh --latest     # host toolchain, no GLIBC ceiling
 ./build-appimage.sh --glibc 2.39  # explicit ABI target and ceiling
 ```
@@ -192,28 +253,63 @@ sites use `--owner=0 --group=0 --numeric-owner`, and the script rejects a distri
 another owner. The harness archive SHA-256, the image SHA-256 and the distribution archive SHA-256
 are written after packaging. None is compared with a historical value.
 
-The default release profile targets GLIBC 2.39 using Zig's ABI stubs and rejects a launcher
-that imports newer GLIBC symbols. `--glibc VERSION` selects a different target and ceiling.
-`--latest` uses the host toolchain without a GLIBC ceiling; the actual requirement depends on
-the symbols imported by the resulting binary. It does not download or update glibc.
+The default release profile targets GLIBC 2.35, the baseline of Ubuntu 22.04, using Zig's ABI
+stubs and rejects a payload that imports newer GLIBC symbols. The same Zig target wrappers
+compile the C dependencies, so a newer host C library cannot add symbols such as `__isoc23_*`
+to the binary. `--glibc VERSION` selects a different target and ceiling; `--glibc 2.39` targets
+Ubuntu 24.04. `--latest` uses the host toolchain without a GLIBC ceiling; the actual requirement
+depends on the symbols imported by the resulting binary. It does not download or update glibc.
 The script reports the highest imported GLIBC version in every profile.
 
+Before `appimagetool` runs, `packaging/verify_payload.py` checks the launcher, every ELF file
+in the AppDir, including the managed Python payload interpreter and extensions and the files inside
+the shader-harness archive. It enforces the selected GLIBC ceiling and the matching GLIBCXX and
+CXXABI ceilings, walks every bundled dependency graph, rejects system libraries outside the
+baseline, duplicate bundled SONAMEs, bundled host or graphics driver libraries and absolute or
+escaping RPATH/RUNPATH entries, verifies the package manifest, the managed Python payload manifest
+and every listed file, the required runtime source files and the licence notices, and checks that
+AppRun resolves to an executable launcher whose startup dependencies are all in the baseline. The
+same check runs against the extracted AppImage, and the outer AppImage runtime ELF is checked
+separately. Run it directly with `python3 packaging/verify_payload.py --appdir dist/AppDir
+--max-glibc 2.35` or `python3 packaging/verify_payload.py --appimage <image> --max-glibc 2.35`;
+its disposable self-test is `python3 packaging/verify_payload.py --self-test`.
+
+The bundled .NET harness imports up to GLIBC 2.27 and libstdc++ symbols up to GLIBCXX 3.4.22 and
+CXXABI 1.3.7, inside the default baseline. Its event tracing provider links `liblttng-ust.so.0`,
+but normal harness startup does not load that provider, so the library is optional in practice;
+the compatibility checker reports the dependency as a notice.
+
 The legacy environment inputs `XC2_RELEASE_GLIBC` and `XC2_MAX_GLIBC` remain supported. The
-first defaults to 2.39 and the second defaults to the selected link ABI. An explicitly empty
+first defaults to 2.35 and the second defaults to the selected link ABI. An explicitly empty
 value disables the corresponding setting. Explicit GLIBC profile flags override both inputs.
 
 The AppDir carries the launcher, its desktop entry, the icon, the harness archive with its
-manifest, the licence notices (root `LICENSE`, `THIRD_PARTY_NOTICES.md`, the shader-harness licence
-texts and the `runtime-native` notices) and the `runtime-native` source closure (sources, headers,
-CMake files, vendored dependencies and title build scripts). Bytecode, object files, compiled
-archives and test trees are excluded. Setup reads that read-only closure and writes its build tree,
+manifest, the managed Python payload from `packaging/build_python_payload.py` and its pinned inputs
+in `packaging/python-payload-pins.json`, the licence notices (root `LICENSE`,
+`THIRD_PARTY_NOTICES.md`, the shader-harness licence texts, the managed Python payload licence
+directory and the `runtime-native` notices) and the `runtime-native` source closure (sources,
+headers, CMake files, vendored dependencies and title build scripts). The build compares that
+copied closure with the public source tree under the same exclusion rules and records the runtime
+notice hashes, the managed Python payload manifest SHA-256 and the payload tree and licence digests
+in the package manifest. Bytecode, object files, compiled archives, test trees and the runtime font
+assets are excluded. Setup reads that read-only closure and writes its build tree,
 caches and game install to managed writable locations under `$XDG_CACHE_HOME`, `$XDG_DATA_HOME` or
 the player's chosen install root, so a mounted image and an extracted image behave the same way.
 
+The managed Python payload inputs are cached under
+`$XDG_CACHE_HOME/xenoblade-launcher/python-payload-inputs` unless `XC2_PYTHON_PAYLOAD_CACHE` selects
+another directory. The builder verifies every pinned input by SHA-256, applies the maintained XB3
+lifter corrections and game config from `runtime-native/targets/xc3ns2/native`, and refuses a
+changed archive, wheel, source tree or payload identity. It places the payload at
+`usr/share/xenoblade-launcher/python-payload/` in the AppDir, where the launcher reads it in place
+without copying it into a tool cache.
+
 `appimagetool` is taken from `PATH` when installed; otherwise it is downloaded from its pinned
-release URL into the managed tool cache and its SHA-256 is verified. The script extracts the
-finished image and checks the launcher, the four title build scripts, the harness archive and its
-manifest, the licence and notice files, and that no private root entry is bundled.
+release URL into the managed tool cache and its SHA-256 is verified. The script verifies the outer
+AppImage runtime, extracts the finished image and checks the launcher, the four title build
+scripts, the runtime source closure, the harness archive and its manifest, the managed Python
+payload manifest and licences, the licence and notice files, and that no private root entry is
+bundled.
 
 Build prerequisites are a Rust toolchain, `cargo`, `tar`, `xz`, `zstd`, `sha256sum`, `install`,
 `find`, `python3`, `curl`, binutils for `strings` and `readelf`, and any .NET 10 SDK for the source
@@ -229,7 +325,7 @@ bundle. A source build reads only public inputs and declared public downloads.
   launcher payload and the downloaded `appimagetool` are verified against manifests or checksums
   generated during the build; no historical artifact hash is required.
 - The image contains no compiled title binaries. A distributed AppImage is built against the
-  selected GLIBC ABI (2.39 by default). With `--latest`, the host toolchain decides the floor;
+  selected GLIBC ABI (2.35 by default). With `--latest`, the host toolchain decides the floor;
   otherwise Zig's ABI stubs keep the launcher runnable on a newer host while importing the older
   symbol versions. The selected ceiling turns a newer requirement into a build failure, and
   `readelf --version-info` reports what the binary actually imports. The ceiling is a build target, not a portability claim: run the image on the oldest

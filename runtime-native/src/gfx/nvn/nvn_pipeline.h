@@ -118,10 +118,16 @@ struct GraphicsKey {
 };
 
 // The pipeline for a key, created on first use (logged; counters). Null on failure (the draw is skipped).
-// may_defer: asked only when the pipeline is not ready and [nvn] gpl_async is active. True: the draw may be skipped while
-// its shader parts compile in the background. False: the missing parts are built at the draw, so the draw is not omitted.
+// Required draws (the main draw's lookup) always build or wait for a ready pipeline; only the optional
+// masked early-Z pre-pass lookup may be omitted while its parts compile in the background.
 using DeferPolicy = bool (*)();
-VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout, DeferPolicy may_defer = nullptr);
+enum class PipelineDemand : uint8_t { Required = 0, OptionalPrepass = 1 };
+inline bool pipeline_may_defer(PipelineDemand demand, DeferPolicy may_defer) {
+    if (demand == PipelineDemand::Required) return false;
+    return may_defer ? may_defer() : true;
+}
+VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout,
+                             PipelineDemand demand = PipelineDemand::OptionalPrepass, DeferPolicy may_defer = nullptr);
 // The creation itself: no lookup, no bookkeeping; safe to call from any thread (the prewarm workers). Null on failure.
 VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout);
 
@@ -163,6 +169,9 @@ void prewarm_record(const GraphicsKey& key);                              // a d
 void prewarm_record_compute(const ShaderInfo* cs);                        // a dispatch used this compute shader: record it for the next run
 void prewarm_compute_program(const ShaderInfo* cs);                       // a compute shader was set: build its pipeline ahead of the first dispatch
 size_t prewarm_program(const ShaderInfo* const stages[6]);                // a program got its shaders: its recorded pipelines go first in line (how many)
+// True when a key-file record names exactly this program's shaders, whether the record is still queued, built, or already
+// taken by a draw. The whole pipeline is then the one the game asks for, so its shader parts need no speculative build.
+bool prewarm_covers_program(const ShaderInfo* const stages[6]);
 // True with *out: the compute pipeline was built ahead and uses `live_layout`. False: build it here (no record, a build in progress was
 // claimed, or the ahead build used another layout). A build already under way is waited for, so the first dispatch never races it.
 bool prewarm_take_compute(const ShaderInfo* cs, VkPipelineLayout live_layout, VkPipeline* out);
@@ -231,6 +240,12 @@ void pool_sets_shutdown();                       // device idle
 // state (the shaders of a program and three raster flags), so they are compiled by background threads when the game sets a program's
 // shaders, long before the draw whose blend state and formats are only known then. The draw links the parts.
 bool gpl_active();                                                   // enabled and supported (first call reads the settings)
+// [nvn] prep_mode for the running workers, safe on any thread. `value` is "balanced" or "smooth"; false for an unknown value or
+// before the workers start. No queue is cleared or reordered; a switch wakes a waiting worker and keeps the cold lane's wait
+// anchor, so rapid toggling cannot postpone a guessed part. `prep_mode_live` reports the order the workers use now
+// ("balanced" or "smooth").
+bool prep_mode_set(const char* value);
+const char* prep_mode_live();
 // The optimised pipeline that replaces a linked one: made by a background thread, taken by the draw side on a later lookup (state 1 = ready;
 // pipe may be null when the build failed). The linked pipeline stays in use until then.
 struct PipeUpgrade {
@@ -251,8 +266,9 @@ bool gpl_ab_whole();                                                 // measurem
 void gpl_take_upgrade(VkPipeline& current, VkPipeline& alt, std::shared_ptr<PipeUpgrade>& up);   // render thread: swaps in the finished optimised pipeline (the old one is destroyed once the GPU is done with it)
 void gpl_program(const ShaderInfo* const stages[6], bool covered);   // a program got its shaders: queue its shader parts (covered: the key file has pipelines for it, skip)
 void gpl_program_bound(const ShaderInfo* const stages[6]);           // a command buffer was recorded with the program bound: its parts go first
-// The parts (all four) of a pipeline the key file holds, built on the background threads. `resolve` runs there and gives the key and layout
-// (false: nothing to build). front = ahead of the other key-file jobs (the game just set one of its shaders).
+// The two shader parts (pre-rasterisation and fragment) of a pipeline the key file holds, built on the background threads. `resolve` runs
+// there and gives the key and layout (false: nothing to build). The cheap vertex-input and fragment-output parts are made at the draw.
+// front = ahead of the other key-file jobs (the game just set one of its shaders).
 void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve, bool front);
 // True when the draw can link this key now: eligible, and its two shader parts are built.
 bool gpl_ready(const GraphicsKey& key, const ProgLayout& layout);
@@ -266,12 +282,15 @@ struct GplStats {
     uint64_t jobs_pending = 0;                       // shader-part jobs queued or running at this moment (0 once every job queued so far has finished)
     uint64_t prog_set = 0, prog_covered = 0, prog_new = 0, prog_bound = 0, prog_bound_new = 0, jobs_run = 0, jobs_no_layout = 0, jobs_no_modules = 0;
     uint64_t draws_deferred = 0, parts_async = 0;    // [nvn] gpl_async: draws skipped while their parts compiled, parts compiled for them
+    uint64_t jobs_dropped = 0;                       // speculative cold jobs dropped by [nvn] gpl_cold_max
     uint64_t prog_single = 0;                        // programs with only one of vertex and fragment shader (Pokopia sets them apart): nothing to queue per program
     uint64_t prebuild_jobs = 0, prebuild_run = 0;    // key-file keys whose parts were queued, run
     double link_ms = 0, draw_part_ms = 0, wait_ms = 0, worker_ms = 0;
 };
 GplStats gpl_stats();
 void set_compile_thread_priority(bool background = true);                                  // [nvn] compile_priority for the threads that build pipelines in the background
+// After one background pipeline build: sleeps [nvn] gpl_pace_ms while frames flow and the boot window has passed.
+void compile_pace_after_build();                                                           // shared by the prewarm and pipeline-library workers
 
 // ---- shader preparation (nvn_gpl.cpp, S24) ---------------------------------------------------------------------------------
 // Compiles the shader parts of every program in a list before the game runs, so the driver has them in its cache and the game's own requests are fast.

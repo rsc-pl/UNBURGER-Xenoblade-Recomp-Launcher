@@ -27,6 +27,7 @@
 
 #include "nxrt/abi.h"
 #include "nxrt/dispatch.h"
+#include "nxrt/gauge.h"
 #include "nxrt/kernel.h"
 #include "nxrt/memory.h"
 #include "nxrt/svc.h"
@@ -536,6 +537,354 @@ NXTEST(condvar_signal_one_at_a_time) {
     CHECK_EQ(tokens, 0);
     CHECK_EQ(g_guest_errors.load(), 0);
     end();
+}
+
+// ---- 7b: causal wait attribution (presenting thread only) --------------------------------------------------------------------
+
+// WaitProcessWideKeyAtomic: the trace names the signaler thread and caller site, records the direct mutex handover,
+// and splits registration -> signal -> wake -> run.
+NXTEST(wait_cause_names_the_signal_caller_and_splits_the_wait) {
+    begin();
+    GMutex m;
+    GCond c;
+    struct Shared {
+        ks::WaitCause wc;
+        bool got = false;
+        uint32_t rc = 1;
+    } sh;
+    std::atomic<uint32_t> signer_tid{0};
+    std::atomic<bool> waiter_done{false};
+    uint32_t waiter = guest_spawn(44, 0, [&] {
+        nxrt::hitch_note_game_present();      // the presenting thread is the one traced
+        const uint32_t tag = my_tag();
+        __atomic_store_n(&m.word, tag, __ATOMIC_SEQ_CST);
+        sh.rc = ks::wait_process_wide_key(addr_of(&m.word), addr_of(&c.key), tag, -1);
+        if (ks::KThread* ct = ks::current_thread()) sh.got = ks::last_wait_cause(ct, &sh.wc);
+        waiter_done = true;
+    });
+    CHECK_MSG(wait_until([&] { return load_word(&c.key) == 1u; }), "waiter did not register on the key");
+    sleep_ms(20);
+    uint32_t sig = guest_spawn(44, 1, [&] {
+        signer_tid = ks::current_thread() ? ks::current_thread()->id : 0;
+        ks::signal_process_wide_key(addr_of(&c.key), 1, 0x7100fa36acull);
+    });
+    join_guest("wait_cause_names_the_signal_caller_and_splits_the_wait", sig);
+    join_guest("wait_cause_names_the_signal_caller_and_splits_the_wait", waiter);
+    CHECK(waiter_done.load());
+    CHECK_EQ(sh.rc, ks::kOk);
+    CHECK(sh.got);
+    CHECK_EQ(sh.wc.kind, 2u);
+    CHECK(sh.wc.have_signal);
+    CHECK(!sh.wc.have_handover);             // the signaler handed the free mutex over directly
+    CHECK(!sh.wc.mutex_queued);
+    CHECK_EQ(sh.wc.signal_lr, 0x7100fa36acull);
+    CHECK_EQ(sh.wc.signal_thread_id, signer_tid.load());
+    CHECK(sh.wc.signal_thread[0] != '\0');
+    CHECK(sh.wc.handover_mutex_word != 0u);
+    CHECK(sh.wc.have_wake);
+    CHECK(sh.wc.total_ns >= sh.wc.reg_to_signal_ns);
+    CHECK(sh.wc.wake_to_run_ns <= sh.wc.total_ns);
+    end();
+}
+
+// A signal that finds the mutex busy queues the waiter without waking it; the later ArbitrateUnlock hands the mutex
+// over and the trace records both the signal caller and the releasing caller.
+NXTEST(wait_cause_names_queued_handover_and_release_caller) {
+    begin();
+    GMutex m;
+    GCond c;
+    struct Shared {
+        ks::WaitCause wc;
+        bool got = false;
+        uint32_t rc = 1;
+    } sh;
+    std::atomic<uint32_t> waiter_tag{0}, signer_tid{0}, releaser_tid{0};
+    std::atomic<bool> waiter_done{false};
+    uint32_t waiter = guest_spawn(44, 0, [&] {
+        nxrt::hitch_note_game_present();
+        const uint32_t tag = my_tag();
+        waiter_tag = tag;
+        __atomic_store_n(&m.word, tag, __ATOMIC_SEQ_CST);
+        sh.rc = ks::wait_process_wide_key(addr_of(&m.word), addr_of(&c.key), tag, -1);
+        if (ks::KThread* ct = ks::current_thread()) sh.got = ks::last_wait_cause(ct, &sh.wc);
+        waiter_done = true;
+    });
+    CHECK_MSG(wait_until([&] { return load_word(&c.key) == 1u; }), "waiter did not register on the key");
+    sleep_ms(20);
+    const uint32_t holder = 0x40002u;
+    __atomic_store_n(&m.word, holder, __ATOMIC_SEQ_CST);   // another owner holds the mutex when the signal arrives
+    uint32_t sig = guest_spawn(44, 1, [&] {
+        signer_tid = ks::current_thread() ? ks::current_thread()->id : 0;
+        ks::signal_process_wide_key(addr_of(&c.key), 1, 0x7100bbccddull);
+    });
+    join_guest("wait_cause_names_queued_handover_and_release_caller", sig);
+    sleep_ms(20);
+    CHECK(!waiter_done.load());                     // queued on the mutex, not woken yet
+    CHECK_EQ(load_word(&m.word), holder | kWaitMask);
+    uint32_t rel = guest_spawn(44, 2, [&] {
+        releaser_tid = ks::current_thread() ? ks::current_thread()->id : 0;
+        ks::arbitrate_unlock(addr_of(&m.word), 0x7100eeff00ull);
+    });
+    join_guest("wait_cause_names_queued_handover_and_release_caller", rel);
+    join_guest("wait_cause_names_queued_handover_and_release_caller", waiter);
+    CHECK(waiter_done.load());
+    CHECK_EQ(sh.rc, ks::kOk);
+    CHECK(sh.got);
+    CHECK_EQ(sh.wc.kind, 2u);
+    CHECK(sh.wc.have_signal);
+    CHECK(sh.wc.mutex_queued);
+    CHECK(sh.wc.have_handover);
+    CHECK_EQ(sh.wc.signal_lr, 0x7100bbccddull);
+    CHECK_EQ(sh.wc.signal_thread_id, signer_tid.load());
+    CHECK_EQ(sh.wc.handover_lr, 0x7100eeff00ull);
+    CHECK_EQ(sh.wc.handover_thread_id, releaser_tid.load());
+    CHECK(sh.wc.handover_thread[0] != '\0');
+    CHECK_EQ(sh.wc.handover_mutex_word, waiter_tag.load());
+    CHECK_EQ(load_word(&m.word), waiter_tag.load());
+    CHECK(sh.wc.reg_to_signal_ns > 0u);
+    CHECK(sh.wc.signal_to_handover_ns > 0u);
+    CHECK(sh.wc.have_wake);
+    end();
+}
+
+// ArbitrateLock contention: the trace names the releasing caller and the handover rather than a signal.
+NXTEST(mutex_wait_cause_names_the_releasing_caller) {
+    begin();
+    GMutex m;
+    const uint32_t holder = 0x40002u;
+    __atomic_store_n(&m.word, holder | kWaitMask, __ATOMIC_SEQ_CST);
+    struct Shared {
+        ks::WaitCause wc;
+        bool got = false;
+        uint32_t rc = 1;
+    } sh;
+    std::atomic<uint32_t> waiter_tag{0}, releaser_tid{0};
+    std::atomic<bool> waiter_done{false};
+    uint32_t waiter = guest_spawn(44, 0, [&] {
+        nxrt::hitch_note_game_present();
+        const uint32_t tag = my_tag();
+        waiter_tag = tag;
+        sh.rc = ks::arbitrate_lock(holder, addr_of(&m.word), tag);
+        if (ks::KThread* ct = ks::current_thread()) sh.got = ks::last_wait_cause(ct, &sh.wc);
+        waiter_done = true;
+    });
+    CHECK_MSG(wait_until([&] { return waiter_tag.load() != 0u; }), "waiter did not start");
+    sleep_ms(50);
+    CHECK(!waiter_done.load());
+    uint32_t rel = guest_spawn(44, 1, [&] {
+        releaser_tid = ks::current_thread() ? ks::current_thread()->id : 0;
+        ks::arbitrate_unlock(addr_of(&m.word), 0x7100d00d00ull);
+    });
+    join_guest("mutex_wait_cause_names_the_releasing_caller", rel);
+    join_guest("mutex_wait_cause_names_the_releasing_caller", waiter);
+    CHECK(waiter_done.load());
+    CHECK_EQ(sh.rc, ks::kOk);
+    CHECK(sh.got);
+    CHECK_EQ(sh.wc.kind, 1u);
+    CHECK(!sh.wc.have_signal);
+    CHECK(sh.wc.have_handover);
+    CHECK_EQ(sh.wc.handover_lr, 0x7100d00d00ull);
+    CHECK_EQ(sh.wc.handover_thread_id, releaser_tid.load());
+    CHECK(sh.wc.handover_thread[0] != '\0');
+    CHECK_EQ(sh.wc.handover_mutex_word, waiter_tag.load());
+    CHECK_EQ(sh.wc.entry_mutex_word, holder | kWaitMask);
+    CHECK_EQ(load_word(&m.word), waiter_tag.load());
+    CHECK(sh.wc.have_wake);
+    CHECK(sh.wc.reg_to_handover_ns > 0u);
+    end();
+}
+
+// Producer-side attribution: the signer's work between its previous delivery and the current one is split into
+// wall, CPU, blocked and SVC time (and its longest SVC site), and attached to the waiting thread's WaitCause.
+NXTEST(wait_cause_attributes_the_signalers_interval) {
+    begin();
+    GMutex m;
+    GCond c;
+    struct Shared {
+        ks::WaitCause first, second;
+        bool got1 = false, got2 = false;
+        uint32_t rc1 = 1, rc2 = 1;
+    } sh;
+    std::atomic<uint32_t> signer_tid{0};
+    std::atomic<int> waiter_round{0};
+    std::atomic<int> phase{0};
+    std::atomic<bool> go2{false}, waiter_done{false};
+    uint32_t waiter = guest_spawn(44, 0, [&] {
+        nxrt::hitch_note_game_present();
+        const uint32_t tag = my_tag();
+        waiter_round = 1;
+        sh.rc1 = ks::wait_process_wide_key(addr_of(&m.word), addr_of(&c.key), tag, -1);
+        if (ks::KThread* ct = ks::current_thread()) sh.got1 = ks::last_wait_cause(ct, &sh.first);
+        __atomic_store_n(&m.word, tag, __ATOMIC_SEQ_CST);
+        waiter_round = 2;
+        sh.rc2 = ks::wait_process_wide_key(addr_of(&m.word), addr_of(&c.key), tag, -1);
+        if (ks::KThread* ct = ks::current_thread()) sh.got2 = ks::last_wait_cause(ct, &sh.second);
+        waiter_done = true;
+    });
+    CHECK_MSG(wait_until([&] { return waiter_round.load() == 1 && load_word(&c.key) == 1u; }), "first waiter did not register");
+    uint32_t sig = guest_spawn(44, 1, [&] {
+        signer_tid = ks::current_thread() ? ks::current_thread()->id : 0;
+        ks::signal_process_wide_key(addr_of(&c.key), 1, 0x7100aa0001ull);   // first delivery: arms producer attribution
+        phase = 1;
+        while (!go2.load()) sleep_ms(1);
+        ::Ctx sc{};
+        nxrt::reg(&sc, 0) = 5 * kMs;                 // SleepThread(5 ms) through the SVC dispatcher
+        nxrt::reg(&sc, 30) = 0x7100bb0000ull;        // a main-module caller site for the slow-SVC attribution
+        nxrt::svc_dispatch(&sc, 0x0B, 0);
+        ks::signal_process_wide_key(addr_of(&c.key), 1, 0x7100aa0002ull);
+    });
+    CHECK_MSG(wait_until([&] { return phase.load() == 1; }), "the signer did not arm");
+    CHECK_MSG(wait_until([&] { return waiter_round.load() == 2 && load_word(&c.key) == 1u; }), "second waiter did not register");
+    go2 = true;
+    join_guest("wait_cause_attributes_the_signalers_interval", sig);
+    join_guest("wait_cause_attributes_the_signalers_interval", waiter);
+    CHECK(waiter_done.load());
+    CHECK_EQ(sh.rc1, ks::kOk);
+    CHECK_EQ(sh.rc2, ks::kOk);
+    CHECK(sh.got1 && sh.got2);
+    CHECK(sh.second.have_signal);
+    CHECK_EQ(sh.second.signal_thread_id, signer_tid.load());
+    // The first delivery only armed the producer baseline; the second carries the measured interval.
+    const ks::ProducerCause& p = sh.second.signal_prod;
+    CHECK(p.valid);
+    CHECK_EQ(p.svc_calls, 1u);
+    CHECK_EQ(p.max_svc, 0x0Bu);
+    CHECK_EQ(p.wait_svc, 0x0Bu);
+    CHECK(p.wall_ns >= 4 * 1000000ull);
+    CHECK(p.svc_sleep_ns >= 4 * 1000000ull);
+    CHECK(p.svc_wait_ns >= 4 * 1000000ull);
+    CHECK(p.svc_ns >= p.svc_sleep_ns);
+    CHECK(p.blocked_ns >= 3 * 1000000ull);
+    CHECK(sh.second.reg_to_signal_ns >= 4 * 1000000ull);
+    end();
+}
+
+// A producer's own contended lock is attributed inside its interval with the peer that released it,
+// so a signaler that was itself blocked on a lock names the lock wait and its releaser.
+NXTEST(producer_interval_attributes_its_own_lock_wait) {
+    begin();
+    GMutex m;
+    GCond c;
+    alignas(4) uint32_t locked_word = 0x40002u | kWaitMask;   // holder 0x40002, one waiter bit set
+    struct Shared {
+        ks::WaitCause second;
+        bool got2 = false;
+        uint32_t rc2 = 1;
+    } sh;
+    std::atomic<uint32_t> producer_tid{0}, releaser_tid{0};
+    std::atomic<int> waiter_round{0}, phase{0};
+    std::atomic<bool> go2{false}, waiter_done{false};
+    uint32_t waiter = guest_spawn(44, 0, [&] {
+        nxrt::hitch_note_game_present();
+        const uint32_t tag = my_tag();
+        waiter_round = 1;
+        (void)ks::wait_process_wide_key(addr_of(&m.word), addr_of(&c.key), tag, -1);
+        __atomic_store_n(&m.word, tag, __ATOMIC_SEQ_CST);
+        waiter_round = 2;
+        sh.rc2 = ks::wait_process_wide_key(addr_of(&m.word), addr_of(&c.key), tag, -1);
+        if (ks::KThread* ct = ks::current_thread()) sh.got2 = ks::last_wait_cause(ct, &sh.second);
+        waiter_done = true;
+    });
+    CHECK_MSG(wait_until([&] { return waiter_round.load() == 1 && load_word(&c.key) == 1u; }), "first waiter did not register");
+    uint32_t sig = guest_spawn(44, 1, [&] {
+        producer_tid = ks::current_thread() ? ks::current_thread()->id : 0;
+        ks::signal_process_wide_key(addr_of(&c.key), 1, 0x7100aa0001ull);   // arms producer attribution
+        phase = 1;
+        while (!go2.load()) sleep_ms(1);
+        ::Ctx sc{};
+        nxrt::reg(&sc, 0) = 0x40002u;
+        nxrt::reg(&sc, 1) = addr_of(&locked_word);
+        nxrt::reg(&sc, 2) = 0x7777u;
+        nxrt::reg(&sc, 30) = 0x7100aa0003ull;
+        nxrt::svc_dispatch(&sc, 0x1A, 0);             // ArbitrateLock: blocks until the releaser hands it over
+        ks::signal_process_wide_key(addr_of(&c.key), 1, 0x7100aa0002ull);
+    });
+    CHECK_MSG(wait_until([&] { return phase.load() == 1; }), "the signer did not arm");
+    CHECK_MSG(wait_until([&] { return waiter_round.load() == 2 && load_word(&c.key) == 1u; }), "second waiter did not register");
+    go2 = true;
+    CHECK_MSG(wait_until([&] { return ks::sync_wait_report().find("mutex hand-over") != std::string::npos; }), "the producer did not enter the lock wait");
+    sleep_ms(5);
+    uint32_t rel = guest_spawn(44, 2, [&] {
+        releaser_tid = ks::current_thread() ? ks::current_thread()->id : 0;
+        ks::arbitrate_unlock(addr_of(&locked_word), 0x7100cccc0001ull);
+    });
+    join_guest("producer_interval_attributes_its_own_lock_wait", rel);
+    join_guest("producer_interval_attributes_its_own_lock_wait", sig);
+    join_guest("producer_interval_attributes_its_own_lock_wait", waiter);
+    CHECK(waiter_done.load());
+    CHECK_EQ(sh.rc2, ks::kOk);
+    CHECK(sh.got2);
+    const ks::ProducerCause& p = sh.second.signal_prod;
+    CHECK(p.valid);
+    CHECK_EQ(p.wait_svc, 0x1Au);
+    CHECK_EQ(p.wait_kind, 1u);
+    CHECK(p.wait_ns >= 3 * 1000000ull);
+    CHECK_EQ(p.wait_peer_lr, 0x7100cccc0001ull);
+    CHECK_EQ(p.wait_peer_id, releaser_tid.load());
+    CHECK(p.wait_peer[0] != '\0');
+    CHECK_EQ(load_word(&locked_word), 0x7777u);
+    __atomic_store_n(&locked_word, 0u, __ATOMIC_SEQ_CST);
+    end();
+}
+
+// The compact wait-cause text carries the full signal -> handover split and the producer summary; it is built
+// from fixed-size fields, so the line does not cut at a fixed buffer before the handover or the total.
+NXTEST(wait_cause_text_keeps_signal_handover_and_producer_summary) {
+    ks::WaitCause w;
+    w.kind = 2;
+    w.have_signal = w.have_handover = w.have_wake = w.mutex_queued = true;
+    w.signal_count = 1;
+    w.reg_to_signal_ns = 44 * 1000000ull;
+    w.signal_to_handover_ns = 20000ull;
+    w.handover_to_wake_ns = 0;
+    w.wake_to_run_ns = 10000ull;
+    w.total_ns = 44100000ull;
+    w.signal_lr = 0x750016383cull;
+    w.handover_lr = 0x7500171ed0ull;
+    w.handover_mutex_word = 0x0001001aull;
+    std::snprintf(w.signal_thread, sizeof w.signal_thread, "main");
+    std::snprintf(w.handover_thread, sizeof w.handover_thread, "main");
+    w.signal_thread_id = 80;
+    w.handover_thread_id = 80;
+    ks::ProducerCause p;
+    p.valid = true;
+    p.wall_ns = 50 * 1000000ull;
+    p.cpu_ns = 11 * 1000000ull;
+    p.blocked_ns = 39 * 1000000ull;
+    p.svc_calls = 100;
+    p.svc_ns = 30 * 1000000ull;
+    p.svc_ipc_ns = 12 * 1000000ull;
+    p.svc_wait_ns = 17500000ull;
+    p.svc_cv_ns = 17500000ull;
+    p.svc_other_ns = 500000ull;
+    p.max_svc = 0x1C;
+    p.max_svc_ns = 15 * 1000000ull;
+    p.max_svc_lr = 0x7100fa36acull;
+    p.wait_svc = 0x1C;
+    p.wait_ns = 15 * 1000000ull;
+    p.wait_lr = 0x7100fa36acull;
+    p.wait_kind = 2;
+    std::snprintf(p.wait_peer, sizeof p.wait_peer, "worker");
+    p.wait_peer_id = 81;
+    p.wait_peer_lr = 0x7100febd3cull;
+    p.host_waits = 2;
+    p.host_wait_ns = 3 * 1000000ull;
+    p.host_max_ns = 2 * 1000000ull;
+    p.host_max_lr = 0x7100ff036cull;
+    w.signal_prod = p;
+    const std::string s = nxrt::format_wait_cause_text(w);
+    CHECK(s.find("reg->sig 44.00 ms (main#80@") != std::string::npos);
+    CHECK(s.find("sig->ho 0.02 ms (main#80@") != std::string::npos);
+    CHECK(s.find("queued") != std::string::npos);
+    CHECK(s.find("wake 0.00 ms; run 0.01 ms") != std::string::npos);
+    CHECK(s.find("total 44.10 ms") != std::string::npos);
+    CHECK(s.find("prod(sig) wall 50.00 cpu 11.00 blk 39.00") != std::string::npos);
+    CHECK(s.find("ipc 12.00") != std::string::npos);
+    CHECK(s.find("cv 17.50") != std::string::npos);
+    CHECK(s.find("worker#81@") != std::string::npos);
+    CHECK(s.find("host 3.00") != std::string::npos);
+    CHECK(s.size() < 1200);
+    CHECK(s.find("...") == std::string::npos);
 }
 
 // ---- 8: WaitProcessWideKey timeout -------------------------------------------------------------------------------------------
@@ -1151,5 +1500,55 @@ NXTEST(handoffs_survive_cpu_contention) {
     CHECK_EQ(run_mutex_exclusion("handoffs_survive_cpu_contention", 8, 20000), 8ull * 20000ull);
     CHECK_EQ(g_guest_errors.load(), 0);
     hogs.stop();
+    end();
+}
+
+// WaitSynchronization dependency identity: the traced wait records the handle set, the object
+// kind, the result and ready index, the requested timeout and the thread that notified the
+// waitable change.
+NXTEST(wait_cause_wait_synchronization_names_object_and_notifier) {
+    begin();
+    std::shared_ptr<ks::KEvent> ev;
+    const uint32_t h = new_event(ev, false);
+    struct Shared {
+        ks::WaitCause wc;
+        bool got = false;
+        uint32_t rc = 1;
+        int32_t index = -1;
+    } sh;
+    std::atomic<bool> waiter_done{false};
+    std::atomic<uint32_t> notifier_tid{0};
+    std::atomic<bool> waiter_ready{false};
+    uint32_t waiter = guest_spawn(44, 0, [&] {
+        nxrt::hitch_note_game_present();
+        waiter_ready = true;
+        sh.rc = ks::wait_synchronization(&h, 1, -1, &sh.index);
+        if (ks::KThread* ct = ks::current_thread()) sh.got = ks::last_wait_cause(ct, &sh.wc);
+        waiter_done = true;
+    });
+    CHECK_MSG(wait_until([&] { return waiter_ready.load(); }), "waiter did not enter");
+    sleep_ms(40);
+    uint32_t notifier = guest_spawn(44, 1, [&] {
+        notifier_tid = ks::current_thread() ? ks::current_thread()->id : 0;
+        ev->state->signaled = true;
+        ks::notify_waitable_changed();
+    });
+    join_guest("wait_cause_wait_synchronization_names_object_and_notifier", notifier);
+    join_guest("wait_cause_wait_synchronization_names_object_and_notifier", waiter);
+    CHECK(waiter_done.load());
+    CHECK_EQ(sh.rc, ks::kOk);
+    CHECK_EQ(sh.index, 0);
+    CHECK(sh.got);
+    CHECK_EQ(sh.wc.kind, 4u);
+    CHECK_EQ(sh.wc.sync_handles, 1u);
+    CHECK_EQ(sh.wc.sync_object_type, static_cast<uint32_t>(ks::ObjType::Event));
+    CHECK_EQ(sh.wc.sync_object_handle, static_cast<uint64_t>(h));
+    CHECK_EQ(sh.wc.sync_result, ks::kOk);
+    CHECK_EQ(sh.wc.sync_index, 0);
+    CHECK_EQ(sh.wc.sync_timeout_ns, -1);
+    CHECK(sh.wc.have_signal);
+    CHECK_EQ(sh.wc.sync_notify_thread_id, notifier_tid.load());
+    CHECK(sh.wc.sync_notify_thread[0] != '\0');
+    CHECK(sh.wc.have_wake);
     end();
 }

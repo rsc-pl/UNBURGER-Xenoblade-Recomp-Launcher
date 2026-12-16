@@ -31,6 +31,7 @@
 
 #include "nxrt/config.h"
 #include "nxrt/gfx.h"
+#include "nxrt/host_path.h"
 #include "nxrt/log.h"
 
 namespace nxrt::screenshot {
@@ -126,7 +127,7 @@ std::string make_name() {
         std::snprintf(name, sizeof name, "screenshot_%s_%03lld_%lu_%06llu.png", stamp, millis, pid,
                       static_cast<unsigned long long>(g_seq.fetch_add(1, std::memory_order_relaxed)));
         std::error_code ec;
-        if (!std::filesystem::exists(std::filesystem::path(g_dir) / name, ec)) return name;
+        if (!std::filesystem::exists(host::path_from_utf8(g_dir) / name, ec)) return name;
     }
     std::snprintf(name, sizeof name, "screenshot_%s_%03lld_%lu_%06llu.png", stamp, millis, pid,
                   static_cast<unsigned long long>(g_seq.fetch_add(1, std::memory_order_relaxed)));
@@ -199,7 +200,7 @@ void run_job(Job* job) {
             job->dev->invalidate_buffer(job->buffer);
             if (to_rgba8(*job, static_cast<const uint8_t*>(job->buffer.mapped), bytes, &rgba)) {
                 std::error_code ec;
-                const std::filesystem::path path(job->path);
+                const std::filesystem::path path = host::path_from_utf8(job->path);
                 if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
                 ok = gfx::save_png_rgba(job->path, rgba.data(), job->extent.width, job->extent.height);
                 if (ok) {
@@ -464,9 +465,10 @@ void set_directory(std::string dir) {
 bool open_directory() {
     const std::string dir = directory();
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    std::filesystem::create_directories(host::path_from_utf8(dir), ec);
 #ifdef _WIN32
-    const HINSTANCE r = ShellExecuteA(nullptr, "open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    const std::wstring dir_w = host::path_from_utf8(dir).native();
+    const HINSTANCE r = ShellExecuteW(nullptr, L"open", dir_w.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     return reinterpret_cast<intptr_t>(r) > 32;
 #else
     const pid_t pid = fork();

@@ -44,7 +44,7 @@ std::vector<std::string> stat_fields(const char* path) {
 // SYSTEM_THREAD_INFORMATION (x64, layout starvation_guard.cpp asserts): 0x50 bytes.
 struct NtThread {
     LARGE_INTEGER kernel_time, user_time, create_time;
-    ULONG wait_time;
+    ULONG wait_time;                 // Linux: cumulative runqueue delay, ms (schedstat); UINT32_MAX when unavailable
     PVOID start_address;
     PVOID unique_process, unique_thread;
     LONG priority, base_priority;
@@ -113,6 +113,19 @@ int ctxt_switches(int pid, int tid) {
     return total;
 }
 
+// The thread's cumulative runqueue delay in ms (schedstat field 2, ns), or UINT32_MAX when the kernel does not export
+// schedstat. The starvation guard reads it through SYSTEM_THREAD_INFORMATION::WaitTime: a thread that was sampled
+// ready but spent the window asleep must not look like one that waited for a processor.
+constexpr ULONG kRunDelayUnknown = 0xffffffffu;
+ULONG run_delay_ms(int pid, int tid) {
+    char p[80];
+    std::snprintf(p, sizeof p, "/proc/%d/task/%d/schedstat", pid, tid);
+    std::ifstream in(p);
+    uint64_t run_ns = 0, wait_ns = 0, slices = 0;
+    if (!(in >> run_ns >> wait_ns >> slices)) return kRunDelayUnknown;
+    return static_cast<ULONG>(std::min<uint64_t>(wait_ns / 1000000ull, kRunDelayUnknown - 1));
+}
+
 // One process record block: header + (own process only) the thread array + the image name as wchar_t codepoints
 // (the caller reads the ImageName buffer as wchar_t and takes Length / sizeof(wchar_t) characters).
 struct ProcBlock {
@@ -143,9 +156,12 @@ std::vector<ProcBlock> snapshot_processes() {
                     pb.user_100ns += (uint64_t)t.user_time.QuadPart;
                     pb.kernel_100ns += (uint64_t)t.kernel_time.QuadPart;
                     t.priority = t.base_priority = 9;   // Windows base priorities; the callers do not read these
-                    t.thread_state = f[0] == "R" ? 1 /*Ready*/ : f[0] == "D" ? 3 /*Standby*/ : 2 /*Wait*/;
+                    // Only R is runnable on Linux. D is uninterruptible sleep, not a standby thread waiting for a
+                    // processor, so it maps to Wait (the Windows Standby state has no Linux equivalent).
+                    t.thread_state = f[0] == "R" ? 1 /*Ready*/ : 2 /*Wait*/;
                 }
                 t.context_switches = (ULONG)ctxt_switches(pid, tid);
+                t.wait_time = run_delay_ms(pid, tid);
                 t.unique_process = reinterpret_cast<PVOID>((uintptr_t)pid);
                 t.unique_thread = reinterpret_cast<PVOID>((uintptr_t)tid);   // host tid, matching the watchdog lookups
                 pb.threads.push_back(t);

@@ -31,11 +31,38 @@ uint64_t region_base(const Region* r);
 uint64_t region_pages(const Region* r);
 
 // Owner: arms pages [first, first + count): read-only, and valid until written. False when a page could not be protected (not committed
-// read-write, banned): nothing in the run is armed then.
+// read-write, banned): nothing in the run is armed then. False as well when a VAMM arm finds the region lock or the region table busy for
+// [memory] ww_arm_wait_ms: nothing is armed then either, so the caller reads the pool for that bind and arms on a later submission.
 bool arm(Region* r, uint64_t first, uint64_t count);
+// Owner: the same arm with no wait bound on a busy region lock or region table: the call waits until the lock is free and then
+// arms or reports the pages that cannot be protected. A caller that cannot fall back to the live pool (an asynchronous submission
+// whose queued GPU read must not see the next frame's bytes) uses this instead of arm().
+bool arm_blocking(Region* r, uint64_t first, uint64_t count);
+// Owner: the same arm, leaving the pages not valid. The submit-time capture uses it for a first-use
+// range: the write tracking is active from now on, and mark_valid() follows at the replay where the
+// recorded bytes reach the mirror.
+bool arm_pending(Region* r, uint64_t first, uint64_t count);
+// Owner: arms every page of the run that the CPU can write. A page that cannot be armed because the CPU cannot write it either (not
+// committed, or a protection the guest made read-only) is left unwatched and appended to *stable: its bytes cannot change until the
+// mapping or protection changes, which bumps map_epoch(). A page that is not committed is also appended to *unreadable; the caller
+// must not read it (a GPU copy would fault) and fills zeros instead. A read-only committed page is readable and is copied normally.
+// False when a page the CPU can write could not be armed (banned, a file read in progress, another region): nothing past
+// *first_refused is armed by this call. *first_refused is UINT64_MAX on success and when the run itself is invalid
+// (outside the region); on failure it is the page index otherwise.
+bool arm_stable(Region* r, uint64_t first, uint64_t count, std::vector<uint64_t>* stable,
+                std::vector<uint64_t>* unreadable, uint64_t* first_refused);
+// Bumped by every mapping or protection change that could make a stable page writable (forget(), note_map_change()).
+uint64_t map_epoch();
 // Owner: true when every page of the run is armed and nobody wrote it since.
 bool all_valid(const Region* r, uint64_t first, uint64_t count);
 bool page_valid(const Region* r, uint64_t page);
+// Why a page the CPU cannot write is left unwatched: uncommitted (no backing; its bytes cannot be read and are
+// treated as zeros), or committed read-only (readable, copied once). A page this tracker armed is not stable.
+enum class PageStable : uint8_t { No, ReadOnly, Uncommitted };
+PageStable page_stable(const Region* r, uint64_t page);
+// Owner: marks armed pages valid without touching their protection or write-watch record. The submit-time
+// capture uses it when the recorded copy of newly armed pages has reached the mirror.
+void mark_valid(Region* r, uint64_t first, uint64_t count);
 // Owner: some page of [first, first + count) is valid (pages past the region are not); word by word.
 bool any_valid(const Region* r, uint64_t first, uint64_t count);
 bool page_banned(const Region* r, uint64_t page);
@@ -91,6 +118,9 @@ private:
 // forgotten (no longer valid or armed); memory.cpp then sets its own protection. ban: they can never be armed again (another view of
 // them exists).
 void forget(uint64_t addr, uint64_t size, bool ban);
+// memory.cpp: the protection of a range changed (mem::protect). Bumps map_epoch() so a large span that treated a read-only page as
+// stable refills before its next read.
+void note_map_change();
 // Section offsets [offset, offset + size) got another view (memory.cpp, heap_alias): those pages are banned in every region.
 void ban_section(uint64_t offset, uint64_t size);
 
@@ -116,5 +146,8 @@ uint64_t guard_faults();   // accesses that hit a guarded page (statistics)
 
 uint64_t faults();     // write faults handled so far (statistics)
 uint64_t fault_waits(); // rounds a fault spent waiting for another thread's release of the same page (statistics; stays 0 for foreign faults)
+// Arms of a VAMM range that were abandoned because the process-wide region table stayed busy past [memory] ww_arm_wait_ms
+// (statistics). An abandoned arm changes nothing: the caller reads the pool for that bind and retries on a later submission.
+uint64_t arm_busy_skips();
 
 }  // namespace nxrt::mem::ww

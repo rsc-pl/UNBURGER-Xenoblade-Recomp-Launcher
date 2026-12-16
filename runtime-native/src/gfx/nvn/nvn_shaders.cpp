@@ -39,6 +39,7 @@
 #include <nxrt/ftrace.h>
 #include <nxrt/config.h>
 #include <nxrt/gauge.h>
+#include <nxrt/host_path.h>
 #include <nxrt/log.h>
 
 #include <zstd.h>
@@ -1061,7 +1062,7 @@ const char* source_name(NvnSource s) {
 namespace {
 
 bool read_file(const std::string& path, std::string& out) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(host::path_from_utf8(path), std::ios::binary);
     if (!f) return false;
     std::ostringstream s;
     s << f.rdbuf();
@@ -1154,7 +1155,7 @@ uint64_t now_ms() {
 // hot_poll: only has to differ when the file changed (0: not there, which is not a change the poll acts on).
 int64_t file_mtime(const std::string& path) {
     std::error_code ec;
-    const auto t = std::filesystem::last_write_time(path, ec);
+    const auto t = std::filesystem::last_write_time(host::path_from_utf8(path), ec);
     if (ec) return 0;
     return static_cast<int64_t>(t.time_since_epoch().count());
 }
@@ -1359,8 +1360,8 @@ void ShaderCache::pack_build(size_t missing) {
 // ---- the on-demand translator: harness discovery --------------------------------------------------
 namespace {
 std::string env_str(const char* name) {
-    const char* v = std::getenv(name);
-    return (v && *v) ? std::string(v) : std::string();
+    std::string v;
+    return host::getenv_utf8(name, &v) ? v : std::string();
 }
 
 // The bytes of the control section the corpus manifest names: 0x880 for NVN1, the NVN2 header's own length (at
@@ -1380,7 +1381,7 @@ std::string resolve_ondemand_harness() {
     if (path.empty()) path = env_str("NXRT_NVN_SHADER_HARNESS");
     if (!path.empty()) {
         std::error_code ec;
-        if (std::filesystem::is_regular_file(path, ec)) return path;
+        if (std::filesystem::is_regular_file(host::path_from_utf8(path), ec)) return path;
         NXLOG_W("nvn", "on-demand shader harness %s: not a regular file; on-demand translation is off", path.c_str());
         return {};
     }
@@ -1389,7 +1390,7 @@ std::string resolve_ondemand_harness() {
     for (const char* rel : {"/work/shader-harness/spirv_harness", "/work/shader-harness/umu-harness"}) {
         std::string candidate = launcher + rel;
         std::error_code ec;
-        if (std::filesystem::is_regular_file(candidate, ec)) return candidate;
+        if (std::filesystem::is_regular_file(host::path_from_utf8(candidate), ec)) return candidate;
     }
     return {};
 }
@@ -1592,7 +1593,7 @@ void ShaderCache::note_order_locked(const std::string& hash, std::string& flush)
 void ShaderCache::flush_order(const std::string& lines) {
     if (lines.empty()) return;
     std::lock_guard lk(order_io_mu_);
-    std::ofstream f(order_path_, std::ios::binary | std::ios::app);
+    std::ofstream f(host::path_from_utf8(order_path_), std::ios::binary | std::ios::app);
     if (f) f << lines;
 }
 
@@ -1615,7 +1616,7 @@ ShaderCache::~ShaderCache() {
     if (pack_build_thread_.joinable()) pack_build_thread_.join();
     if (pack_file_) CloseHandle(static_cast<HANDLE>(pack_file_));
     if (!order_pending_.empty() && !order_path_.empty()) {
-        std::ofstream f(order_path_, std::ios::binary | std::ios::app);
+        std::ofstream f(host::path_from_utf8(order_path_), std::ios::binary | std::ios::app);
         if (f) f << order_pending_;
     }
 }
@@ -1687,18 +1688,19 @@ void dump_missing_block(const std::string& hash, const uint8_t* code, const uint
     std::lock_guard<std::mutex> lk(mu);
     if (!done.insert(hash).second) return;
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path dir_path = host::path_from_utf8(dir);
+    std::filesystem::create_directories(dir_path, ec);
     const ShaderControl c = read_control(control);
     const uint32_t ctrl_bytes = control_bytes(c, control);
     {
-        std::ofstream f(dir + "/code_" + hash + ".bin", std::ios::binary | std::ios::trunc);
+        std::ofstream f(dir_path / ("code_" + hash + ".bin"), std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(code), code_size);
     }
     {
-        std::ofstream f(dir + "/ctrl_" + hash + ".bin", std::ios::binary | std::ios::trunc);
+        std::ofstream f(dir_path / ("ctrl_" + hash + ".bin"), std::ios::binary | std::ios::trunc);
         f.write(reinterpret_cast<const char*>(control), ctrl_bytes);
     }
-    const std::string manifest = dir + "/manifest.tsv";
+    const std::filesystem::path manifest = dir_path / "manifest.tsv";
     const bool fresh = !std::filesystem::exists(manifest, ec);
     std::ofstream m(manifest, std::ios::app);
     if (fresh) m << kManifestHeader;
@@ -1953,19 +1955,35 @@ const ShaderInfo* ShaderCache::find_by_hash(const std::string& hash) {
 // ---- the on-demand translator -------------------------------------------------------------------------------------
 namespace {
 
-// One command-line argument, quoted the way CreateProcessA's split_cmdline expects (the harness and work paths may
-// contain spaces: an install below "Xenoblade 3" does).
+// One command-line argument quoted with the MSVC CRT/CommandLineToArgvW rules (the harness and work
+// paths may contain spaces: an install below "Xenoblade 3" does).
 std::string quote_arg(const std::string& a) {
     bool need = a.empty();
     for (char c : a)
         if (c == ' ' || c == '\t' || c == '"') need = true;
     if (!need) return a;
-    std::string out = "\"";
+    std::string out;
+    out.push_back('"');
+    size_t backslashes = 0;
     for (char c : a) {
-        if (c == '"') out += "\\\"";
-        else out += c;
+        if (c == '\\') {
+            ++backslashes;
+            continue;
+        }
+        if (c == '"') {
+            out.append(backslashes * 2 + 1, '\\');
+            out.push_back('"');
+            backslashes = 0;
+            continue;
+        }
+        if (backslashes) {
+            out.append(backslashes, '\\');
+            backslashes = 0;
+        }
+        out.push_back(c);
     }
-    out += '"';
+    out.append(backslashes * 2, '\\');
+    out.push_back('"');
     return out;
 }
 
@@ -2020,20 +2038,22 @@ void parse_harness_tsv(const std::string& text, std::map<std::string, OndemandRe
 
 bool write_file_atomic(const std::string& path, const void* data, size_t size) {
     const std::string tmp = path + ".tmp";
+    const std::filesystem::path fs_path = host::path_from_utf8(path);
+    const std::filesystem::path fs_tmp = host::path_from_utf8(tmp);
     {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        std::ofstream f(fs_tmp, std::ios::binary | std::ios::trunc);
         if (!f) return false;
         f.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
         if (!f) {
             std::error_code ec;
-            std::filesystem::remove(tmp, ec);
+            std::filesystem::remove(fs_tmp, ec);
             return false;
         }
     }
     std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
+    std::filesystem::rename(fs_tmp, fs_path, ec);
     if (ec) {
-        std::filesystem::remove(tmp, ec);
+        std::filesystem::remove(fs_tmp, ec);
         return false;
     }
     return true;
@@ -2164,11 +2184,11 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
     if (blocks.empty()) return;
 
     std::error_code ec;
-    std::filesystem::path base = std::filesystem::path(dir_) / ".ondemand";
+    std::filesystem::path base = host::path_from_utf8(dir_) / ".ondemand";
     std::filesystem::create_directories(base, ec);
     if (ec) {
         base = std::filesystem::temp_directory_path(ec);
-        if (ec) base = ".";
+        if (ec) base = host::path_from_utf8(".");
         base /= "nxrt-ondemand";
         std::filesystem::create_directories(base, ec);
     }
@@ -2207,23 +2227,42 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
     std::string fail = wrote ? std::string() : std::string("could not write the on-demand batch");
     std::map<std::string, OndemandResult> results;
     if (wrote && !ond_harness_.empty()) {
-        const std::string cmd = quote_arg(ond_harness_) + " --batch " + quote_arg(in.string()) + " --out " + quote_arg(out.string()) +
-                                " --jobs " + std::to_string(ond_jobs_) + " --no-val";
+        const std::string cmd = quote_arg(ond_harness_) + " --batch " + quote_arg(host::path_to_utf8(in)) + " --out " +
+                                quote_arg(host::path_to_utf8(out)) + " --jobs " + std::to_string(ond_jobs_) + " --no-val";
+#ifdef _WIN32
+        STARTUPINFOW si{};
+#else
         STARTUPINFOA si{};
+#endif
         si.cb = sizeof si;
         PROCESS_INFORMATION pi{};
-        HANDLE log = CreateFileA((work / "harness.log").string().c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+#ifdef _WIN32
+        const std::wstring log_path = widen(host::path_to_utf8(work / "harness.log"));
+        HANDLE log = CreateFileW(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
+        const std::string log_path = host::path_to_utf8(work / "harness.log");
+        HANDLE log = CreateFileA(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+#endif
         if (log != INVALID_HANDLE_VALUE) {
             si.dwFlags |= STARTF_USESTDHANDLES;
             si.hStdOutput = log;
             si.hStdError = log;
         }
+        const DWORD spawn_flags = CREATE_NEW_PROCESS_GROUP | ondemand_priority_class(ond_priority_);
+#ifdef _WIN32
+        const std::wstring wcmd = widen(cmd);
+        std::vector<wchar_t> cmdline(wcmd.begin(), wcmd.end());
+        cmdline.push_back(L'\0');
+        const std::wstring app = widen(ond_harness_);
+        if (CreateProcessW(app.c_str(), cmdline.data(), nullptr, nullptr, TRUE, spawn_flags, nullptr, nullptr, &si, &pi)) {
+#else
         std::vector<char> cmdline(cmd.begin(), cmd.end());
         cmdline.push_back('\0');
-        const DWORD spawn_flags = CREATE_NEW_PROCESS_GROUP | ondemand_priority_class(ond_priority_);
         if (CreateProcessA(ond_harness_.c_str(), cmdline.data(), nullptr, nullptr, TRUE, spawn_flags, nullptr, nullptr, &si,
                            &pi)) {
+#endif
             const ULONGLONG t0 = GetTickCount64();
             bool killed = false;
             for (;;) {
@@ -2263,7 +2302,7 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
 
     if (fail.empty()) {
         std::string text;
-        if (read_file((out / "results.tsv").string(), text)) parse_harness_tsv(text, results);
+        if (read_file(host::path_to_utf8(out / "results.tsv"), text)) parse_harness_tsv(text, results);
         else fail = "the harness wrote no results.tsv";
     }
 
@@ -2271,7 +2310,7 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
         // Keep the translator's own words: "harness exit code N" alone is not diagnosable, and the
         // work folder is removed after the batch.
         std::string text;
-        if (read_file((work / "harness.log").string(), text) && !text.empty()) {
+        if (read_file(host::path_to_utf8(work / "harness.log"), text) && !text.empty()) {
             constexpr size_t kTail = 2000;
             if (text.size() > kTail) text.erase(0, text.size() - kTail);
             NXLOG_W("nvn", "on-demand harness output (tail): %s", text.c_str());
@@ -2285,7 +2324,7 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
         auto r = results.find(h);
         if (fail.empty() && r != results.end() && (r->second.status == "ok" || r->second.status == "ok-retry")) {
             std::string spv;
-            if (read_file((out / (h + ".spv")).string(), spv) && !spv.empty() && spv.size() % 4 == 0) {
+            if (read_file(host::path_to_utf8(out / (h + ".spv")), spv) && !spv.empty() && spv.size() % 4 == 0) {
                 std::vector<uint32_t> words(spv.size() / 4);
                 std::memcpy(words.data(), spv.data(), spv.size());
                 auto info = std::make_unique<ShaderInfo>();
@@ -2295,6 +2334,7 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
                         why = "translated block hash does not match the request";
                     } else {
                         const bool persisted = write_file_atomic(dir_ + "/" + h + ".spv", info->spirv.data(), info->spirv.size() * 4);
+
                         // The cache's results.tsv is the same format as the harness's: keep the row for the next
                         // launch (and for a later Setup scan that asks which runtime blocks are still pending).
                         // Append it only after the `.spv` landed; if the append fails, remove the `.spv` so the
@@ -2303,7 +2343,7 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
                         bool row_written = false;
                         if (persisted) {
                             std::lock_guard lk(order_io_mu_);
-                            std::ofstream f(dir_ + "/results.tsv", std::ios::binary | std::ios::app);
+                            std::ofstream f(host::path_from_utf8(dir_ + "/results.tsv"), std::ios::binary | std::ios::app);
                             if (f) {
                                 f << r->second.raw << '\n';
                                 row_written = f.good();
@@ -2311,7 +2351,7 @@ void ShaderCache::run_ondemand_batch(const std::vector<std::string>& batch) {
                         }
                         if (persisted && !row_written) {
                             std::error_code ec;
-                            std::filesystem::remove(dir_ + "/" + h + ".spv", ec);   // never leave an orphan `.spv`
+                            std::filesystem::remove(host::path_from_utf8(dir_ + "/" + h + ".spv"), ec);   // never leave an orphan `.spv`
                         }
                         std::string flush;
                         {
@@ -2464,10 +2504,14 @@ const std::string& ShaderCache::dir() const { return dir_; }
 
 // The folder of the running executable, or "" when it cannot be read.
 static std::string exe_folder() {
+#ifdef _WIN32
+    return host::executable_dir_utf8();
+#else
     char buf[MAX_PATH];
     const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return {};
     return std::filesystem::path(buf).parent_path().string();
+#endif
 }
 
 namespace {
@@ -2521,7 +2565,7 @@ ShaderCache& shader_cache() {
         if (std::string exe = exe_folder(); !exe.empty()) candidates.push_back(exe + "/shader_cache/spirv");
         for (const std::string& dir : candidates) {
             std::error_code ec;
-            if (!std::filesystem::exists(dir + "/results.tsv", ec)) continue;
+            if (!std::filesystem::exists(host::path_from_utf8(dir + "/results.tsv"), ec)) continue;
             if (cache.open(dir)) return;
         }
         NXLOG_W("nvn", "no shader cache: set [nvn] shader_cache (NXRT_NVN_SHADER_CACHE) to a folder with results.tsv");

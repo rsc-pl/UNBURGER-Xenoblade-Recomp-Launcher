@@ -896,10 +896,13 @@ pub fn link_command(
         program: request.python.clone(),
         args,
         cwd: request.install_root.clone(),
-        env: vec![(
-            "XC2_PYTHON".into(),
-            request.python.to_string_lossy().into_owned(),
-        )],
+        env: vec![
+            (
+                "XC2_PYTHON".into(),
+                request.python.to_string_lossy().into_owned(),
+            ),
+            ("PYTHONDONTWRITEBYTECODE".into(), "1".into()),
+        ],
     })
 }
 

@@ -130,11 +130,37 @@ than silently overwriting it.
 ### Managed Python and Zig
 
 The release package ships a Windows embedded `python.exe`, which a native Linux host must not
-execute. The launcher creates one venv at `<install>/work/python-venv` from the host `python3`,
-installs `capstone`, `lz4` and `zstandard` without `sudo` or system site-packages, exposes the
-payload's pure-Python `nxrecomp` package and its sibling `games/` directory, and validates
-`import capstone, lz4.block, zstandard, nxrecomp` before the doctor proceeds. The interpreter is
-exported as `XC2_PYTHON` to package-mode engines. Checkout keeps the host interpreter.
+execute. An explicit `XC2_PYTHON` override is authoritative: a missing, non-ELF or unsupported
+path is reported rather than replaced, bundled payload interpreters are not used, and a venv
+recorded from another interpreter is replaced. Otherwise the launcher next verifies an upstream
+payload interpreter at `tools/python/bin/python3`: its path must stay inside the verified payload,
+its ELF must match the host architecture, its CPython ABI must be 3.10 through 3.14, its GLIBC
+requirement must not exceed 2.35, its PSF and bundled-tool licence files must exist, and its
+imports must pass. A verified payload interpreter is reused in place with its own site-packages
+and needs no venv or network.
+
+When the upstream payload carries no Linux interpreter, the launcher verifies the bundled managed
+Python payload beside its resources (`python-payload/` under
+`<exe_dir>/../share/xenoblade-launcher/`). Its deterministic `manifest.json` is pinned by SHA-256
+and lists every file with size and SHA-256, the CPython 3.13.18 version and
+`cpython-313-x86_64-linux-gnu` SOABI, the three pinned binary wheel releases, the `nxrecomp` and
+`games/` files and all licence texts. The verifier rejects a changed manifest, unlisted files or
+symlinks, a path escape, a wrong host machine or ABI, a GLIBC requirement above 2.35, missing
+licence notices, a non-executable interpreter, and failing imports. The payload carries no
+`Python.h`, bytecode or pip and is used in place offline without a venv, pip or network; the
+launcher does not copy it into a separate cache.
+
+Otherwise the launcher selects a native CPython 3.10 through 3.14 host interpreter, checking
+version, 64-bit host architecture, SOABI and venv/ensurepip support, and tries a compatible
+alternative on `PATH` or in a validated Homebrew prefix when the first candidate is unsupported.
+The managed venv at `<install>/work/python-venv` is created with `-E -s`; pip installs only the
+pinned `capstone==5.0.9`, `lz4==4.4.5` and `zstandard==0.25.0` binary wheels
+(`--only-binary=:all:`, `--no-deps`) without `sudo` or system site-packages, exposes the payload's
+pure-Python `nxrecomp` package and its sibling `games/` directory, and validates
+`import capstone, lz4.block, zstandard, nxrecomp` before the doctor proceeds. A replacement is
+staged and published only after validation; the previous venv is restored on failure. The
+resolved interpreter is exported as `XC2_PYTHON` to package-mode engines. Checkout keeps the host
+interpreter.
 
 Link requires a native Linux ELF `zig`. A PE `zig.exe` under Proton or Wine is not a fallback; it is
 reported as `MissingZig` with the rejected path. Zig still targets `x86_64-windows-gnu`, so the
@@ -220,7 +246,8 @@ manifest, logs and state root differ. A backend choice never changes the install
 | `build/exefs-patched/` | `m3_state.json` and `main` exist; drives the patched ExeFS rule |
 | `shader_cache/spirv/` | append-only; never invalidated by a re-run |
 | `work/adapters/` | pinned adapter; excluded from package replacement |
-| `work/python-venv/` | reused across runs; rebuilt only when the imports fail |
+| `work/python-venv/` | reused across runs when the imports succeed; a failed replacement leaves the previous tree in place |
+| launcher `python-payload/` | verified in place against its pinned manifest; never copied to a cache or modified |
 | `app/` payload | a verified current payload is reused; bootstrap replaces a missing, incomplete, older supported or unknown payload |
 | `game/`, `mods/`, `voice_subtitles/`, `save/`, `nxrt.ini` | player data; only explicit user actions change them |
 
@@ -257,11 +284,12 @@ The native shader preparation records its inputs in `prepare.signature.json` and
 cache identity in `prepare.state`. The key file names both graphics pipelines (parts, stream-out and
 no-fragment records) and compute pipelines; the preparation and the runtime prewarm cover both. A
 Play session appends shader programs and pipeline keys, and the runtime rewrites `prepare.state`
-for the same GPU, driver and pipeline cache. That growth does not block Play: the runtime prepares
-only the new entries during the next launch. A change to the executable, the translator salt, the
-key path, the GPU, the driver, the pipeline-cache UUID, the preparation scheme or the removal of
-`programs.bin`, `pipeline_keys.bin` or `pipeline_cache.bin` is an incompatibility: Setup prepares
-again, and Play waits for the preparation the current executable needs.
+for the same GPU, driver and pipeline cache. That growth does not block Play: the next launch
+prepares only when the appended records add a program or raster state the preparation did not
+cover. A change to the executable, the translator salt, the key path, the GPU, the driver, the
+pipeline-cache UUID, the preparation scheme or the removal of `programs.bin`, `pipeline_keys.bin` or
+`pipeline_cache.bin` is an incompatibility: Setup prepares again, and Play waits for the
+preparation the current executable needs.
 
 The pipeline prewarm itself is optional. When it exits non-zero or exceeds its 300 s bound, the
 launcher records the attempt (`prepare.failure.json`) and reports the installation as translated

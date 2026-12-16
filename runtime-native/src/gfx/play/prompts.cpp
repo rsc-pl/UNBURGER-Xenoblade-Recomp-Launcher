@@ -22,6 +22,7 @@
 #include <mutex>
 
 #include "nxrt/config.h"
+#include "nxrt/host_path.h"
 #include "nxrt/log.h"
 #include "nxrt/services.h"
 #include "nxrt/tex_override.h"
@@ -35,10 +36,8 @@ uint32_t get_u32(const uint8_t* p) { return uint32_t(p[0]) | (uint32_t(p[1]) << 
 
 std::filesystem::path exe_dir() {
 #ifdef _WIN32
-    char buf[MAX_PATH];
-    const DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return {};
-    return std::filesystem::path(buf).parent_path();
+    const std::string dir = host::executable_dir_utf8();
+    return dir.empty() ? std::filesystem::path() : host::path_from_utf8(dir);
 #else
     return {};
 #endif
@@ -86,7 +85,7 @@ bool IconPack::load_memory(std::vector<uint8_t> bytes) {
 
 bool IconPack::load_file(const std::string& path) {
     std::vector<uint8_t> b;
-    if (!read_file(path, b)) { err_ = "cannot read " + path; return false; }
+    if (!read_file(host::path_from_utf8(path), b)) { err_ = "cannot read " + path; return false; }
     return load_memory(std::move(b));
 }
 
@@ -140,7 +139,7 @@ void load_pack_locked(State& s) {
     s.pack_tried = true;
     std::vector<std::filesystem::path> cands;
     const std::string dir = config_get_str("prompts", "dir", "");
-    if (!dir.empty()) cands.push_back(std::filesystem::path(dir) / "prompt_icons.pak");
+    if (!dir.empty()) cands.push_back(host::path_from_utf8(dir) / "prompt_icons.pak");
     const std::filesystem::path ex = exe_dir();
     if (!ex.empty()) cands.push_back(ex / "prompts" / "prompt_icons.pak");
     std::error_code ec;
@@ -150,10 +149,10 @@ void load_pack_locked(State& s) {
         std::vector<uint8_t> b;
         if (!read_file(p, b)) continue;
         if (s.pack.load_memory(std::move(b))) {
-            NXLOG_I(kTag, "icon pack %s: %zu icons of %ux%u", p.string().c_str(), s.pack.size(), s.pack.width(), s.pack.height());
+            NXLOG_I(kTag, "icon pack %s: %zu icons of %ux%u", host::path_to_utf8(p).c_str(), s.pack.size(), s.pack.width(), s.pack.height());
             return;
         }
-        NXLOG_W(kTag, "icon pack %s: %s", p.string().c_str(), s.pack.error().c_str());
+        NXLOG_W(kTag, "icon pack %s: %s", host::path_to_utf8(p).c_str(), s.pack.error().c_str());
     }
     NXLOG_W(kTag, "no icon pack (prompt_icons.pak) found: the game's own button icons stay");
 }

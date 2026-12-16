@@ -13,14 +13,18 @@
 //!
 //! [`launcher_release`] replaces only the managed `.AppImage` that contains this launcher: one
 //! executable, verified before it is allowed to run, with the previous image kept for rollback.
-//! [`checksum`] parses `SHA256SUMS.txt` for the pinned Setup package. The original Windows
-//! launcher from an upstream package is skipped and never installed or executed.
+//! [`github`] reads the official release list and asset digests by default; an explicit JSON index
+//! remains available for development. [`checksum`] parses `SHA256SUMS.txt` for the pinned Setup
+//! package. The original Windows launcher from an upstream package is skipped and never installed
+//! or executed.
 
 use std::path::{Path, PathBuf};
 
 pub mod checksum;
+pub mod github;
 pub mod launcher_release;
 
+pub use github::{GitHubReleaseSource, GITHUB_RELEASES_API, GITHUB_RELEASES_PAGE};
 pub use launcher_release::{
     FileReleaseSource, HttpReleaseSource, ImageVerifier, InstallPlan, LauncherAsset,
     LauncherInstallOutcome, LauncherInstaller, LauncherMode, LauncherPaths, LauncherRelease,

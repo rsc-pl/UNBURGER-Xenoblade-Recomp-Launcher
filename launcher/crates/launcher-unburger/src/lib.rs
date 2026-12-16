@@ -44,10 +44,11 @@ pub use manager::{
 pub use manifest::{CompileState, InstalledUnburger, UnburgerManifest};
 pub use mods_ini::LanguageRestore;
 pub use profile::{
-    classify_asset, select_compatible_release, AssetKind, CandidateProbe, CompatibilityContext,
-    Edition, GithubAsset, GithubRelease, ProbeResult, SelectedRelease, SelectionError, AUTHOR,
-    MOD_DIR_NAME, REPO, REPO_URL, REQUIRED_LANGUAGE, TARGET_BUILD_ID_16, TARGET_BUILD_ID_40,
-    TARGET_GAME_VERSION, VOICE_PACK_CODE,
+    classify_asset, classify_repository_asset, select_compatible_release, AssetKind,
+    CandidateProbe, CompatibilityContext, Edition, GithubAsset, GithubRelease, ProbeResult,
+    RepositoryAssetStems, SelectedRelease, SelectionError, AUTHOR, MOD_DIR_NAME, REPO, REPO_URL,
+    REQUIRED_LANGUAGE, TARGET_BUILD_ID_16, TARGET_BUILD_ID_40, TARGET_GAME_VERSION,
+    VOICE_PACK_CODE,
 };
 pub use session::{
     UnburgerConsent, UnburgerInstallSession, UnburgerInstallSnapshot, UnburgerInstallSummary,

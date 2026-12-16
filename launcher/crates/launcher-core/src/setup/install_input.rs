@@ -56,25 +56,29 @@ fn exefs_romfs(install_root: &Path) -> GameInput {
     }
 }
 
-fn dump_candidate(root: &Path, game: GameKind) -> Option<PathBuf> {
+fn dump_complete(dir: &Path, game: GameKind) -> bool {
     let profile = game.profile();
+    let exefs = dir.join("exefs");
+    let romfs = dir.join("romfs");
+    let exefs_ok = profile
+        .modules
+        .iter()
+        .all(|module| exefs.join(module).is_file());
+    let romfs_ok = match profile.romfs_archive {
+        Some(archive) => romfs.join(archive).is_file(),
+        // XB1 has no verified RomFS archive name; the directory is the evidence.
+        None => romfs.is_dir(),
+    };
+    exefs_ok && romfs_ok
+}
+
+fn dump_candidate(root: &Path, game: GameKind) -> Option<PathBuf> {
     // A flat dump has `exefs/` and `romfs/` beside each other; a `.nup` extraction keeps them
-    // under `base/`. Both shapes are accepted by the upstream `--dump` argument.
-    for candidate in [root.to_path_buf(), root.join("base")] {
-        let exefs = candidate.join("exefs");
-        let romfs = candidate.join("romfs");
-        let exefs_ok = profile
-            .modules
-            .iter()
-            .all(|module| exefs.join(module).is_file());
-        let romfs_ok = match profile.romfs_archive {
-            Some(archive) => romfs.join(archive).is_file(),
-            // XB1 has no verified RomFS archive name; the directory is the evidence.
-            None => romfs.is_dir(),
-        };
-        if exefs_ok && romfs_ok {
-            return Some(candidate);
-        }
+    // under `base/` with `dlc/` and `updates/` beside `base/`. Return the selected root in both
+    // shapes so add-on lookup and the setup log keep the user-selected folder; the upstream
+    // `--dump` argument resolves `base/` only when it invokes the engine.
+    if dump_complete(root, game) || dump_complete(&root.join("base"), game) {
+        return Some(root.to_path_buf());
     }
     None
 }
@@ -217,16 +221,32 @@ mod tests {
     }
 
     #[test]
-    fn a_retained_dump_is_restored_when_the_root_is_not_ingested() {
+    fn a_retained_dump_is_restored_at_its_root_with_the_sibling_addons() {
         let root = temp("retained-dump");
-        let base = root.join("nup_dump").join("base");
+        let dump = root.join("nup_dump");
+        let base = dump.join("base");
         for module in GameKind::Xc3.profile().modules {
             write(&base.join("exefs").join(module), b"module");
         }
         write(&base.join("romfs").join("bf3.ard"), b"archive");
+        write(
+            &dump
+                .join("dlc")
+                .join("010074F013263001")
+                .join("romfs")
+                .join("data.bin"),
+            b"addon",
+        );
         assert_eq!(
             restore(GameKind::Xc3, &root),
-            InstallInputState::ValidImported(GameInput::Dump(base))
+            InstallInputState::ValidImported(GameInput::Dump(dump.clone()))
+        );
+        let input = restore(GameKind::Xc3, &root).input().cloned().unwrap();
+        assert!(
+            crate::setup::addon_dirs_for_input(&input, &root)
+                .into_iter()
+                .any(|dir| dir == dump.join("dlc") && dir.is_dir()),
+            "the restored input must keep the add-on folder beside base/"
         );
     }
 

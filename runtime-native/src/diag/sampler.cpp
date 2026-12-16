@@ -31,6 +31,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/log.h"
 #include "nxrt/symbols.h"
+#include "sampler.h"
 #include "stackwalk.h"
 
 namespace nxrt {
@@ -60,6 +61,9 @@ struct State {
     std::vector<std::string> offsets;    // [prof] sample_offsets: symbols whose frames are named symbol+0x<offset>
     double hz = 0;
     uint64_t total = 0, waiting = 0;
+    uint64_t run_samples = 0, attempts = 0, timeouts = 0, failed = 0, suspend_ns = 0, max_suspend_ns = 0;
+    double elapsed_s = 0;
+    std::chrono::steady_clock::time_point started_at, stopped_at;
     FILE* f = nullptr;
     std::unordered_map<uint64_t, std::string> cache;
 };
@@ -103,7 +107,13 @@ void loop() {
             HANDLE h = static_cast<HANDLE>(recs[i].host_handle);
             if (!h || recs[i].host_tid == GetCurrentThreadId()) continue;
             if (!s.only.empty() && std::find(s.only.begin(), s.only.end(), recs[i].name) == s.only.end()) continue;
-            if (SuspendThread(h) == static_cast<DWORD>(-1)) continue;
+            s.attempts++;
+            const auto suspend_start = std::chrono::steady_clock::now();
+            if (SuspendThread(h) == static_cast<DWORD>(-1)) {
+                if (GetLastError() == ERROR_TIMEOUT) s.timeouts++;
+                else s.failed++;
+                continue;
+            }
             CONTEXT tc{};
             tc.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
             if (GetThreadContext(h, &tc)) {
@@ -112,6 +122,10 @@ void loop() {
                 ok[i] = batch[i].n > 0;
             }
             ResumeThread(h);
+            const uint64_t suspend_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - suspend_start).count());
+            s.suspend_ns += suspend_ns;
+            if (suspend_ns > s.max_suspend_ns) s.max_suspend_ns = suspend_ns;
         }
         const std::vector<std::string> names = [&] {   // the names are copied: the records go away with the handles
             std::vector<std::string> n;
@@ -127,6 +141,7 @@ void loop() {
             std::string key(reinterpret_cast<const char*>(&x), offsetof(Sample, frames) + x.n * sizeof(uint64_t));
             s.agg[key]++;
             s.total++;
+            s.run_samples++;
             s.waiting += x.waiting;
         }
         if (std::chrono::steady_clock::now() - last_flush > std::chrono::seconds(3)) {   // the run may end without a normal shutdown: write as we go
@@ -234,6 +249,9 @@ void prof_sampler_start() {
         a = b + 1;
     }
     s.stop = false;
+    s.run_samples = s.attempts = s.timeouts = s.failed = s.suspend_ns = s.max_suspend_ns = 0;
+    s.elapsed_s = 0;
+    s.started_at = std::chrono::steady_clock::now();
     s.th = std::thread(loop);
     NXLOG_I("prof", "sampling profiler: %.0f Hz, output %s", s.hz, s.out.c_str());
 }
@@ -244,12 +262,32 @@ void prof_sampler_stop() {
     if (!s.th.joinable()) return;
     s.stop = true;
     s.th.join();
+    s.stopped_at = std::chrono::steady_clock::now();
+    s.elapsed_s = std::chrono::duration<double>(s.stopped_at - s.started_at).count();
     flush_samples(s);
     if (s.f) {
         std::fclose(s.f);
         s.f = nullptr;
     }
-    NXLOG_I("prof", "sampling profiler: samples written to %s", s.out.c_str());
+    const double achieved = s.elapsed_s > 0 ? s.run_samples / s.elapsed_s : 0;
+    NXLOG_I("prof", "sampling profiler: samples written to %s (%llu samples in %.2f s, %.0f Hz, %llu suspend timeouts, max suspension %.2f ms)",
+            s.out.c_str(), static_cast<unsigned long long>(s.run_samples), s.elapsed_s, achieved,
+            static_cast<unsigned long long>(s.timeouts), s.max_suspend_ns / 1e6);
 }
+
+namespace detail {
+SamplerStats sampler_stats() {
+    State& s = st();
+    SamplerStats out;
+    out.attempts = s.attempts;
+    out.samples = s.run_samples;
+    out.timeouts = s.timeouts;
+    out.failed = s.failed;
+    out.suspend_ns = s.suspend_ns;
+    out.max_suspend_ns = s.max_suspend_ns;
+    out.elapsed_s = s.elapsed_s;
+    return out;
+}
+}  // namespace detail
 
 }  // namespace nxrt

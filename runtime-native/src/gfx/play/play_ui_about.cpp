@@ -20,6 +20,7 @@
 #include "imgui.h"
 #include "nxrt/config.h"
 #include "nxrt/game.h"
+#include "nxrt/host_path.h"
 #include "nxrt/services.h"
 #include "play_ui.h"
 
@@ -33,20 +34,24 @@ namespace fs = std::filesystem;
 std::string absolute(const std::string& path) {
     if (path.empty()) return {};
     std::error_code ec;
-    const fs::path abs = fs::absolute(fs::path(path), ec);
-    return ec ? path : abs.lexically_normal().string();
+    const fs::path abs = fs::absolute(host::path_from_utf8(path), ec);
+    return ec ? path : host::path_to_utf8(abs.lexically_normal());
 }
 
 std::string exe_folder() {
+#ifdef _WIN32
+    return host::executable_dir_utf8();
+#else
     char buf[MAX_PATH * 2] = {};
     const DWORD n = GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof buf));
     if (n == 0 || n >= sizeof buf) return {};
     return fs::path(buf).parent_path().string();
+#endif
 }
 
 bool exists(const std::string& path) {
     std::error_code ec;
-    return !path.empty() && fs::exists(path, ec);
+    return !path.empty() && fs::exists(host::path_from_utf8(path), ec);
 }
 
 // The shader cache folder the NVN back end opens: [nvn] shader_cache, else ./shader_cache/spirv, else shader_cache/spirv beside the executable
@@ -68,7 +73,8 @@ std::string exefs_dir() {
     std::string var = game::info().id ? game::info().id : "";
     for (char& c : var) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     var += "_EXEFS";
-    if (const char* v = std::getenv(var.c_str()); v && *v) return absolute(v);
+    std::string v;
+    if (host::getenv_utf8(var.c_str(), &v) && !v.empty()) return absolute(v);
     if (exists("exefs/main")) return absolute("exefs");
     return absolute("game/exefs");
 }

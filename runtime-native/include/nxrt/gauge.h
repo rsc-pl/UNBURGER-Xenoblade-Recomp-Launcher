@@ -80,6 +80,8 @@ enum HitchPhase : int {
     kHpRenderPresent,       // render thread: the whole present
     kHpRenderLimiter,       //   of it: the frame limiter's wait
     kHpRenderAcquire,       //   of it: begin_frame (frame slot fence, swapchain image)
+    kHpRenderAcquireFence,  //     of it: vkWaitForFences on the frame slot
+    kHpRenderAcquireImage,  //     of it: vkAcquireNextImageKHR
     kHpRenderPresentEnd,    //   of it: end_frame (submit and vkQueuePresent)
     kHpFaults,              // any thread: the write-watch fault handler
     kHpGameBackpressure,    // game threads: present waiting for the render thread (present_ahead)
@@ -88,6 +90,12 @@ enum HitchPhase : int {
     kHpGameSvc,             // the game's presenting thread: inside system calls (the rest of its time between presents is guest code)
     kHpGameIpc,             //   of it: IPC requests (service calls, file reads)
     kHpGameWait,            //   of it: waits (SleepThread, WaitSynchronization, ArbitrateLock, WaitProcessWideKeyAtomic, WaitForAddress)
+    kHpGameWaitSleep,       //     SleepThread
+    kHpGameWaitSync,        //     WaitSynchronization
+    kHpGameWaitLock,        //     ArbitrateLock
+    kHpGameWaitCv,          //     WaitProcessWideKeyAtomic
+    kHpGameWaitAddr,        //     WaitForAddress
+    kHpGameHostWait,        // the game's presenting thread: waiting in nn::os::LockBusyMutex host code (outside an SVC)
     kHpCount
 };
 uint64_t hitch_ticks();                                  // QueryPerformanceCounter
@@ -106,6 +114,18 @@ bool hitch_on_render_thread();
 void hitch_note_game_present();
 // The calling thread has called hitch_note_game_present at least once: svc_dispatch times its system calls for the hitch line.
 bool hitch_on_game_present_thread();
+// Bounded attribution of a slow system call on the game's presenting thread: a fixed ring of the last calls (duration >= the caller's
+// threshold) is scanned only when a frame is slow, and the longest call overlapping that frame is shown with its primitive, target,
+// caller and thread. Copies into fixed storage; no allocation or logging here. Caller2 is the second main-module caller (0 if none).
+// cause is the optional fixed-size kernel wait breakdown (signal/handover/wake/reacquire and the producer's work summary);
+// null when the call has none.
+namespace kernel { struct WaitCause; }
+void hitch_note_guest_wait(uint32_t svc, uint64_t start_ticks, uint64_t end_ticks, uint64_t req_ns,
+                           uint64_t caller, uint64_t caller2, const char* thread_name, const char* target,
+                           const kernel::WaitCause* cause = nullptr);
+// The compact wait-cause text used by the slow-frame line: registration, signal, handover, wake and run
+// times, caller sites and the bounded producer work summary (signal and handover). Used by tests.
+std::string format_wait_cause_text(const kernel::WaitCause& cause);
 // The last `window_s` seconds of frame times as a compact block of text (frames, fps, 1% low, worst, per-second fps and worst ms, the worst
 // frames and the age of the last one). Allocates; never takes a lock another thread could hold: for the crash, freeze and memory reports.
 std::string frame_times_summary(double window_s = 30.0);

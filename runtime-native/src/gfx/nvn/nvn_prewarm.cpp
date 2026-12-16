@@ -71,6 +71,8 @@ struct Job {
     bool compute = false;                   // a compute pipeline, not a graphics key
     int state = 0;                          // 0 queued, 1 building, 2 done, 3 taken over by a draw (the worker skips it)
     bool in_queue = false, promoted = false;
+    bool taken = false;                     // a draw took the whole pipeline (state 2 with no pipe is then a success, not a failure)
+    bool built_ok = false;                  // the worker built a pipeline for this record (it may have gone into `up` for a linked draw)
     VkPipeline pipe = VK_NULL_HANDLE;
     VkPipelineLayout compute_layout = VK_NULL_HANDLE;   // the layout the ahead build used (a dispatch takes it only when it matches)
     std::shared_ptr<PipeUpgrade> up;        // a draw linked the key from parts meanwhile: the whole pipeline goes here and replaces that one
@@ -131,6 +133,23 @@ void load_file() {
         std::error_code ec;
         std::filesystem::remove(g_path, ec);                 // so the next record writes a fresh header
         return;
+    }
+    // A process that ended during an append can leave a partial record at the tail. The complete records before it are
+    // still valid; drop the tail so a later append starts on a record boundary.
+    {
+        std::error_code ec;
+        const std::uintmax_t bytes = std::filesystem::file_size(g_path, ec);
+        if (!ec && bytes >= 16) {
+            const std::uintmax_t payload = bytes - 16;
+            const std::uintmax_t rem = payload % sizeof(Rec);
+            if (rem != 0 && payload / sizeof(Rec) <= kMaxRecords) {
+                f.close();
+                std::filesystem::resize_file(g_path, bytes - rem, ec);
+                if (!ec) NXLOG_W(kTag, "%s: dropped %llu trailing bytes of a partial record", g_path.c_str(), static_cast<unsigned long long>(rem));
+                f.open(g_path, std::ios::binary);
+                if (!f || !f.seekg(16, std::ios::beg)) return;
+            }
+        }
     }
     Rec r;
     while (g_recs.size() < kMaxRecords && f.read(reinterpret_cast<char*>(&r), sizeof r)) {
@@ -206,6 +225,7 @@ void worker_main() {
             std::lock_guard<std::mutex> lk(g_mu);
             j->state = 2;
             if (p) {
+                j->built_ok = true;
                 ++g_stats.built;
                 if (j->compute) ++g_stats.compute_built;
                 // A create this fast did not compile anything: the driver already had the blob from its on-disk
@@ -230,6 +250,7 @@ void worker_main() {
             }
         }
         g_cv.notify_all();
+        compile_pace_after_build();         // yield to the guest while frames flow after the boot window
     }
 }
 
@@ -344,7 +365,7 @@ void prewarm_init() {
         if (boot)
             std::stable_partition(g_queue.begin(), g_queue.end(), [](const std::shared_ptr<Job>& j) { return j->compute; });
         const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        const int64_t want = config_get_int("nvn", "prewarm_threads", std::clamp<int64_t>(hw / 6, 1, 4));
+        const int64_t want = std::clamp<int64_t>(config_get_int("nvn", "prewarm_threads", std::clamp<int64_t>(hw / 6, 1, 4)), 1, 8);
         for (int64_t i = 0; i < want; ++i) g_workers.emplace_back(worker_main);
         g_saver = std::thread(saver_main);
         NXLOG_I(kTag, "prewarm: %zu recorded pipelines from %s (%zu compute), %zu worker threads; %s", g_recs.size(), g_path.c_str(), compute_recs,
@@ -484,6 +505,33 @@ bool prewarm_take_compute(const ShaderInfo* cs, VkPipelineLayout live_layout, Vk
     }
 }
 
+bool prewarm_covers_program(const ShaderInfo* const stages[6]) {
+    if (!stages || stages[3] || stages[4]) return false;        // tessellated programs are not recorded
+    prewarm_init();
+    const uint64_t h[3] = {stages[0] ? parse_hash(stages[0]->hash) : 0, stages[1] ? parse_hash(stages[1]->hash) : 0,
+                           stages[2] ? parse_hash(stages[2]->hash) : 0};
+    if (!h[0] && !h[1] && !h[2]) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_enabled) return false;
+    for (int i = 0; i < 3; ++i) {
+        if (!h[i]) continue;
+        auto range = g_by_any.equal_range(h[i]);
+        for (auto it = range.first; it != range.second; ++it) {
+            const std::shared_ptr<Job>& j = g_rec_jobs[it->second];
+            const Rec& r = g_recs[it->second];
+            if (!j) continue;
+            // A finished record with no pipeline and no draw that took one is a failed build or a shader the cache
+            // cannot translate: it does not cover the program, so the ordinary part path may still run ahead. A build
+            // delivered through `up` (a draw linked from parts meanwhile) has built_ok set and still covers it.
+            if (j->state == 2 && !j->pipe && !j->taken && !j->built_ok) continue;
+            // g_by_any finds a record by any one stage. Coverage needs the exact program: another key that only shares a
+            // stage does not build this program's pipeline.
+            if (r.h[0] == h[0] && r.h[1] == h[1] && r.h[2] == h[2]) return true;
+        }
+    }
+    return false;
+}
+
 size_t prewarm_program(const ShaderInfo* const stages[6]) {
     if (!stages || stages[3] || stages[4]) return 0;            // tessellated programs are not recorded
     prewarm_init();
@@ -536,6 +584,7 @@ bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<b
             if (!j->pipe) return false;                          // the build failed: the draw tries itself
             *out = j->pipe;
             j->pipe = VK_NULL_HANDLE;
+            j->taken = true;
             ++g_stats.taken;
             return true;
         }
@@ -655,7 +704,12 @@ void prewarm_program_shaders(const ShaderInfo* const stages[6]) {
         prewarm_compute_program(stages[5]);
         return;
     }
-    gpl_program(stages, prewarm_program(stages) != 0);
+    // Coverage must not depend on whether the recorded jobs were still queued when the game set the shaders: once the
+    // prewarm has built them they are state 2 and a promotion count would be zero, which used to queue the same
+    // program's shader parts again although its whole pipeline was already ready.
+    const bool covered = prewarm_covers_program(stages);
+    prewarm_program(stages);
+    gpl_program(stages, covered);
 }
 
 void flush_caches() { pipeline_cache_flush(); }

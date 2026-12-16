@@ -403,6 +403,7 @@ fn xcx_runtime_env(paths: &XcxPaths, log: &Path) -> BTreeMap<String, String> {
     if let Some(aoc) = paths.aoc_dir() {
         env.insert("NXRT_AOC_DIR".into(), aoc.to_string_lossy().into_owned());
     }
+    crate::setup::host_env::HostEnvironment::apply_runtime_env(&mut env);
     env
 }
 
@@ -745,10 +746,13 @@ pub fn xcx_staging_command(
         program: python.to_path_buf(),
         args,
         cwd: payload_root.to_path_buf(),
-        env: vec![(
-            "XC2_PYTHON".to_string(),
-            python.to_string_lossy().into_owned(),
-        )],
+        env: vec![
+            (
+                "XC2_PYTHON".to_string(),
+                python.to_string_lossy().into_owned(),
+            ),
+            ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
+        ],
     })
 }
 
@@ -884,7 +888,7 @@ pub fn probe_xcx_native_build(
 
 /// The explicit XBX build command. `XCX_INSTALL` is the only game-specific input; the script
 /// derives its runtime/upstream paths from its own location.
-pub fn xcx_native_build_command(script: &Path, install_root: &Path) -> AdapterCommand {
+pub fn xcx_native_build_command(script: &Path, install_root: &Path, jobs: u32) -> AdapterCommand {
     let mut env = vec![
         (
             "XCX_INSTALL".to_string(),
@@ -894,9 +898,11 @@ pub fn xcx_native_build_command(script: &Path, install_root: &Path) -> AdapterCo
         // source tree, which is a generated artifact.
         ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
     ];
+    super::native_build::append_native_job_env(&mut env, jobs);
     if let Some(pair) = crate::setup::native_runtime::runtime_build_env() {
         env.push(pair);
     }
+    env.extend(crate::setup::host_env::HostEnvironment::build_env_pairs());
     AdapterCommand {
         program: PathBuf::from("bash"),
         args: vec![script.to_string_lossy().into_owned()],
@@ -1044,6 +1050,7 @@ pub fn xcx_native_closure_hash_in(
 pub struct XcxLinkIdentity {
     pub stub: String,
     pub closure: String,
+    pub compiler: String,
 }
 
 impl XcxLinkIdentity {
@@ -1060,9 +1067,15 @@ impl XcxLinkIdentity {
         upstream: &Path,
         runtime_build: Option<&Path>,
     ) -> Self {
+        let compiler = crate::setup::native_build::native_compiler_identity_from_env();
         Self {
             stub: xcx_stub_hash(runtime_native),
             closure: xcx_native_closure_hash_in(runtime_native, upstream, runtime_build),
+            compiler: compiler
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
         }
     }
 }
@@ -1114,7 +1127,13 @@ pub fn write_xcx_native_manifest_in(
         .unwrap_or_default();
     let identity = XcxLinkIdentity::compute_in(runtime_native, upstream, runtime_build);
     let stub = identity.stub.clone();
-    let link = native_link_hash_with_closure(&abi, &stub, &identity.closure, &lift);
+    let compiler = crate::setup::native_build::native_compiler_identity_from_env();
+    let compiler_identity = compiler
+        .get("identity")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let link = native_link_hash_with_closure(&abi, &stub, &identity.closure, &lift, &compiler);
 
     let exe = install_root.join(XCX_EXECUTABLE);
     let artifact = elf_identity_named(&exe, XCX_EXECUTABLE)?;
@@ -1128,7 +1147,39 @@ pub fn write_xcx_native_manifest_in(
         .and_then(Value::as_u64)
         .unwrap_or_default();
 
-    let document = json!({
+    let manifest = install_root.join(XCX_NATIVE_MANIFEST_REL);
+    if let Ok(bytes) = fs::read(&manifest) {
+        if let Ok(existing) = serde_json::from_slice::<Value>(&bytes) {
+            let same_executable = existing
+                .get("artifact")
+                .and_then(|value| value.get("sha256"))
+                .and_then(Value::as_str)
+                .zip(artifact.get("sha256").and_then(Value::as_str))
+                .is_some_and(|(recorded, current)| recorded == current);
+            if same_executable {
+                if let Some(recorded) = existing.get("closure").and_then(Value::as_str) {
+                    if recorded != identity.closure {
+                        return Err(format!(
+                            "runtime closure changed after the build script's link (recorded {recorded}, current runtime is {}); rerun Setup so the executable is linked against the current archives.",
+                            identity.closure
+                        ));
+                    }
+                }
+                if let Some(recorded) = existing
+                    .get("compiler")
+                    .and_then(|value| value.get("identity"))
+                    .and_then(Value::as_str)
+                {
+                    if recorded != compiler_identity {
+                        return Err(format!(
+                            "compiler identity changed after the build script's link (recorded {recorded}, current is {compiler_identity}); rerun Setup so the executable is linked with the current compiler."
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let mut document = json!({
         "version": 1_u64,
         "target": "xcxns2",
         "lift": computed,
@@ -1140,7 +1191,10 @@ pub fn write_xcx_native_manifest_in(
         "artifact": artifact,
         "lift_reused_from": format!("{XCX_LIFT_RECORDS_REL} (per-module inputs verified)"),
     });
-    let manifest = install_root.join(XCX_NATIVE_MANIFEST_REL);
+    document
+        .as_object_mut()
+        .expect("manifest is an object")
+        .insert("compiler".into(), compiler);
     if let Some(parent) = manifest.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
@@ -1148,11 +1202,13 @@ pub fn write_xcx_native_manifest_in(
     let mut pretty = serde_json::to_string_pretty(&document)
         .map_err(|error| format!("could not serialize the native manifest: {error}"))?;
     pretty.push('\n');
-    let temporary = manifest.with_extension("json.tmp");
-    fs::write(&temporary, pretty)
-        .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
-    fs::rename(&temporary, &manifest)
-        .map_err(|error| format!("could not replace {}: {error}", manifest.display()))?;
+    if fs::read(&manifest).ok().as_deref() != Some(pretty.as_bytes()) {
+        let temporary = manifest.with_extension("json.tmp");
+        fs::write(&temporary, pretty)
+            .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
+        fs::rename(&temporary, &manifest)
+            .map_err(|error| format!("could not replace {}: {error}", manifest.display()))?;
+    }
 
     Ok(NativeManifestOutcome {
         manifest,
@@ -1231,9 +1287,19 @@ pub fn xcx_native_link_reusable_with(
         crate::setup::native_build::LinkIdentityState::Current(identity) => {
             xcx_native_link_reusable(install_root, Some(&identity.stub))
                 && xcx_native_closure_current(install_root, &identity.closure)
+                && crate::setup::native_build::native_compiler_current(
+                    install_root,
+                    &identity.compiler,
+                )
         }
         crate::setup::native_build::LinkIdentityState::Unavailable(_) => {
+            let compiler = crate::setup::native_build::native_compiler_identity_from_env();
+            let current = compiler
+                .get("identity")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             xcx_native_link_reusable(install_root, None)
+                && crate::setup::native_build::native_compiler_current(install_root, current)
         }
         crate::setup::native_build::LinkIdentityState::Invalid(_) => false,
     }
@@ -1478,5 +1544,26 @@ mod tests {
         for module in modules() {
             assert!(lift.modules.contains_key(*module), "{module}");
         }
+    }
+    #[test]
+    fn xcx_native_build_command_propagates_the_selected_job_count() {
+        let root = TempDir::new("command-jobs");
+        let root = &root.0;
+        let command = xcx_native_build_command(
+            Path::new("/repo/runtime-native/targets/xcxns2/native/build_native_boot.sh"),
+            root,
+            6,
+        );
+        assert_eq!(command.program, PathBuf::from("bash"));
+        assert_eq!(
+            command.env.first(),
+            Some(&(
+                "XCX_INSTALL".to_string(),
+                root.to_string_lossy().into_owned()
+            ))
+        );
+        let env: BTreeMap<String, String> = command.env.into_iter().collect();
+        assert_eq!(env.get("NXRT_LIFT_JOBS").map(String::as_str), Some("6"));
+        assert_eq!(env.get("NXRT_BUILD_JOBS").map(String::as_str), Some("6"));
     }
 }

@@ -7,8 +7,9 @@
 //!
 //! | component | required by | default location |
 //! |---|---|---|
-//! | native Python venv | every upstream Python step | `<install>/work/python-venv` |
-//! | pip dependencies | lift/ingest | inside that venv |
+//! | managed Python payload | every upstream Python step | launcher `share/.../python-payload` |
+//! | native Python venv | fallback when no payload is usable | `<install>/work/python-venv` |
+//! | pip dependencies | lift/ingest | inside the payload or venv |
 //! | native Zig (ELF) | native link | configurable tools root, else PATH |
 //! | shader harness (ELF) | shaders | configurable tools root, else `<install>/work/shader-harness` |
 //! | spirv-val | optional validation | not required: the package runs `--no-val` |
@@ -47,6 +48,10 @@ pub const HARNESS_EXECUTABLE: &str = "spirv_harness";
 /// produced by `shader-harness/build.sh`; it records the source identity and the SHA-256 of every
 /// bundled file. No single historical archive or executable hash is a production requirement.
 pub const HARNESS_MANIFEST_FILE: &str = "manifest.json";
+/// Launcher-owned record of which installed bundle is selected. The record names the directory
+/// and repeats the manifest identity, so Setup and Play follow the same verified bundle instead of
+/// relying on the version directory name.
+pub const HARNESS_SELECTION_FILE: &str = ".selected.json";
 /// File name of the release bundle (unpacked to the harness version directory). The SHA-256 is
 /// recorded after packaging in a sibling `.sha256` file and inside the manifest; it is not a
 /// historical constant.
@@ -187,6 +192,15 @@ impl HarnessManifest {
     }
 }
 
+/// The persisted selection under the shared harness root. It is a hint, not an authority: the
+/// directory it names is used only while its manifest still reports the recorded source identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct HarnessSelection {
+    schema: u32,
+    directory: String,
+    source_identity: String,
+}
+
 fn is_safe_manifest_path(path: &str) -> bool {
     if path.is_empty() || path.starts_with('/') || path.contains('\\') {
         return false;
@@ -285,7 +299,7 @@ impl ToolState {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProvisionSource {
-    /// Existing managed venv created by `setup::venv`.
+    /// Existing managed Python environment from `setup::venv` (payload interpreter or venv).
     ManagedVenv,
     /// A native tool already on the host (`zig`, `umu-run`, `spirv-val`).
     System,
@@ -439,10 +453,10 @@ impl ToolchainLayout {
         self.harness_dir(version).join(HARNESS_EXECUTABLE)
     }
 
-    /// Installed harness executables in preference order: the exact version directory first, then
-    /// manifest-identified rebuilds under digest-qualified directories (sorted, so the choice is
-    /// deterministic). Only existing files are returned; integrity is verified by
-    /// [`Self::find_installed_harness`] or [`verify_harness_directory`].
+    /// Installed harness executables in selection order. The recorded selection comes first, then
+    /// manifest-bearing bundles (newest first), then directory bundles without a usable manifest.
+    /// Only existing files are returned; integrity is verified by [`Self::find_installed_harness`]
+    /// or [`verify_harness_directory`].
     pub fn installed_harness_candidates(&self) -> Vec<PathBuf> {
         self.harness_directories()
             .into_iter()
@@ -451,8 +465,10 @@ impl ToolchainLayout {
             .collect()
     }
 
-    /// Harness directories in preference order. The exact version directory comes first, then
-    /// digest-qualified rebuilds by name.
+    /// Harness directories in selection order. A recorded verified selection is first. Other
+    /// directories that carry a usable manifest follow, newest install first, so a version string
+    /// on the directory name never decides the bundle. Directories without a usable manifest come
+    /// last and are only a legacy fallback.
     fn harness_directories(&self) -> Vec<PathBuf> {
         let harness_root = self.root.join("harness");
         let mut dirs = Vec::new();
@@ -464,11 +480,84 @@ impl ToolchainLayout {
             }
         }
         dirs.sort();
-        dirs.sort_by_key(|dir| {
-            let exact = dir.file_name().and_then(|name| name.to_str()) == Some(HARNESS_VERSION);
-            (!exact, dir.clone())
-        });
-        dirs
+        let (mut verified, mut other): (Vec<PathBuf>, Vec<PathBuf>) = dirs
+            .into_iter()
+            .partition(|dir| HarnessManifest::from_path(&dir.join(HARNESS_MANIFEST_FILE)).is_ok());
+        let newest_first = |a: &PathBuf, b: &PathBuf| {
+            directory_freshness(b)
+                .cmp(&directory_freshness(a))
+                // Descending names break a tie in favour of a digest-qualified install over the
+                // bare version directory, which keeps the choice deterministic without a marker.
+                .then_with(|| b.cmp(a))
+        };
+        verified.sort_by(newest_first);
+        other.sort_by(newest_first);
+        let mut ordered = verified;
+        ordered.extend(other);
+        if let Some(selected) = self.selected_directory() {
+            if let Some(index) = ordered.iter().position(|dir| dir == &selected) {
+                let selected = ordered.remove(index);
+                ordered.insert(0, selected);
+            }
+        }
+        ordered
+    }
+
+    fn selection_path(&self) -> PathBuf {
+        self.root.join("harness").join(HARNESS_SELECTION_FILE)
+    }
+
+    /// The recorded selection, when its directory still carries the same manifest identity and
+    /// executable. A stale or incomplete record is ignored, never used to force a bundle.
+    fn selected_directory(&self) -> Option<PathBuf> {
+        let bytes = fs::read(self.selection_path()).ok()?;
+        let selection: HarnessSelection = serde_json::from_slice(&bytes).ok()?;
+        if selection.schema != 1
+            || selection.directory.is_empty()
+            || selection.directory.contains(['/', '\\'])
+            || matches!(selection.directory.as_str(), "." | "..")
+        {
+            return None;
+        }
+        let dir = self.root.join("harness").join(&selection.directory);
+        if !dir.is_dir() {
+            return None;
+        }
+        let manifest = HarnessManifest::from_path(&dir.join(HARNESS_MANIFEST_FILE)).ok()?;
+        if manifest.source_identity() != selection.source_identity
+            || !dir.join(HARNESS_EXECUTABLE).is_file()
+        {
+            return None;
+        }
+        Some(dir)
+    }
+
+    /// Record the selected bundle for later Setup and Play calls. A write failure leaves the
+    /// existing selection in place; it never changes which verified bundle is usable.
+    fn record_selection(&self, dir: &Path, manifest: &HarnessManifest) {
+        let Some(directory) = dir.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let selection = HarnessSelection {
+            schema: 1,
+            directory: directory.to_string(),
+            source_identity: manifest.source_identity(),
+        };
+        let selection_path = self.selection_path();
+        let Some(parent) = selection_path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec_pretty(&selection) else {
+            return;
+        };
+        let temporary = parent.join(format!(".selected-{}.json.tmp", std::process::id()));
+        if fs::write(&temporary, bytes).is_err() {
+            return;
+        }
+        let _ = fs::rename(&temporary, selection_path);
     }
 
     pub fn umu(&self) -> PathBuf {
@@ -491,26 +580,31 @@ impl ToolchainLayout {
         let manifest = HarnessManifest::from_path(&source.join(HARNESS_MANIFEST_FILE))?;
         verify_harness_directory(source, &manifest, true)?;
         if let Some(existing) = self.matching_install(&manifest) {
+            self.record_selection(&existing, &manifest);
             return Ok(existing.join(HARNESS_EXECUTABLE));
         }
         let dest = self.destination_for(&manifest);
         if dest.exists() {
-            // A concurrent install by the same identity won the rename; reuse it.
+            // A concurrent install by the same identity won the rename; reuse it when its payload
+            // still verifies. An incomplete copy is never treated as installed.
             if let Ok(existing_manifest) =
                 HarnessManifest::from_path(&dest.join(HARNESS_MANIFEST_FILE))
             {
-                if existing_manifest.source_digest == manifest.source_digest
-                    && existing_manifest.executable_sha256 == manifest.executable_sha256
+                if existing_manifest.source_identity() == manifest.source_identity()
+                    && verify_harness_directory(&dest, &existing_manifest, true).is_ok()
                 {
+                    self.record_selection(&dest, &existing_manifest);
                     return Ok(dest.join(HARNESS_EXECUTABLE));
                 }
             }
             return Err(ToolchainError::Conflict(format!(
-                "{} already exists with a different harness identity",
+                "{} already exists with a different or incomplete harness identity",
                 dest.display()
             )));
         }
-        self.copy_installed_tree(source, &dest, &manifest)
+        let installed = self.copy_installed_tree(source, &dest, &manifest)?;
+        self.record_selection(&dest, &manifest);
+        Ok(installed)
     }
 
     /// Install a harness from a `.tar.xz` release bundle.
@@ -589,13 +683,27 @@ impl ToolchainLayout {
         }
         if let Some(existing) = self.matching_install(&manifest) {
             let _ = fs::remove_dir_all(&tmp);
+            self.record_selection(&existing, &manifest);
             return Ok(existing.join(HARNESS_EXECUTABLE));
         }
         let dest = self.destination_for(&manifest);
         if dest.exists() {
+            // A concurrent install by the same identity won the rename; reuse it when its payload
+            // still verifies. An incomplete copy is never treated as installed.
+            if let Ok(existing_manifest) =
+                HarnessManifest::from_path(&dest.join(HARNESS_MANIFEST_FILE))
+            {
+                if existing_manifest.source_identity() == manifest.source_identity()
+                    && verify_harness_directory(&dest, &existing_manifest, true).is_ok()
+                {
+                    let _ = fs::remove_dir_all(&tmp);
+                    self.record_selection(&dest, &existing_manifest);
+                    return Ok(dest.join(HARNESS_EXECUTABLE));
+                }
+            }
             let _ = fs::remove_dir_all(&tmp);
             return Err(ToolchainError::Conflict(format!(
-                "{} already exists with a different harness identity",
+                "{} already exists with a different or incomplete harness identity",
                 dest.display()
             )));
         }
@@ -613,6 +721,7 @@ impl ToolchainLayout {
                 dest.display()
             ))
         })?;
+        self.record_selection(&dest, &manifest);
         Ok(dest.join(HARNESS_EXECUTABLE))
     }
 
@@ -649,7 +758,9 @@ impl ToolchainLayout {
         Ok(dest.join(HARNESS_EXECUTABLE))
     }
 
-    /// An installed bundle whose manifest has the same source identity and executable.
+    /// An installed bundle with the same verified content identity (contract and source digest)
+    /// whose payload still verifies. An equivalent rebuild on another compatible SDK is reused;
+    /// an incomplete or altered copy is never selected.
     pub fn matching_install(&self, manifest: &HarnessManifest) -> Option<PathBuf> {
         let harness_root = self.root.join("harness");
         let mut candidates = Vec::new();
@@ -664,33 +775,47 @@ impl ToolchainLayout {
         candidates.into_iter().find(|dir| {
             HarnessManifest::from_path(&dir.join(HARNESS_MANIFEST_FILE))
                 .map(|installed| {
-                    installed.source_digest == manifest.source_digest
-                        && installed.executable_sha256 == manifest.executable_sha256
-                        && dir.join(HARNESS_EXECUTABLE).is_file()
+                    installed.source_identity() == manifest.source_identity()
+                        && verify_harness_directory(dir, &installed, true).is_ok()
                 })
                 .unwrap_or(false)
         })
     }
 
+    /// Choose a directory for a bundle that has no verified matching install. The exact version
+    /// directory is used when it is free; otherwise a digest-qualified sibling is used. If that
+    /// sibling already exists without being a verified match (an incomplete or different install),
+    /// a numbered sibling is chosen so provisioning never overwrites or deletes it.
     fn destination_for(&self, manifest: &HarnessManifest) -> PathBuf {
         let primary = self.harness_dir(HARNESS_VERSION);
         if !primary.exists() {
             return primary;
         }
         let short = &manifest.source_digest[..manifest.source_digest.len().min(12)];
-        self.harness_dir(&format!("{HARNESS_VERSION}-{short}"))
+        let digest_dir = self.harness_dir(&format!("{HARNESS_VERSION}-{short}"));
+        if !digest_dir.exists() {
+            return digest_dir;
+        }
+        for suffix in 2..=99 {
+            let candidate = self.harness_dir(&format!("{HARNESS_VERSION}-{short}-{suffix}"));
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+        digest_dir
     }
 
-    /// The installed harness to use, preferring a manifest-bearing bundle and accepting an older
-    /// manifest-less ELF only when no bundle is available. The returned manifest lets callers
-    /// derive the cache compatibility identity without hashing the executable.
+    /// The installed harness to use. The recorded selection wins, then a manifest-bearing bundle
+    /// whose payload still verifies, newest install first. A version directory name alone never
+    /// selects a bundle, so an older same-version directory cannot override a newer verified one.
+    /// A manifest-less ELF in the exact version directory is accepted only when no verified bundle
+    /// exists. The returned manifest lets callers derive the cache compatibility identity without
+    /// hashing the executable again.
     pub fn find_installed_harness(&self) -> Option<(PathBuf, Option<HarnessManifest>)> {
         for dir in self.harness_directories() {
             if let Ok(manifest) = HarnessManifest::from_path(&dir.join(HARNESS_MANIFEST_FILE)) {
                 let exe = dir.join(HARNESS_EXECUTABLE);
-                if exe.is_file()
-                    && sha256_file(&exe).is_ok_and(|sha| sha == manifest.executable_sha256)
-                {
+                if exe.is_file() && verify_harness_directory(&dir, &manifest, false).is_ok() {
                     return Some((exe, Some(manifest)));
                 }
             }
@@ -779,6 +904,43 @@ pub fn verify_harness_directory(
     Ok(())
 }
 
+/// Read the harness manifest that a release bundle will install.
+///
+/// The package ships `manifest.json` beside the archive, so that copy is used when it parses. An
+/// explicit developer bundle that has no sibling manifest is inspected with `tar -O`, which reads
+/// the same generated manifest without extracting the payload. Installation still verifies the
+/// extracted payload against that manifest; this function only identifies what the bundle contains.
+pub fn harness_manifest_from_archive(archive: &Path) -> Result<HarnessManifest, ToolchainError> {
+    let dir = archive.parent().unwrap_or(Path::new("."));
+    for candidate in [
+        dir.join(HARNESS_MANIFEST_FILE),
+        PathBuf::from(format!("{}.manifest.json", archive.display())),
+    ] {
+        if candidate.is_file() {
+            if let Ok(manifest) = HarnessManifest::from_path(&candidate) {
+                return Ok(manifest);
+            }
+        }
+    }
+    let output = Command::new("tar")
+        .arg("-xJf")
+        .arg(archive)
+        .arg("-O")
+        .arg("--wildcards")
+        .arg("*/manifest.json")
+        .output()
+        .map_err(|error| {
+            ToolchainError::Io(format!("could not inspect {}: {error}", archive.display()))
+        })?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(ToolchainError::Artifact(format!(
+            "{} does not contain a readable harness manifest",
+            archive.display()
+        )));
+    }
+    HarnessManifest::parse(&output.stdout)
+}
+
 /// Where the release bundle is looked for, in priority order. This is how a packaged launcher
 /// finds its own artifact without a network download and without inventing a URL.
 ///
@@ -853,23 +1015,35 @@ pub fn legacy_harness_dirs(layout: &ToolchainLayout) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Ensure a compatible harness is installed, provisioning it from the bundled current-source
-/// bundle when it is missing. An installed harness with a matching manifest is preferred over a
-/// manifest-less install, so an older cache is not reused when a verified bundle is available.
-/// Never downloads over the network.
+/// Ensure a compatible harness is installed.
+///
+/// When a release bundle is present, its manifest is the authority. An installed bundle with the
+/// same verified source identity is reused, even when its directory name differs;
+/// otherwise the bundle is installed beside the existing directories. A same-version directory
+/// with different contents therefore cannot override the packaged translator, and an incomplete
+/// install is not selected. When no bundle is present, the recorded selection or newest verified
+/// install is reused, with the manifest-less exact-version directory as the legacy fallback. Never
+/// downloads over the network and never deletes an installed bundle.
 pub fn ensure_harness(layout: &ToolchainLayout) -> Result<PathBuf, ToolchainError> {
+    if let Some(archive) = find_harness_archive(layout) {
+        let manifest = harness_manifest_from_archive(&archive)?;
+        if let Some(existing) = layout.matching_install(&manifest) {
+            let path = existing.join(HARNESS_EXECUTABLE);
+            layout.record_selection(&existing, &manifest);
+            return Ok(path);
+        }
+        let expected = sibling_archive_sha256(&archive);
+        return layout.install_harness_from_archive(&archive, expected.as_deref());
+    }
     if let Some((path, Some(manifest))) = layout.find_installed_harness() {
         let dir = path.parent().unwrap_or(Path::new("."));
         // The install is reused only when every manifest file is present and intact. A partial
-        // extraction or a deleted runtime file falls through to provisioning instead of failing
-        // later in the translator spawn.
+        // extraction or a deleted runtime file falls through instead of failing later in the
+        // translator spawn.
         if verify_harness_directory(dir, &manifest, true).is_ok() {
+            layout.record_selection(dir, &manifest);
             return Ok(path);
         }
-    }
-    if let Some(archive) = find_harness_archive(layout) {
-        let expected = sibling_archive_sha256(&archive);
-        return layout.install_harness_from_archive(&archive, expected.as_deref());
     }
     if let Some((path, None)) = layout.find_installed_harness() {
         // A manifest-less ELF under the exact version directory is an older install. It remains
@@ -998,7 +1172,7 @@ fn detect_python(inputs: &ToolchainInputs<'_>) -> ToolStatus {
             path: path.map(Path::to_path_buf),
             sha256: None,
             detail: format!(
-                "{} is a native Linux interpreter (managed venv)",
+                "{} is a native Linux interpreter (managed Python environment)",
                 path.unwrap().display()
             ),
             provision: None,
@@ -1010,7 +1184,7 @@ fn detect_python(inputs: &ToolchainInputs<'_>) -> ToolStatus {
             version: None,
             path: path.map(Path::to_path_buf),
             sha256: None,
-            detail: "no native Python venv was found; Setup creates <install>/work/python-venv from the host python3. A Windows python.exe is never executed".into(),
+            detail: "no native Python environment was found; Setup reuses the verified bundled managed Python payload, a verified upstream payload interpreter, or creates <install>/work/python-venv from the host python3. A Windows python.exe is never executed".into(),
             provision: Some(ProvisionPlan {
                 source: ProvisionSource::ManagedVenv,
                 url: None,
@@ -1022,8 +1196,9 @@ fn detect_python(inputs: &ToolchainInputs<'_>) -> ToolStatus {
                     .join("<install>-work-python-venv"),
                 automatic: true,
                 steps: vec![
-                    "create the venv from a native python3 (setup::venv::ensure_venv)".into(),
-                    "install capstone, lz4, zstandard and the payload's nxrecomp".into(),
+                    "reuse the verified bundled managed Python payload (python-payload/manifest.json) when present".into(),
+                    "otherwise reuse the verified upstream payload interpreter when it ships a native ELF python3 (setup::venv::verify_payload_python)".into(),
+                    "otherwise create the venv from a native python3 and install the pinned binary wheels for capstone, lz4 and zstandard with the payload's nxrecomp".into(),
                 ],
             }),
         }
@@ -1043,10 +1218,10 @@ fn detect_pip(inputs: &ToolchainInputs<'_>) -> ToolStatus {
         path: None,
         sha256: None,
         detail: if usable {
-            "validated when the managed venv was provisioned (capstone, lz4, zstandard, nxrecomp)"
+            "validated against the managed Python environment (capstone, lz4, zstandard, nxrecomp)"
                 .into()
         } else {
-            "the dependencies live inside the managed venv; they are validated when it is created"
+            "the dependencies live inside the managed Python environment (payload interpreter or venv); they are validated before use"
                 .into()
         },
         provision: None,
@@ -1411,6 +1586,14 @@ pub fn sha256_file(path: &Path) -> Result<String, ToolchainError> {
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// Installation freshness of a harness directory. The directory mtime records when the bundle was
+/// unpacked or copied; a manifest-bearing install that is older than another is not preferred.
+fn directory_freshness(dir: &Path) -> std::time::SystemTime {
+    fs::metadata(dir)
+        .and_then(|metadata| metadata.modified())
+        .unwrap_or(std::time::UNIX_EPOCH)
 }
 
 /// True for a native ELF file. A Windows PE (`.exe`) returns false.
@@ -1782,6 +1965,41 @@ mod tests {
         assert!(layout.install_harness_from_dir(&source).is_err());
     }
 
+    #[test]
+    fn an_equivalent_rebuild_reuses_the_install_and_its_cache_identity() {
+        let root = TempDir::new("install-rebuild");
+        let layout = ToolchainLayout::new(&root.0);
+        let source = root.0.join("source");
+        let first = fixture_harness(&source);
+        let installed = layout.install_harness_from_dir(&source).unwrap();
+
+        // A compatible SDK rebuild changes the executable and runtime bytes while the translator
+        // source identity stays the same. It is the same translator and the same translated-shader
+        // cache identity, so the installed bundle is reused instead of copied again.
+        fs::write(
+            source.join(HARNESS_EXECUTABLE),
+            b"\x7fELF\x02\x01\x01\x00rebuild",
+        )
+        .unwrap();
+        fs::write(source.join("libhostfxr.so"), b"runtime-rebuild").unwrap();
+        let rebuilt = write_manifest(&source, "fixture-source");
+        assert_ne!(first.executable_sha256, rebuilt.executable_sha256);
+        assert_eq!(first.source_identity(), rebuilt.source_identity());
+
+        assert_eq!(layout.install_harness_from_dir(&source).unwrap(), installed);
+        assert_eq!(harness_directory_count(&layout), 1);
+        assert_eq!(
+            fs::read(&installed).unwrap(),
+            b"\x7fELF\x02\x01\x01\x00fixture"
+        );
+        assert_eq!(
+            HarnessManifest::from_path(&installed.with_file_name(HARNESS_MANIFEST_FILE))
+                .unwrap()
+                .source_identity(),
+            "1-fixture-source"
+        );
+    }
+
     fn make_release_archive(dir: &Path, files: &[(&str, &[u8])], digest: &str) -> PathBuf {
         let staging = dir.join("staging");
         let dist = staging.join("dist");
@@ -1805,6 +2023,33 @@ mod tests {
             .unwrap();
         assert!(status.success(), "tar must create the synthetic bundle");
         archive
+    }
+
+    fn packaged_archive(
+        layout: &ToolchainLayout,
+        root: &Path,
+        files: &[(&str, &[u8])],
+        digest: &str,
+    ) -> PathBuf {
+        let archive = make_release_archive(root, files, digest);
+        let dest = layout
+            .root
+            .join("shader-harness")
+            .join(HARNESS_ARCHIVE_NAME);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::rename(&archive, &dest).unwrap();
+        dest
+    }
+
+    fn harness_directory_count(layout: &ToolchainLayout) -> usize {
+        fs::read_dir(layout.root.join("harness"))
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .count()
+            })
+            .unwrap_or_default()
     }
 
     fn no_extract_leftovers(layout: &ToolchainLayout) {
@@ -1939,6 +2184,117 @@ mod tests {
         // The manifest-bearing bundle wins during detection.
         assert_eq!(layout.find_installed_harness().unwrap().0, installed);
         no_extract_leftovers(&layout);
+    }
+
+    #[test]
+    fn a_packaged_bundle_identity_outranks_an_older_same_version_directory() {
+        let root = TempDir::new("content-select");
+        let layout = ToolchainLayout::new(&root.0);
+        let exact = layout.harness_dir(HARNESS_VERSION);
+        let older = fixture_harness(&exact);
+        assert_eq!(older.source_digest, "fixture-source");
+        packaged_archive(
+            &layout,
+            &root.0,
+            &[
+                (HARNESS_EXECUTABLE, b"\x7fELF\x02\x01\x01\x00packaged"),
+                ("libhostfxr.so", b"runtime-packaged"),
+            ],
+            "packaged-source",
+        );
+
+        let selected = ensure_harness(&layout).unwrap();
+        let selected_dir = selected.parent().unwrap();
+        assert_ne!(selected_dir, exact);
+        let manifest =
+            HarnessManifest::from_path(&selected_dir.join(HARNESS_MANIFEST_FILE)).unwrap();
+        assert_eq!(manifest.source_digest, "packaged-source");
+        assert_eq!(manifest.source_identity(), "1-packaged-source");
+
+        // The older exact-version bundle is preserved untouched.
+        assert_eq!(
+            HarnessManifest::from_path(&exact.join(HARNESS_MANIFEST_FILE))
+                .unwrap()
+                .source_digest,
+            "fixture-source"
+        );
+        assert_eq!(
+            fs::read(exact.join(HARNESS_EXECUTABLE)).unwrap(),
+            b"\x7fELF\x02\x01\x01\x00fixture"
+        );
+
+        // The recorded selection makes Setup and Play choose the packaged bundle.
+        assert_eq!(layout.find_installed_harness().unwrap().0, selected);
+        assert_eq!(
+            layout.installed_harness_candidates().first(),
+            Some(&selected)
+        );
+        assert_eq!(
+            fs::read(selected_dir.join("libhostfxr.so")).unwrap(),
+            b"runtime-packaged"
+        );
+    }
+
+    #[test]
+    fn a_bundle_with_the_packaged_identity_is_reused_without_a_second_install() {
+        let root = TempDir::new("content-reuse");
+        let layout = ToolchainLayout::new(&root.0);
+        let archive = packaged_archive(
+            &layout,
+            &root.0,
+            &[
+                (HARNESS_EXECUTABLE, b"\x7fELF\x02\x01\x01\x00same"),
+                ("libhostfxr.so", b"runtime-same"),
+            ],
+            "same-source",
+        );
+        let first = ensure_harness(&layout).unwrap();
+        assert_eq!(harness_directory_count(&layout), 1);
+        let manifest =
+            HarnessManifest::from_path(&first.parent().unwrap().join(HARNESS_MANIFEST_FILE))
+                .unwrap();
+        assert_eq!(manifest.source_identity(), "1-same-source");
+
+        // The installed bundle is the packaged identity; removing the archive must not force a
+        // reinstall or a second directory.
+        fs::remove_file(&archive).unwrap();
+        assert_eq!(ensure_harness(&layout).unwrap(), first);
+        assert_eq!(harness_directory_count(&layout), 1);
+    }
+
+    #[test]
+    fn an_incomplete_install_is_not_selected_and_is_preserved_beside_a_new_bundle() {
+        let root = TempDir::new("content-incomplete");
+        let layout = ToolchainLayout::new(&root.0);
+        let exact = layout.harness_dir(HARNESS_VERSION);
+        fixture_harness(&exact);
+        fs::remove_file(exact.join("libhostfxr.so")).unwrap();
+
+        assert!(layout.find_installed_harness().is_none());
+        let inputs = ToolchainInputs {
+            search_zig_path: false,
+            search_path: false,
+            ..ToolchainInputs::new(&layout)
+        };
+        assert_eq!(
+            detect(&inputs).tool(ToolId::ShaderHarness).unwrap().state,
+            ToolState::Blocked
+        );
+
+        packaged_archive(
+            &layout,
+            &root.0,
+            &[
+                (HARNESS_EXECUTABLE, b"\x7fELF\x02\x01\x01\x00complete"),
+                ("libhostfxr.so", b"runtime-complete"),
+            ],
+            "complete-source",
+        );
+        let selected = ensure_harness(&layout).unwrap();
+        assert_ne!(selected.parent().unwrap(), exact);
+        assert!(selected.with_file_name("libhostfxr.so").is_file());
+        assert!(!exact.join("libhostfxr.so").exists());
+        assert_eq!(layout.find_installed_harness().unwrap().0, selected);
     }
 
     #[test]

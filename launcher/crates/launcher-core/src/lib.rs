@@ -27,6 +27,7 @@ pub mod diagnostics;
 pub mod game;
 pub mod locale;
 pub mod mods;
+pub mod platform;
 pub mod proton_manager;
 pub mod runtime;
 pub mod sched;

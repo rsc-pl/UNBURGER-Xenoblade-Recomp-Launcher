@@ -121,6 +121,10 @@ impl SettingDef {
                 "off" | "0" | "false" => "off".into(),
                 _ => "auto".into(),
             },
+            "settings.prep_mode" => match v.to_ascii_lowercase().as_str() {
+                "smooth" => "smooth".into(),
+                _ => "balanced".into(),
+            },
             "settings.present_mode" => {
                 if v.is_empty() {
                     "fifo".into()
@@ -369,6 +373,25 @@ pub const DEFINITIONS: &[SettingDef] = &[
         restart_scope: Some("game"),
         rebuild_required: false,
         tooltip: "Xenoblade 2: keeps the 3D pass at its full 1280x720 instead of dropping to 1024x576 / 960x540 when the load rises. Sharper and steadier; a little slower in heavy scenes, and some metal surfaces may shimmer slightly. Other titles keep their own dynamic-resolution policy; Xenoblade X reports its effective scene size in the log.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.prep_mode",
+        name: "Background shader preparation",
+        file: SettingFile::NxrtIni,
+        section: "nvn",
+        key: "prep_mode",
+        kind: SettingKind::Select,
+        allowed: &["balanced", "smooth"],
+        default: "balanced",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Balanced keeps the existing background pipeline order. Smooth makes background work for programs the game has set but not yet drawn with yield to the work the next frames need. Can reduce hitching, at the cost of a later first-use compile. The same switch in the F1 Graphics menu applies live during play; changing it here applies at the next game start.",
         latent: false,
     },
     SettingDef {
@@ -992,6 +1015,18 @@ pub fn truthy(value: &str) -> bool {
     )
 }
 
+/// Display text for one select option. The persisted value stays the registry value; only a few
+/// settings need a short explanation that the raw value does not carry.
+pub fn option_label(id: &str, value: &str) -> String {
+    match (id, value) {
+        ("settings.prep_mode", "smooth") => {
+            "Smooth (gameplay responsiveness over speculative prep)".into()
+        }
+        ("settings.prep_mode", _) => "Balanced (existing behavior, default)".into(),
+        _ => value.to_string(),
+    }
+}
+
 /// Upstream `voice_lang` aliases and the installed-pack stem rule.
 pub fn normalize_voice_lang(value: &str) -> String {
     let s = value.trim().to_ascii_lowercase();
@@ -1040,8 +1075,8 @@ mod tests {
 
     #[test]
     fn typed_settings_model_exposes_all_definitions() {
-        assert_eq!(SETTINGS_MODEL.definitions().len(), 34);
-        assert_eq!(SETTINGS_MODEL.persisted().count(), 33);
+        assert_eq!(SETTINGS_MODEL.definitions().len(), 35);
+        assert_eq!(SETTINGS_MODEL.persisted().count(), 34);
         assert!(SETTINGS_MODEL.find("settings.fps").is_some());
         assert!(SETTINGS_MODEL.find("no.such.key").is_none());
     }
@@ -1064,6 +1099,35 @@ mod tests {
         assert_eq!(n("settings.ultrawide", "yes"), "auto");
         assert_eq!(n("settings.present_mode", ""), "fifo");
         assert_eq!(n("settings.present_mode", "mailbox"), "mailbox");
+    }
+
+    #[test]
+    fn prep_mode_defaults_to_balanced_and_accepts_only_smooth() {
+        let def = find("settings.prep_mode").unwrap();
+        assert_eq!(def.section, "nvn");
+        assert_eq!(def.key, "prep_mode");
+        assert_eq!(def.default, "balanced");
+        assert_eq!(def.options(), ["balanced", "smooth"]);
+        assert!(def.restart_required);
+        assert_eq!(def.restart_scope, Some("game"));
+        assert!(!def.rebuild_required);
+        assert_eq!(n("settings.prep_mode", ""), "balanced");
+        assert_eq!(n("settings.prep_mode", "balanced"), "balanced");
+        assert_eq!(n("settings.prep_mode", "Smooth"), "smooth");
+        assert_eq!(n("settings.prep_mode", "unexpected"), "balanced");
+        assert!(def.validate("balanced").is_ok());
+        assert!(def.validate("smooth").is_ok());
+        // The runtime reads an unknown value as the default, so the launcher normalises to it too.
+        assert_eq!(def.prepare_write("anything else").unwrap(), "balanced");
+        assert_eq!(
+            option_label("settings.prep_mode", "balanced"),
+            "Balanced (existing behavior, default)"
+        );
+        assert_eq!(
+            option_label("settings.prep_mode", "smooth"),
+            "Smooth (gameplay responsiveness over speculative prep)"
+        );
+        assert_eq!(option_label("settings.fps", "60"), "60");
     }
 
     #[test]
@@ -1150,7 +1214,7 @@ mod tests {
     #[test]
     fn every_setting_and_config_registry_id_is_represented_once() {
         let ids: Vec<&str> = DEFINITIONS.iter().map(|def| def.id).collect();
-        assert_eq!(ids.len(), 34);
+        assert_eq!(ids.len(), 35);
         for (index, id) in ids.iter().enumerate() {
             assert!(
                 !ids[index + 1..].contains(id),
@@ -1163,6 +1227,7 @@ mod tests {
             "settings.operation_mode",
             "settings.upscaler",
             "settings.lock_render_size",
+            "settings.prep_mode",
             "settings.fsr_dll",
             "settings.dlss_dll_latent",
             "settings.frame_gen",
@@ -1217,7 +1282,7 @@ mod tests {
         assert!(dlss.latent);
         assert_eq!(dlss.file, SettingFile::Latent);
         assert!(dlss.prepare_write("C:/dlss").is_err());
-        assert_eq!(persisted().count(), 33);
+        assert_eq!(persisted().count(), 34);
     }
 
     #[test]

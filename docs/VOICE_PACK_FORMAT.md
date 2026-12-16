@@ -64,7 +64,7 @@ strings.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `speaker_id` | integer | **yes** | numeric VoiceID matching `speakers` (main cast 1–28, Rare Blades 31–59, Common Blades 61–80, DLC Blades 501–506, Torna 701–709) |
+| `speaker_id` | integer | **yes** | numeric VoiceID matching `speakers` (main cast 1–28, Rare Blades 31–59, Common Blades 61–80, DLC Blades 501–506, Iira 701–709) |
 | `priority` | integer | no | `0` story/post-battle/exploration (bottom bar); `1` high-priority tactical combat (left cards); `2` ambient combat chatter (left cards, `voice_density = full`); `3` suppressed non-verbal grunts. Default `2` |
 | `tag` | string | no | `Break`, `Topple`, `Launch`, `Smash`, `SpecialReady`, `AggroWarning`, `LowHPHelp`, `HealPotion`, `Banter`, or empty |
 | `duration_sec` | number | no | display duration hint; `0` = auto from text length |

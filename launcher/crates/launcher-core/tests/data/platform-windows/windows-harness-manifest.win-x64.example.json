@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "contract": 1,
+  "version": "0.3.6-p18",
+  "source_digest": "c78985e789904fbb0e1df0e4b9488cbef0da24ca0b956758347f1e9db8821345",
+  "sdk": "10.0.1xx",
+  "build_profile": "release-portable-1",
+  "framework": "net10.0",
+  "runtime_identifier": "win-x64",
+  "ryubing_commit": "a82350bb774f70fcbd41c9987bf67a3775409963",
+  "executable": "spirv_harness.exe",
+  "executable_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "files": [
+    {"path": "Ryujinx.Graphics.Shader.dll", "size": 746496, "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+    {"path": "coreclr.dll", "size": 4613456, "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+    {"path": "hostfxr.dll", "size": 379728, "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},
+    {"path": "spirv_harness.deps.json", "size": 64398, "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"},
+    {"path": "spirv_harness.dll", "size": 65536, "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"},
+    {"path": "spirv_harness.exe", "size": 162304, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+    {"path": "spirv_harness.runtimeconfig.json", "size": 514, "sha256": "1111111111111111111111111111111111111111111111111111111111111111"}
+  ]
+}

@@ -353,6 +353,7 @@ impl ExecutionBackend for NativeLinuxBackend {
             env.entry(key.to_string())
                 .or_insert_with(|| value.to_string());
         }
+        crate::setup::host_env::HostEnvironment::apply_runtime_env(&mut env);
 
         let launch_env = if request.launch_env.is_empty() {
             target

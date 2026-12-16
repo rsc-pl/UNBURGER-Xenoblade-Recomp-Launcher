@@ -14,6 +14,18 @@
 # for the first to finish instead of racing it. The lock is released before the caller takes the
 # link lock, so the ordering is prepare -> link and cannot deadlock.
 
+# Native build scripts use the launcher-managed interpreter. Inherited Python path overrides from
+# a user shell must not redirect its imports.
+export PYTHONNOUSERSITE=1
+unset PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE
+
+_parallel_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/parallel_jobs.sh"
+if [[ -f "$_parallel_lib" ]]; then
+  # shellcheck source=parallel_jobs.sh
+  source "$_parallel_lib"
+fi
+unset _parallel_lib
+
 # The managed location, shared by the source tree and a packaged launcher. Kept outside the public
 # tree so a read-only package can still build.
 managed_runtime_build_dir() {
@@ -96,31 +108,388 @@ runtime_cache_matches() {
   return 0
 }
 
+# ---- deterministic host tool and media package discovery -----------------------------------
+# The launcher doctor applies the same discovery rules. Explicit user values stay first:
+# HOME or PATH based tools win over a Homebrew prefix, and PKG_CONFIG/PKG_CONFIG_PATH/HOMEBREW_PREFIX
+# are honoured when set. A supported Homebrew prefix is used only when the system pkg-config
+# cannot resolve the media packages, or when its installed files are what pkg-config already
+# resolves.
+
+NXRT_HOST_HOMEBREW_PREFIX=""
+NXRT_HOST_PKG_CONFIG_DIRS=()
+NXRT_HOST_HOMEBREW_REJECTED=()
+NXRT_HOST_PKG_CONFIG=""
+NXRT_HOST_PKG_CONFIG_ERROR=""
+NXRT_HOST_PKG_CONFIG_PATH=""
+NXRT_HOST_USES_HOMEBREW=0
+NXRT_HOST_LIB_DIRS=()
+NXRT_HOST_INCLUDE_DIRS=()
+NXRT_HOST_MEDIA_LDFLAGS=()
+NXRT_HOST_MEDIA_INCLUDES=()
+NXRT_HOST_MISSING_PACKAGES=()
+NXRT_HOST_ENV_READY=0
+
+nxrt_host_machine() {
+  case "$(uname -m 2>/dev/null || true)" in
+    x86_64|amd64) printf '62\n' ;;
+    aarch64|arm64) printf '183\n' ;;
+    *) return 1 ;;
+  esac
+}
+
+# 0: valid host ELF, 1: ELF of another class/machine with a reason on stdout, 2: not ELF.
+nxrt_host_elf_problem() {
+  local file="$1" out bytes=() machine lo hi found
+  [[ -f "$file" ]] || return 2
+  out="$(od -An -v -tu1 -N 20 -- "$file" 2>/dev/null)" || return 2
+  bytes=($out)
+  ((${#bytes[@]} >= 20)) || return 2
+  ((bytes[0] == 127 && bytes[1] == 69 && bytes[2] == 76 && bytes[3] == 70)) || return 2
+  if ((bytes[4] != 2)); then
+    printf '32-bit ELF, expected 64-bit\n'
+    return 1
+  fi
+  if ((bytes[5] != 1)); then
+    printf 'big-endian ELF, expected little-endian\n'
+    return 1
+  fi
+  machine="$(nxrt_host_machine)" || {
+    printf 'unsupported host architecture\n'
+    return 1
+  }
+  lo=$((machine & 255))
+  hi=$(((machine >> 8) & 255))
+  found=$((bytes[18] + bytes[19] * 256))
+  if ((found != machine)); then
+    printf 'ELF machine %d, expected %d\n' "$found" "$machine"
+    return 1
+  fi
+  return 0
+}
+
+nxrt_host_homebrew_candidates() {
+  if [[ -n "${HOMEBREW_PREFIX:-}" ]]; then
+    printf '%s\n' "$HOMEBREW_PREFIX"
+    return 0
+  fi
+  printf '/%s/%s/%s\n' home linuxbrew .linuxbrew
+  printf '/%s/%s/%s/%s\n' var home linuxbrew .linuxbrew
+  if [[ -n "${HOME:-}" ]]; then
+    printf '%s\n' "$HOME/.linuxbrew"
+  fi
+}
+
+nxrt_host_find_executable() {
+  local value="$1" candidate
+  if [[ "$value" == */* ]]; then
+    [[ -f "$value" && -x "$value" ]] || return 1
+    printf '%s\n' "$value"
+    return 0
+  fi
+  candidate="$(command -v -- "$value" 2>/dev/null || true)"
+  [[ -n "$candidate" && -x "$candidate" ]] || return 1
+  printf '%s\n' "$candidate"
+}
+
+nxrt_host_pkg_exists() {
+  local package="$1" pc_path="$2"
+  [[ -n "$NXRT_HOST_PKG_CONFIG" ]] || return 1
+  if [[ -n "$pc_path" ]]; then
+    env PKG_CONFIG_PATH="$pc_path" "$NXRT_HOST_PKG_CONFIG" --exists "$package" >/dev/null 2>&1
+  else
+    env -u PKG_CONFIG_PATH "$NXRT_HOST_PKG_CONFIG" --exists "$package" >/dev/null 2>&1
+  fi
+}
+
+nxrt_host_pc_variable() {
+  local package="$1" variable="$2" pc_path="$3"
+  [[ -n "$NXRT_HOST_PKG_CONFIG" ]] || return 1
+  if [[ -n "$pc_path" ]]; then
+    env PKG_CONFIG_PATH="$pc_path" "$NXRT_HOST_PKG_CONFIG" "--variable=$variable" "$package" 2>/dev/null
+  else
+    env -u PKG_CONFIG_PATH "$NXRT_HOST_PKG_CONFIG" "--variable=$variable" "$package" 2>/dev/null
+  fi
+}
+
+nxrt_host_path_under_prefix() {
+  local path="$1" prefix="$2" prefix_real="$3" real
+  real="$(readlink -f -- "$path" 2>/dev/null || printf '%s' "$path")"
+  [[ "$path" == "$prefix" || "$path" == "$prefix/"* || "$real" == "$prefix_real" || "$real" == "$prefix_real/"* ]]
+}
+
+nxrt_host_path_append() {
+  local dir="$1"
+  [[ -d "$dir" ]] || return 0
+  case ":$PATH:" in
+    *":$dir:"*) ;;
+    *) PATH="${PATH:+$PATH:}$dir" ;;
+  esac
+}
+
+nxrt_host_env_init() {
+  [[ "$NXRT_HOST_ENV_READY" == 1 ]] && return 0
+  NXRT_HOST_ENV_READY=1
+  local root explicit=0 ref="" problem="" reason="" found_elf=0
+  local cand_dir existing seen="|" prefix_real=""
+  local resolved rc entry candidate duplicate lib libdir incdir orig_pc effective_pc d is_missing
+  local -a candidates=() pkg_dirs=() refs=()
+  while IFS= read -r root; do
+    [[ -n "$root" ]] || continue
+    case "$seen" in *"|$root|"*) continue ;; esac
+    seen="${seen}${root}|"
+    if [[ -n "${HOMEBREW_PREFIX:-}" ]]; then explicit=1; else explicit=0; fi
+    candidates+=("$explicit|$root")
+  done < <(nxrt_host_homebrew_candidates)
+
+  for entry in "${candidates[@]}"; do
+    explicit="${entry%%|*}"
+    root="${entry#*|}"
+    if [[ ! -d "$root" ]]; then
+      if [[ "$explicit" == 1 ]]; then
+        NXRT_HOST_HOMEBREW_REJECTED+=("$root (does not exist or is not a directory)")
+      fi
+      continue
+    fi
+    pkg_dirs=()
+    for cand_dir in \
+      "$root/lib/pkgconfig" "$root/lib64/pkgconfig" "$root/share/pkgconfig" \
+      "$root/opt/opus/lib/pkgconfig" "$root/opt/libvpx/lib/pkgconfig" \
+      "$root/opt/libvorbis/lib/pkgconfig" "$root/opt/libogg/lib/pkgconfig" \
+      "$root/opt/dav1d/lib/pkgconfig"; do
+      [[ -d "$cand_dir" ]] || continue
+      duplicate=0
+      for existing in "${pkg_dirs[@]:-}"; do
+        [[ "$existing" == "$cand_dir" ]] && duplicate=1 && break
+      done
+      ((duplicate)) || pkg_dirs+=("$cand_dir")
+    done
+    if ((${#pkg_dirs[@]} == 0)); then
+      reason="no pkg-config directory found (looked for lib/pkgconfig, share/pkgconfig and opt/<formula>/lib/pkgconfig)"
+      NXRT_HOST_HOMEBREW_REJECTED+=("$root ($reason)")
+      if [[ "$explicit" == 1 ]]; then break; fi
+      continue
+    fi
+    refs=(
+      "$root/bin/pkg-config" "$root/bin/pkgconf" "$root/bin/cmake" "$root/bin/ninja" "$root/bin/clang++"
+      "$root/lib/libopus.so" "$root/lib/libvpx.so" "$root/lib/libvorbis.so" "$root/lib/libogg.so" "$root/lib/libdav1d.so"
+      "$root/opt/opus/lib/libopus.so" "$root/opt/libvpx/lib/libvpx.so" "$root/opt/libvorbis/lib/libvorbis.so"
+      "$root/opt/libogg/lib/libogg.so" "$root/opt/dav1d/lib/libdav1d.so"
+    )
+    found_elf=0
+    ref=""
+    problem=""
+    reason=""
+    for candidate in "${refs[@]}"; do
+      [[ -f "$candidate" ]] || continue
+      if problem="$(nxrt_host_elf_problem "$candidate")"; then
+        found_elf=1
+        ref="$candidate"
+        break
+      else
+        rc=$?
+        if ((rc == 1)); then
+          reason="$candidate is not a usable host ELF: $problem"
+          break
+        fi
+      fi
+    done
+    if [[ -n "$reason" ]]; then
+      NXRT_HOST_HOMEBREW_REJECTED+=("$root ($reason)")
+      if [[ "$explicit" == 1 ]]; then break; fi
+      continue
+    fi
+    if [[ "$found_elf" != 1 ]]; then
+      reason="no ELF executable or shared library found to validate the prefix architecture"
+      NXRT_HOST_HOMEBREW_REJECTED+=("$root ($reason)")
+      if [[ "$explicit" == 1 ]]; then break; fi
+      continue
+    fi
+    NXRT_HOST_HOMEBREW_PREFIX="$root"
+    NXRT_HOST_PKG_CONFIG_DIRS=("${pkg_dirs[@]}")
+    break
+  done
+
+  if [[ -n "$NXRT_HOST_HOMEBREW_PREFIX" ]]; then
+    nxrt_host_path_append "$NXRT_HOST_HOMEBREW_PREFIX/bin"
+    nxrt_host_path_append "$NXRT_HOST_HOMEBREW_PREFIX/sbin"
+    export PATH
+  fi
+
+  if [[ -n "${PKG_CONFIG:-}" ]]; then
+    if resolved="$(nxrt_host_find_executable "$PKG_CONFIG")"; then
+      NXRT_HOST_PKG_CONFIG="$resolved"
+    else
+      NXRT_HOST_PKG_CONFIG=""
+      NXRT_HOST_PKG_CONFIG_ERROR="PKG_CONFIG=$PKG_CONFIG is not an executable on PATH"
+    fi
+  else
+    resolved="$(nxrt_host_find_executable pkg-config || true)"
+    if [[ -z "$resolved" ]]; then
+      resolved="$(nxrt_host_find_executable pkgconf || true)"
+    fi
+    NXRT_HOST_PKG_CONFIG="$resolved"
+  fi
+
+  orig_pc="${PKG_CONFIG_PATH:-}"
+  local base_pc="" old_ifs="$IFS"
+  if [[ -n "$orig_pc" ]]; then
+    IFS=:
+    for d in $orig_pc; do
+      [[ -n "$d" ]] || continue
+      case ":$base_pc:" in
+        *":$d:"*) ;;
+        *) base_pc="${base_pc:+$base_pc:}$d" ;;
+      esac
+    done
+    IFS="$old_ifs"
+  fi
+  local -a missing=() still=()
+  if [[ -n "$NXRT_HOST_PKG_CONFIG" ]]; then
+    for lib in opus vpx vorbis ogg dav1d; do
+      nxrt_host_pkg_exists "$lib" "$base_pc" || missing+=("$lib")
+    done
+  else
+    missing=(opus vpx vorbis ogg dav1d)
+  fi
+
+  effective_pc="$base_pc"
+  if ((${#missing[@]} > 0)) && [[ -n "$NXRT_HOST_HOMEBREW_PREFIX" ]] && [[ -n "$NXRT_HOST_PKG_CONFIG" ]]; then
+    candidate="$base_pc"
+    for d in "${NXRT_HOST_PKG_CONFIG_DIRS[@]}"; do
+      case ":$candidate:" in
+        *":$d:"*) ;;
+        *) candidate="${candidate:+$candidate:}$d" ;;
+      esac
+    done
+    if [[ "$candidate" != "$orig_pc" ]]; then
+      still=()
+      for lib in opus vpx vorbis ogg dav1d; do
+        nxrt_host_pkg_exists "$lib" "$candidate" || still+=("$lib")
+      done
+      effective_pc="$candidate"
+      if ((${#still[@]} > 0)); then
+        missing=("${still[@]}")
+      else
+        missing=()
+      fi
+    fi
+  fi
+  NXRT_HOST_PKG_CONFIG_PATH="$effective_pc"
+  NXRT_HOST_MISSING_PACKAGES=()
+  if ((${#missing[@]} > 0)); then
+    NXRT_HOST_MISSING_PACKAGES=("${missing[@]}")
+  fi
+  if [[ -n "$effective_pc" && "$effective_pc" != "$orig_pc" ]]; then
+    export PKG_CONFIG_PATH="$effective_pc"
+  elif [[ -z "$effective_pc" && -n "$orig_pc" ]]; then
+    unset PKG_CONFIG_PATH
+  fi
+
+  NXRT_HOST_USES_HOMEBREW=0
+  NXRT_HOST_LIB_DIRS=()
+  NXRT_HOST_INCLUDE_DIRS=()
+  if [[ -n "$NXRT_HOST_HOMEBREW_PREFIX" && -n "$NXRT_HOST_PKG_CONFIG" ]]; then
+    prefix_real="$(readlink -f -- "$NXRT_HOST_HOMEBREW_PREFIX" 2>/dev/null || printf '%s' "$NXRT_HOST_HOMEBREW_PREFIX")"
+    for lib in opus vpx vorbis ogg dav1d; do
+      is_missing=0
+      for existing in "${NXRT_HOST_MISSING_PACKAGES[@]:-}"; do
+        [[ "$existing" == "$lib" ]] && is_missing=1 && break
+      done
+      ((is_missing)) && continue
+      libdir="$(nxrt_host_pc_variable "$lib" libdir "$effective_pc" || true)"
+      incdir="$(nxrt_host_pc_variable "$lib" includedir "$effective_pc" || true)"
+      if [[ -n "$libdir" ]] && nxrt_host_path_under_prefix "$libdir" "$NXRT_HOST_HOMEBREW_PREFIX" "$prefix_real"; then
+        NXRT_HOST_USES_HOMEBREW=1
+        if [[ -d "$libdir" ]]; then
+          duplicate=0
+          for existing in "${NXRT_HOST_LIB_DIRS[@]:-}"; do
+            [[ "$existing" == "$libdir" ]] && duplicate=1 && break
+          done
+          ((duplicate)) || NXRT_HOST_LIB_DIRS+=("$libdir")
+        fi
+      fi
+      if [[ -n "$incdir" ]] && nxrt_host_path_under_prefix "$incdir" "$NXRT_HOST_HOMEBREW_PREFIX" "$prefix_real" && [[ -d "$incdir" ]]; then
+        duplicate=0
+        for existing in "${NXRT_HOST_INCLUDE_DIRS[@]:-}"; do
+          [[ "$existing" == "$incdir" ]] && duplicate=1 && break
+        done
+        ((duplicate)) || NXRT_HOST_INCLUDE_DIRS+=("$incdir")
+      fi
+    done
+    if ((NXRT_HOST_USES_HOMEBREW)); then
+      if ((${#NXRT_HOST_LIB_DIRS[@]} == 0)) && [[ -d "$NXRT_HOST_HOMEBREW_PREFIX/lib" ]]; then
+        NXRT_HOST_LIB_DIRS+=("$NXRT_HOST_HOMEBREW_PREFIX/lib")
+      fi
+      if ((${#NXRT_HOST_INCLUDE_DIRS[@]} == 0)) && [[ -d "$NXRT_HOST_HOMEBREW_PREFIX/include" ]]; then
+        NXRT_HOST_INCLUDE_DIRS+=("$NXRT_HOST_HOMEBREW_PREFIX/include")
+      fi
+    fi
+  fi
+  NXRT_HOST_MEDIA_LDFLAGS=()
+  for d in "${NXRT_HOST_LIB_DIRS[@]:-}"; do
+    [[ -n "$d" ]] || continue
+    NXRT_HOST_MEDIA_LDFLAGS+=("-L$d" "-Wl,-rpath,$d")
+  done
+  NXRT_HOST_MEDIA_INCLUDES=()
+  for d in "${NXRT_HOST_INCLUDE_DIRS[@]:-}"; do
+    [[ -n "$d" ]] || continue
+    NXRT_HOST_MEDIA_INCLUDES+=(-idirafter "$d")
+  done
+}
+
+nxrt_host_env_fingerprint() {
+  local prefix="${NXRT_HOST_HOMEBREW_PREFIX:-}"
+  local pkg="${NXRT_HOST_PKG_CONFIG:-}"
+  local pc_path="${NXRT_HOST_PKG_CONFIG_PATH:-}"
+  local includes="" libs="" cc_real cxx_real
+  local d
+  for d in "${NXRT_HOST_INCLUDE_DIRS[@]:-}"; do includes="${includes}${includes:+:}$d"; done
+  for d in "${NXRT_HOST_LIB_DIRS[@]:-}"; do libs="${libs}${libs:+:}$d"; done
+  cc_real="$(command -v -- "${CC:-cc}" 2>/dev/null || printf '%s' "${CC:-cc}")"
+  cxx_real="$(command -v -- "${CXX:-clang++}" 2>/dev/null || printf '%s' "${CXX:-clang++}")"
+  printf 'prefix=%s\npkg-config=%s\npkg-config-path=%s\ninclude=%s\nlib=%s\ncc=%s\ncxx=%s\n' \
+    "$prefix" "$pkg" "$pc_path" "$includes" "$libs" "$cc_real" "$cxx_real"
+}
+
 runtime_prereqs() {
+  nxrt_host_env_init
   local missing=() tool
-  for tool in cmake ninja cc; do
+  for tool in cmake ninja cc ar python3 flock find xargs; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   tool="${CXX:-clang++}"
   command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   if ((${#missing[@]})); then
     printf 'missing host tool(s): %s\n' "${missing[*]}" >&2
-    printf 'install CMake, Ninja and a C/C++ compiler, then run Setup again\n' >&2
+    printf 'PATH: %s\n' "$PATH" >&2
+    printf 'install CMake, Ninja, binutils, util-linux, Python 3, findutils and a C/C++ compiler, then run Setup again\n' >&2
     return 2
   fi
-  if command -v pkg-config >/dev/null 2>&1; then
+  local missing_pkgs=()
+  if [[ -n "$NXRT_HOST_PKG_CONFIG" ]]; then
     local lib
     for lib in opus vpx vorbis ogg dav1d; do
-      if ! pkg-config --exists "$lib"; then
-        missing+=("$lib (pkg-config)")
+      if ! nxrt_host_pkg_exists "$lib" "$NXRT_HOST_PKG_CONFIG_PATH" >/dev/null 2>&1; then
+        missing_pkgs+=("$lib")
       fi
     done
   else
-    missing+=("pkg-config")
+    missing_pkgs+=("pkg-config")
   fi
-  if ((${#missing[@]})); then
-    printf 'missing development package(s): %s\n' "${missing[*]}" >&2
-    printf 'install the dev packages (for example libopus-dev libvpx-dev libvorbis-dev libdav1d-dev) and run Setup again\n' >&2
+  if ((${#missing_pkgs[@]})); then
+    printf 'missing development package(s): %s\n' "${missing_pkgs[*]}" >&2
+    if [[ -n "$NXRT_HOST_PKG_CONFIG_ERROR" ]]; then
+      printf 'pkg-config: %s\n' "$NXRT_HOST_PKG_CONFIG_ERROR" >&2
+    elif [[ -n "$NXRT_HOST_PKG_CONFIG" ]]; then
+      printf 'pkg-config: %s\n' "$NXRT_HOST_PKG_CONFIG" >&2
+    else
+      printf 'pkg-config: not found on PATH\n' >&2
+    fi
+    printf 'pkg-config search path: %s\n' "${NXRT_HOST_PKG_CONFIG_PATH:-pkg-config default paths}" >&2
+    if ((${#NXRT_HOST_HOMEBREW_REJECTED[@]})); then
+      printf 'unusable Homebrew prefix: %s\n' "${NXRT_HOST_HOMEBREW_REJECTED[*]}" >&2
+    fi
+    printf 'install the dev packages (for example libopus-dev libvpx-dev libvorbis-dev libogg-dev libdav1d-dev) and run Setup again\n' >&2
     return 2
   fi
   return 0
@@ -150,6 +519,7 @@ runtime_reset_invalid_tree() {
 }
 
 runtime_configure() {
+  nxrt_host_env_init
   local build="$1"
   local -a args=(
     -S "$RT" -B "$build" -G Ninja
@@ -165,6 +535,17 @@ runtime_configure() {
   fi
   if [[ -n "${CC:-}" ]]; then args+=(-DCMAKE_C_COMPILER="$CC"); fi
   if [[ -n "${CXX:-}" ]]; then args+=(-DCMAKE_CXX_COMPILER="$CXX"); fi
+  if [[ -n "$NXRT_HOST_PKG_CONFIG" ]]; then
+    args+=(-DPKG_CONFIG_EXECUTABLE="$NXRT_HOST_PKG_CONFIG")
+  fi
+  if (( ${#NXRT_HOST_INCLUDE_DIRS[@]} > 0 )); then
+    local cflags="${CFLAGS:-}" cxxflags="${CXXFLAGS:-}" include
+    for include in "${NXRT_HOST_INCLUDE_DIRS[@]}"; do
+      cflags="${cflags:+$cflags }-idirafter $include"
+      cxxflags="${cxxflags:+$cxxflags }-idirafter $include"
+    done
+    args+=(-DCMAKE_C_FLAGS="$cflags" -DCMAKE_CXX_FLAGS="$cxxflags")
+  fi
   args+=(-DNXRT_NGX_SDK_DIR="$(ngx_sdk_dir)")
   echo "-- runtime: configure $build"
   cmake "${args[@]}"
@@ -221,6 +602,10 @@ prepare_runtime_build() {
   if grep -q "NXRT_HAVE_NGX_LINUX=1" "$build/build.ninja" 2>/dev/null; then ngx_built=1; fi
   if [[ "$ngx_now" != "-" ]]; then ngx_expected=1; fi
   if [[ "$ngx_built" != "$ngx_expected" ]]; then ngx_changed=1; fi
+  local host_fp host_recorded host_changed=0
+  host_fp="$(nxrt_host_env_fingerprint)"
+  host_recorded="$(cat "$build/.nxrt-host-env" 2>/dev/null || true)"
+  if [[ "$host_fp" != "$host_recorded" ]]; then host_changed=1; fi
 
   if ! runtime_cache_matches "$build"; then
     if [[ -f "$build/CMakeCache.txt" ]]; then
@@ -232,6 +617,10 @@ prepare_runtime_build() {
     echo "-- runtime: NGX SDK availability changed ($ngx_now); reconfiguring"
     runtime_configure "$build" || { exec 8>&-; return 2; }
     ngx_configured=1
+  elif [[ "$host_changed" == 1 ]]; then
+    echo "-- runtime: host toolchain or media package discovery changed; reconfiguring"
+    runtime_configure "$build" || { exec 8>&-; return 2; }
+    ngx_configured=1
   fi
   if [[ "$ngx_changed" == 1 || "$ngx_configured" == 1 ]]; then
     printf '%s\n' "$ngx_now" >"$build/.nxrt-ngx-sdk" || {
@@ -239,9 +628,23 @@ prepare_runtime_build() {
       exec 8>&-; return 2
     }
   fi
+  if [[ "$host_changed" == 1 || "$ngx_configured" == 1 ]]; then
+    printf '%s\n' "$host_fp" >"$build/.nxrt-host-env" || {
+      echo "cannot record the host discovery in $build/.nxrt-host-env" >&2
+      exec 8>&-; return 2
+    }
+  fi
 
-  echo "-- runtime: build production archives in $build"
-  cmake --build "$build" --target nxrt_gfx nxrt -- -j "${NXRT_BUILD_JOBS:-8}" \
+  local runtime_jobs="${NXRT_EFFECTIVE_BUILD_JOBS:-}"
+  if [[ ! "$runtime_jobs" =~ ^[0-9]+$ ]] || ((runtime_jobs < 1)); then
+    if declare -F nxrt_resolve_jobs >/dev/null 2>&1; then
+      runtime_jobs="$(nxrt_resolve_jobs runtime CMAKE_BUILD_PARALLEL_LEVEL NXRT_BUILD_JOBS XC2_AGENT_JOBS | cut -f1)"
+    else
+      runtime_jobs=1
+    fi
+  fi
+  echo "-- runtime: build production archives in $build (jobs $runtime_jobs)"
+  cmake --build "$build" --target nxrt_gfx nxrt -- -j "$runtime_jobs" \
     || { exec 8>&-; return 2; }
   runtime_verify_outputs "$build" || { exec 8>&-; return 2; }
 

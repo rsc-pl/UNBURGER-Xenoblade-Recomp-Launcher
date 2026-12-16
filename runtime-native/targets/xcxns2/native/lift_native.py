@@ -168,6 +168,58 @@ def import_root(package: Path) -> Path:
     return root
 
 
+def bounded_auto_jobs() -> tuple[int, str]:
+    """Bounded lift worker count from effective CPUs and the 2 GiB/job memory budget."""
+    try:
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 4)
+    except OSError:
+        cpus = os.cpu_count() or 4
+    quota_note = ""
+    try:
+        text = Path("/sys/fs/cgroup/cpu.max").read_text(encoding="ascii").strip().split()
+        if len(text) == 2 and text[0].isdigit() and text[1].isdigit() and int(text[1]) > 0:
+            quota = max(1, (int(text[0]) + int(text[1]) - 1) // int(text[1]))
+            if quota < cpus:
+                cpus = quota
+                quota_note = ", cgroup CPU quota"
+    except OSError:
+        pass
+    if cpus > 1:
+        cpus -= 1
+    memory = 24 * 1024 * 1024 * 1024
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+            if line.startswith("MemAvailable:"):
+                available = int(line.split()[1]) * 1024
+                memory = min(memory, available)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            value = Path(path).read_text(encoding="ascii").strip()
+            if value.isdigit() and 0 < int(value) < (1 << 60):
+                memory = min(memory, int(value))
+                break
+        except OSError:
+            continue
+    by_memory = max(1, min(32, memory // (2 * 1024 * 1024 * 1024)))
+    jobs = max(1, min(32, cpus, by_memory))
+    return jobs, "auto: %d effective CPU(s)%s, %.1f GiB memory budget at 2 GiB/job" % (
+        cpus, quota_note, memory / (1024 * 1024 * 1024)
+    )
+
+
+def resolve_jobs(requested: int) -> tuple[int, str]:
+    if requested > 0:
+        return max(1, min(32, requested)), "explicit --jobs"
+    for name in ("LIFT_JOBS", "XC2_AGENT_JOBS", "NXRT_LIFT_JOBS"):
+        value = os.environ.get(name, "")
+        if value.isdigit() and int(value) >= 1:
+            return max(1, min(32, int(value))), "explicit %s" % name
+    return bounded_auto_jobs()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--install", required=True, help="XBX install root (the module's own tree)")
@@ -202,7 +254,8 @@ def main() -> int:
     bucket = PARTITION_BUCKET
     discovery = PARTITION_DISCOVERY
 
-    jobs = args.jobs if args.jobs > 0 else max(2, (os.cpu_count() or 4) - 1)
+    jobs, jobs_reason = resolve_jobs(args.jobs)
+    print("-- lift jobs: %d (%s)" % (jobs, jobs_reason))
     lifter = hashlib.sha256(
         (lifter_fingerprint(package) + partition_fingerprint(bucket, discovery)).encode("ascii")
     ).hexdigest()

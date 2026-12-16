@@ -6,28 +6,33 @@
 //! 1. the caller (the GUI composition root) must have an explicit install root and an existing
 //!    executable, and supplies an [`ExecutionBackend`];
 //! 2. the backend resolves a [`LaunchPlan`] (`program`, `args`, `cwd`, `env`);
-//! 3. the service starts exactly that plan, in its own process group, with piped stdout/stderr;
+//! 3. the service starts exactly that plan through the platform process host (Unix process
+//!    group, Windows Job Object), with piped stdout/stderr;
 //! 4. both streams are written to `work/logs/play-<stamp>.log` (the session log, also the
 //!    runtime's `NXRT_LOG`) and `work/logs/play-<stamp>.err.txt`, and their last lines are
 //!    published in an immutable [`PlaySnapshot`] for the view layer to poll;
 //! 5. the service reports `Running` / `Complete` / `Failed` / `Cancelled` and the exit code.
 //!
-//! Stop is narrow: only the PID/process group created by this session is signalled. There is no
-//! `killall`, no `wineserver -k` and no discovery of unrelated processes.
+//! Stop is narrow: only the process tree created by this session is terminated. Unix signals the
+//! session's process group; Windows terminates the session's Job Object. There is no `killall`,
+//! no `wineserver -k` and no discovery of unrelated processes.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::backend::{
     BackendId, ExecutionBackend, InstallKind, LaunchPlan, LaunchRequest, LaunchTarget,
+};
+use crate::platform::process::{
+    KillPolicy, ManagedChild, ProcessHost, ProcessSpec, StdioMode, SystemProcessHost,
 };
 
 /// Lines kept in memory for the GUI tail. The full log stays on disk.
@@ -337,8 +342,7 @@ impl PlaySession {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take()
                 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    let _ = child.terminate_tree(TERM_GRACE);
                 }
                 {
                     let mut snapshot = inner.lock();
@@ -493,28 +497,21 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn spawn_child(plan: &LaunchPlan) -> Result<Child, PlayStartError> {
-    let mut command = Command::new(&plan.program);
-    command
-        .args(&plan.args)
-        .current_dir(&plan.cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+fn spawn_child(plan: &LaunchPlan) -> Result<ManagedChild, PlayStartError> {
+    let mut spec = ProcessSpec::new(OsString::from(&plan.program), plan.cwd.clone());
+    spec.args = plan.args.iter().map(OsString::from).collect();
+    spec.stdin = StdioMode::Null;
+    spec.stdout = StdioMode::Piped;
+    spec.stderr = StdioMode::Piped;
+    spec.create_no_window = true;
+    spec.kill_policy = KillPolicy::KillTreeOnDrop;
     for (key, value) in &plan.env {
-        command.env(key, value);
+        spec.env.insert(OsString::from(key), OsString::from(value));
     }
     for key in &plan.env_remove {
-        command.env_remove(key);
+        spec.env_remove.push(OsString::from(key));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Own process group: stop can signal the whole tree created by this session and nothing
-        // else on the host.
-        command.process_group(0);
-    }
-    command.spawn().map_err(|error| {
+    SystemProcessHost.spawn(&spec).map_err(|error| {
         PlayStartError::Spawn(format!("could not start {}: {error}", plan.program))
     })
 }
@@ -569,7 +566,7 @@ fn spawn_reader(
 
 fn run_session(
     inner: Arc<SessionInner>,
-    child_slot: Arc<Mutex<Option<Child>>>,
+    child_slot: Arc<Mutex<Option<ManagedChild>>>,
     claim: ActiveClaim,
     mut log: File,
     mut errors: File,
@@ -594,8 +591,8 @@ fn run_session(
         }
     };
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
     let (sender, receiver) = std::sync::mpsc::channel::<(StreamKind, String)>();
     let out_reader =
         stdout.map(|reader| spawn_reader(Box::new(reader), StreamKind::Out, sender.clone()));
@@ -617,7 +614,7 @@ fn run_session(
 
         if inner.cancel.load(Ordering::SeqCst) {
             terminate(&mut child);
-            let status = child.wait().ok();
+            let status = child.try_wait().ok().flatten();
             let _ = out_reader.map(JoinHandle::join);
             let _ = err_reader.map(JoinHandle::join);
             drain(
@@ -631,10 +628,10 @@ fn run_session(
             finalize(
                 &inner,
                 PlayRunState::Cancelled,
-                status.and_then(|status| status.code()),
+                status.and_then(|status| status.code),
                 out_tail.iter().cloned().collect(),
                 err_tail.iter().cloned().collect(),
-                Some("the run was stopped by the launcher; only this session's process group was signalled".into()),
+                Some("the run was stopped by the launcher; only this session's process tree was terminated".into()),
             );
             return;
         }
@@ -650,7 +647,7 @@ fn run_session(
                     &mut out_tail,
                     &mut err_tail,
                 );
-                let code = status.code().unwrap_or(-1);
+                let code = status.code.unwrap_or(-1);
                 let (state, error) = if code == 0 {
                     (PlayRunState::Complete, None)
                 } else {
@@ -746,41 +743,11 @@ fn finalize(
     snapshot.error = error;
 }
 
-fn terminate(child: &mut Child) {
-    let pid = child.id();
-    #[cfg(unix)]
-    signal_group(pid, libc::SIGTERM);
-    let deadline = Instant::now() + TERM_GRACE;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => break,
-        }
-    }
-    // Always escalate to the whole group: even after the direct child exits, descendants in the
-    // same group may ignore SIGTERM. The group id cannot be reused while members remain, so this
-    // still addresses only the tree this session created.
-    #[cfg(unix)]
-    signal_group(pid, libc::SIGKILL);
-    let _ = child.kill();
-    let _ = child.wait();
+fn terminate(child: &mut ManagedChild) {
+    // The platform host sends the tree signal (Unix process group) or terminates the Job Object
+    // (Windows), waits within the grace period and escalates to the user process only.
+    let _ = child.terminate_tree(TERM_GRACE);
 }
-
-#[cfg(unix)]
-fn signal_group(pid: u32, signal: i32) {
-    if pid == 0 {
-        return;
-    }
-    // The child was spawned as its own group leader (`process_group(0)`), so a negative pid
-    // addresses only this session's tree. No process discovery and no global kill.
-    unsafe {
-        libc::kill(-(pid as i32), signal);
-    }
-}
-
-#[cfg(not(unix))]
-fn signal_group(_pid: u32, _signal: i32) {}
 
 #[cfg(test)]
 mod tests {
@@ -1097,6 +1064,7 @@ mod tests {
 
     #[test]
     fn cancel_stops_only_this_sessions_process_group() {
+        use std::process::Command;
         let dir = TempDir::new("cancel");
         write_exe(&dir.0);
         // A sentinel the service did NOT start; it must survive the stop.

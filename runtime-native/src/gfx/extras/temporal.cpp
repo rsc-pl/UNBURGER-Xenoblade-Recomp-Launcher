@@ -17,6 +17,7 @@
 #include "nxrt/extras.h"
 #include "nxrt/game.h"
 #include "nxrt/gfx.h"
+#include "nxrt/gfx_tuning.h"
 #include "nxrt/log.h"
 
 namespace nxrt::extras {
@@ -539,7 +540,18 @@ bool temporal_camera_ready() {
 
 VkImageView temporal_evaluate_as(UpscaleMode mode, void* gfx_device, VkCommandBuffer cb, VkImageView color, VkImageView depth,
                                  VkImageLayout depth_layout, VkExtent2D render, VkExtent2D out, bool depth_neg_one, bool is_hdr) {
-    if (mode != UpscaleMode::Fsr3 && mode != UpscaleMode::Dlss && mode != UpscaleMode::Dlaa) return VK_NULL_HANDLE;
+    static const bool auto_mip_bias = config_get_bool("upscale", "auto_mip_bias", true);
+    auto set_bias = [&](float want, int rw, int rh, int ow, int oh, const char* why) {
+        const float prev = gfx::tuning().upscale_lod_bias.exchange(want, std::memory_order_relaxed);
+        if (prev != want) {
+            NXLOG_I(kTag, "upscaler auto mip bias: %.2f (%s, render %dx%d -> out %dx%d, auto_mip_bias=%d)",
+                    static_cast<double>(want), why, rw, rh, ow, oh, auto_mip_bias ? 1 : 0);
+        }
+    };
+    if (mode != UpscaleMode::Fsr3 && mode != UpscaleMode::Dlss && mode != UpscaleMode::Dlaa) {
+        set_bias(0.0f, 0, 0, 0, 0, "inactive");
+        return VK_NULL_HANDLE;
+    }
     State& s = st();
     std::lock_guard<std::mutex> lk(s.mu);
     if (!s.have_cam.load(std::memory_order_relaxed)) {
@@ -548,17 +560,22 @@ VkImageView temporal_evaluate_as(UpscaleMode mode, void* gfx_device, VkCommandBu
             NXLOG_W(kTag, "120 tone-map draws without a camera: no G-buffer draw held a valid view-projection + view block (%llu blocks seen, %llu rejected)",
                     static_cast<unsigned long long>(s.gbuffer_blocks), static_cast<unsigned long long>(s.rejected_blocks));
         }
+        set_bias(0.0f, render.width, render.height, out.width, out.height, "no camera");
         return VK_NULL_HANDLE;
     }
     const Camera cur = s.cam;
     s.have_cam.store(false, std::memory_order_release);   // the next frame needs its own
-    if (!gfx_device || !color || !depth || !render.width || !render.height || !out.width || !out.height) return VK_NULL_HANDLE;
+    if (!gfx_device || !color || !depth || !render.width || !render.height || !out.width || !out.height) {
+        set_bias(0.0f, render.width, render.height, out.width, out.height, "invalid input");
+        return VK_NULL_HANDLE;
+    }
     gfx::Device& dev = *static_cast<gfx::Device*>(gfx_device);
     if (!init_gpu(s, dev)) {
         if (!s.logged_backend_fail) {
             s.logged_backend_fail = true;
             NXLOG_E(kTag, "input pass could not be created: temporal upscaling off");
         }
+        set_bias(0.0f, render.width, render.height, out.width, out.height, "input pass unavailable");
         return VK_NULL_HANDLE;
     }
     TemporalBackend* be = mode == UpscaleMode::Fsr3 ? temporal_ffx(gfx_device) : temporal_dlss(gfx_device, mode == UpscaleMode::Dlaa);
@@ -567,10 +584,14 @@ VkImageView temporal_evaluate_as(UpscaleMode mode, void* gfx_device, VkCommandBu
             s.logged_backend_fail = true;
             NXLOG_W(kTag, "temporal backend %s could not be created: evaluation skipped", mode_name(mode));
         }
+        set_bias(0.0f, render.width, render.height, out.width, out.height, "backend unavailable");
         return VK_NULL_HANDLE;
     }
     State::TargetSet* ts = nullptr;
-    if (!targets_for(s, render, out, &ts) || !ts) return VK_NULL_HANDLE;
+    if (!targets_for(s, render, out, &ts) || !ts) {
+        set_bias(0.0f, render.width, render.height, out.width, out.height, "target unavailable");
+        return VK_NULL_HANDLE;
+    }
 
     // jitter: the projection's offset in NDC -> pixels (FSR convention, picture +y down; NDC +y is the top row)
     double jx = cur.jit[0], jy = cur.jit[1];
@@ -634,7 +655,10 @@ VkImageView temporal_evaluate_as(UpscaleMode mode, void* gfx_device, VkCommandBu
     }
     const Camera& prev = reset ? cur : s.prev;
     M4 inv_cur_j, inv_cur_u, inv_prev_u, inv_proj;
-    if (!inverse(cur.vpj, inv_cur_j) || !inverse(cur.vpu, inv_cur_u) || !inverse(prev.vpu, inv_prev_u) || !inverse(cur.proj_u, inv_proj)) return VK_NULL_HANDLE;
+    if (!inverse(cur.vpj, inv_cur_j) || !inverse(cur.vpu, inv_cur_u) || !inverse(prev.vpu, inv_prev_u) || !inverse(cur.proj_u, inv_proj)) {
+        set_bias(0.0f, render.width, render.height, out.width, out.height, "camera inverse failed");
+        return VK_NULL_HANDLE;
+    }
     const M4 reproj = mul(prev.vpu, inv_cur_j);
 
     // input pass
@@ -738,8 +762,13 @@ VkImageView temporal_evaluate_as(UpscaleMode mode, void* gfx_device, VkCommandBu
             NXLOG_W(kTag, "temporal backend %s evaluation failed (%ux%u -> %ux%u): the game's picture is left as it was", mode_name(mode),
                     render.width, render.height, out.width, out.height);
         }
+        set_bias(0.0f, render.width, render.height, out.width, out.height, "evaluation failed");
         return VK_NULL_HANDLE;
     }
+    const gfx::UpscaleBackend backend = mode == UpscaleMode::Fsr3 ? gfx::UpscaleBackend::Fsr3 : gfx::UpscaleBackend::Dlss;
+    set_bias(gfx::upscale_mip_bias(static_cast<int>(render.width), static_cast<int>(render.height),
+                                   static_cast<int>(out.width), static_cast<int>(out.height), backend, auto_mip_bias),
+             render.width, render.height, out.width, out.height, mode_name(mode));
     barrier(cb, ts->output.img.image, VK_IMAGE_LAYOUT_GENERAL, any, VK_ACCESS_2_MEMORY_WRITE_BIT,
             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
 

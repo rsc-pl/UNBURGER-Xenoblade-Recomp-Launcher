@@ -196,7 +196,8 @@ uint64_t read_completed() {
             return g->completed.load();
         }
     }
-    if (v > g->completed.load()) g->completed.store(v);
+    uint64_t prior = g->completed.load(std::memory_order_relaxed);
+    while (v > prior && !g->completed.compare_exchange_weak(prior, v, std::memory_order_release, std::memory_order_relaxed)) {}
     return g->completed.load();
 }
 
@@ -384,8 +385,16 @@ void after_flush(uint64_t serial) {
     if (g->flush_want_serial.load() > serial) g->flush_wanted.store(true);
 }
 
+void flush_slot_host(Slot& s) {
+    gfx::Device& d = *g->dev;
+    if (s.upload.mapped) d.flush_buffer(s.upload);
+    for (gfx::Buffer& b : s.upload_overflow) if (b.mapped) d.flush_buffer(b);
+    for (gfx::Buffer& b : s.extra) if (b.mapped) d.flush_buffer(b);
+}
+
 void flush_batch() {
     if (g->batch.empty()) return;
+    for (Slot* s : g->batch) flush_slot_host(*s);
     std::vector<VkCommandBufferSubmitInfo> cbi;
     cbi.reserve(g->batch.size() * 2);
     for (size_t i = 0; i < g->batch.size(); i++) {
@@ -1026,6 +1035,7 @@ uint64_t submit_on_render_thread(const std::function<void(Frame&)>& record, uint
         g->ctr.submit_replay_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
         return serial;
     }
+    flush_slot_host(s);
     flush_batch();      // debug path: submitted on its own, after everything recorded before it, signalling nothing
     VkCommandBufferSubmitInfo cbi[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
     uint32_t ncb = 0;
@@ -1064,6 +1074,7 @@ bool split_flush(Frame& f) {
     if (g->dev->device_lost()) return false;
     VkCommandBuffer old = f.cb;
     if (vkEndCommandBuffer(old) != VK_SUCCESS) return false;
+    flush_slot_host(*s);
     const VkCommandBuffer pro = end_prologue(*s);   // [nvn] tex_prologue: the uploads recorded for this part go right before it
     VkCommandBufferSubmitInfo cbis[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}};
     uint32_t ncb = 0;
@@ -1133,6 +1144,7 @@ bool take_batch_for_present(std::vector<VkCommandBuffer>* cmds, gfx::Renderer::S
     } else {
         cmds->clear();
         for (Slot* s : g->batch) {
+            flush_slot_host(*s);
             if (s->pro_final) cmds->push_back(s->pro_final);
             cmds->push_back(s->cb);
         }
@@ -1279,7 +1291,7 @@ void finish() {
 
 bool serial_done(uint64_t serial) {
     if (!g || !serial) return true;
-    if (g->dev->device_lost()) return true;
+    if (g->dev->device_lost()) return false;
     if (g->completed.load() >= serial) return true;
     if (read_completed() >= serial) return true;
     want_flush(serial);     // polled: it must reach the GPU to ever complete
@@ -1329,7 +1341,9 @@ std::string gpu_report() {
 int presents_since(uint64_t serial);   // below, beside the frame history
 
 bool wait_serial(uint64_t serial, uint64_t timeout_ns) {
-    if (!g || !serial || g->dev->device_lost() || serial_done(serial)) return true;
+    if (!g || !serial) return true;
+    if (g->dev->device_lost()) return false;
+    if (serial_done(serial)) return true;
     if (timeout_ns == 0) return false;
     want_flush(serial);
     NXFT("sync.wait");
@@ -1784,6 +1798,9 @@ void backend_trace_frames(int count) {
 void set_keep_aspect(bool on) {
     be::gpu::set_keep_aspect_live(on);
 }
+
+bool set_prep_mode(const char* value) { return be::gpu::prep_mode_set(value); }
+const char* prep_mode_live() { return be::gpu::prep_mode_live(); }
 
 namespace {
 std::atomic<uint32_t> g_vp_rw{0}, g_vp_rh{0}, g_vp_bw{0}, g_vp_bh{0};

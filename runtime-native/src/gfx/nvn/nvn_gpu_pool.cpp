@@ -28,6 +28,9 @@
 #include "nxrt/write_watch.h"
 #include "vk_gauges.h"
 #include "nvn_gpu_internal.h"
+#include "nvn_transaction.h"
+#include <vk_mem_alloc.h>
+#include <atomic>
 #include "nvn_bind_plan.h"
 #include "nvn_mirror_cap.h"
 #include "nvn_pool_policy.h"
@@ -43,6 +46,7 @@ struct PoolChunk {
     void* view = nullptr;             // private small view of the heap section the import goes through (nullptr: imported at its own address)
     uint64_t off = 0;                 // pool offset (from PoolGpu::base) of byte 0 of the import
     VkDeviceSize size = 0;
+    VkMemoryPropertyFlags memory_properties = 0;   // the memory type the host import selected
     bool tried = false;               // import attempted
     bool failed = false;
 };
@@ -128,6 +132,8 @@ uint64_t import_stride() {
 }
 uint64_t import_overlap() { return import_stride() / 4; }
 
+void destroy_chunk(PoolChunk& c);
+
 // Imports pool bytes [off, off + size) of g into c. False (c.failed) when it cannot.
 bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const char* what, size_t index, size_t count) {
     c.tried = true;
@@ -157,11 +163,36 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     { NXFT("pool.hostprops"); r = vkGetMemoryHostPointerPropertiesEXT(dev.device(), VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, import_ptr, &hp); }
     if (r != VK_SUCCESS || !hp.memoryTypeBits) {
         NXLOG_E(kTag, "vkGetMemoryHostPointerPropertiesEXT failed (%d) for %p (%s %zu of %zu)", static_cast<int>(r), reinterpret_cast<void*>(start), what, index, count);
+        destroy_chunk(c);
+        c.off = off;
+        c.size = size;
+        c.tried = true;
         c.failed = true;
         return false;
     }
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    vkGetPhysicalDeviceMemoryProperties(dev.physical(), &mem_props);
+    uint32_t flags[32] = {};
+    for (uint32_t t = 0; t < mem_props.memoryTypeCount && t < 32; ++t) flags[t] = mem_props.memoryTypes[t].propertyFlags;
     uint32_t ty = 0;
-    while (!(hp.memoryTypeBits & (1u << ty))) ++ty;
+    bool visible_noncoherent = false;
+    if (!select_coherent_host_import_type(hp.memoryTypeBits, flags, std::min<uint32_t>(mem_props.memoryTypeCount, 32),
+                                          &ty, &visible_noncoherent)) {
+        host_coherence_note_import_type(false);
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            NXLOG_E(kTag, "external host import refused for %p: %s", reinterpret_cast<void*>(start),
+                    visible_noncoherent ? "only a non-coherent host-visible memory type is advertised (a coherent type or staged path is required)"
+                                        : "no host-visible memory type is advertised");
+        destroy_chunk(c);
+        c.off = off;
+        c.size = size;
+        c.tried = true;
+        c.failed = true;
+        return false;
+    }
+    host_coherence_note_import_type(true);
+    c.memory_properties = mem_props.memoryTypes[ty].propertyFlags;
     VkImportMemoryHostPointerInfoEXT imp = {VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
     imp.pHostPointer = import_ptr;
@@ -207,6 +238,11 @@ bool import_range(PoolGpu* g, PoolChunk& c, uint64_t off, uint64_t size, const c
     if (r == VK_SUCCESS) r = vkBindBufferMemory(dev.device(), c.buffer, c.mem, 0);
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "buffer over pool %p %s %zu of %zu failed (%d)", static_cast<void*>(g->base), what, index, count, static_cast<int>(r));
+        if (r == VK_ERROR_DEVICE_LOST) device().note_device_lost(r, "nvn import_range(vkBindBufferMemory)");
+        destroy_chunk(c);
+        c.off = off;
+        c.size = size;
+        c.tried = true;
         c.failed = true;
         return false;
     }
@@ -393,6 +429,13 @@ void make_dummy() {
         const uint32_t i1[4] = {0, 0, 0, 1};
         std::memcpy(static_cast<uint8_t*>(g_dummy_buf.mapped) + kDummyAttrFloatOffset, f1, 16);
         std::memcpy(static_cast<uint8_t*>(g_dummy_buf.mapped) + kDummyAttrIntOffset, i1, 16);
+        bool flushed = true;
+        if (g_dummy_buf.allocation && !(g_dummy_buf.memory_properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            const VkResult fr = vmaFlushAllocation(dev.allocator(), g_dummy_buf.allocation, 0, VK_WHOLE_SIZE);
+            flushed = fr == VK_SUCCESS;
+            if (!flushed) NXLOG_E(kTag, "dummy buffer host flush failed (%d): the GPU may not see the initialised defaults", static_cast<int>(fr));
+        }
+        host_coherence_note_dummy_flush(flushed);
         g_dummy = g_dummy_buf.buffer;
     }
 }
@@ -1696,6 +1739,7 @@ void mirror_capture_begin(Frame& f) {
     static std::vector<std::pair<uint64_t, uint64_t>> excl;
     bool barrier = false;
     if (cap) {
+        for (CapArena* a : cap->arenas) device().flush_buffer(a->buf);
         const Mirror* last = nullptr;
         bool alive = false;
         for (const CapRun& r : cap->runs) {

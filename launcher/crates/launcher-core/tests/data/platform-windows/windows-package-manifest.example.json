@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "version": "0.4.0.3",
+  "platform": "windows-x86_64",
+  "launcher": {
+    "path": "xenoblade-launcher.exe",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "shader_harness": {
+    "version": "0.3.6-p18",
+    "contract": 1,
+    "archive": "share/shader-harness/spirv-harness-win-x64-0.3.6-p18.zip",
+    "archive_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "manifest": "share/shader-harness/manifest.json",
+    "manifest_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "source_digest": "c78985e789904fbb0e1df0e4b9488cbef0da24ca0b956758347f1e9db8821345",
+    "runtime_identifier": "win-x64",
+    "executable": "spirv_harness.exe"
+  },
+  "runtime_sources": {
+    "path": "share/runtime-native",
+    "digest": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  },
+  "windows_runtime": {
+    "abi_version": 3,
+    "titles": {
+      "xc2": {
+        "dll": "share/windows-runtime/xc2_rt.dll",
+        "import_lib": "share/windows-runtime/xc2_rt.lib",
+        "map": "share/windows-runtime/xc2_rt.map",
+        "dll_sha256": "164eaf57e2eda62fa4eb54e1166edbe56ec223b1ebf8392d8218285bb6d78eef",
+        "import_lib_sha256": "94f6c5d5636b14796ebec38ee91c4ad6d422275a97af4db83cd733fe244612b2",
+        "map_sha256": "239e8754469af1b04e0b39e6f40d1843bceb8ffb5f4063228ac47c7c85d2a56c"
+      },
+      "xc3": {
+        "dll": "share/windows-runtime/xc3_rt.dll",
+        "import_lib": "share/windows-runtime/xc3_rt.lib",
+        "map": "share/windows-runtime/xc3_rt.map",
+        "dll_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "import_lib_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "map_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "xc1": {
+        "dll": "share/windows-runtime/xc1_rt.dll",
+        "import_lib": "share/windows-runtime/xc1_rt.lib",
+        "map": "share/windows-runtime/xc1_rt.map",
+        "dll_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "import_lib_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+        "map_sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+      },
+      "xcx": {
+        "dll": "share/windows-runtime/xcx_rt.dll",
+        "import_lib": "share/windows-runtime/xcx_rt.lib",
+        "map": "share/windows-runtime/xcx_rt.map",
+        "dll_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+        "import_lib_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+        "map_sha256": "7777777777777777777777777777777777777777777777777777777777777777"
+      }
+    }
+  },
+  "notices": {
+    "license": {"path": "licenses/LICENSE", "sha256": "8888888888888888888888888888888888888888888888888888888888888888"},
+    "third_party": {"path": "licenses/THIRD_PARTY_NOTICES.md", "sha256": "9999999999999999999999999999999999999999999999999999999999999999"},
+    "shader_harness_licenses": {"path": "licenses/shader-harness", "digest": "abababababababababababababababababababababababababababababababab"},
+    "runtime_native": {
+      "license": "licenses/runtime-native/LICENSE",
+      "third_party": "licenses/runtime-native/THIRD_PARTY_NOTICES.md",
+      "codec_notices": "licenses/runtime-native/CODECS_NOTE.md"
+    }
+  }
+}

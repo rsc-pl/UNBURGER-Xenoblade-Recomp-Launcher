@@ -3,6 +3,12 @@
 // checks, buffers, one-shot submits.
 // Ideas taken from SuperMarioWonderRecomp (MIT) #69 (ASTC on NVIDIA desktop) and #70 (iGPU listed first):
 // the checks and the GPU rule are written from scratch.
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include "nxrt/win_compat.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -11,6 +17,7 @@
 #include <cstdio>
 #include <chrono>
 #include <cstring>
+#include <ctime>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -29,10 +36,18 @@
 #include "extras/framegen.h"
 #include "extras/framegen_ffx.h"
 #include "extras/temporal.h"
+#include "nvn/nvn_transaction.h"
 
 #include <vk_mem_alloc.h>
 
 namespace nxrt {
+namespace {
+std::atomic<uint64_t> g_hc_flush_calls{0}, g_hc_flush_failures{0};
+std::atomic<uint64_t> g_hc_invalidate_calls{0}, g_hc_invalidate_failures{0};
+std::atomic<uint64_t> g_hc_noncoherent_allocs{0}, g_hc_coherent_allocs{0};
+std::atomic<uint64_t> g_hc_import_rejected{0}, g_hc_import_accepted{0};
+std::atomic<uint64_t> g_hc_dummy_flushes{0}, g_hc_dummy_failures{0};
+}  // namespace
 
 // ---- live-object gauges (declared in vk_gauges.h) -------------------------------------------------------------------------------
 nxrt::GaugeCounter& vk_gauge_images() { static nxrt::GaugeCounter g("vk.images"); return g; }
@@ -62,6 +77,44 @@ namespace {
 
 constexpr const char* kTag = "gfx";
 constexpr const char* kValidationLayer = "VK_LAYER_KHRONOS_validation";
+
+// Bounded render-thread attribution of the driver allocation calls inside Device::create_image and create_buffer.
+// vmaCreateImage/vmaCreateBuffer are where a VMA or driver mutex hold (by another allocating thread) appears as
+// blocked wall time in a replay. Only the render thread is counted, so background allocation does not inflate
+// a slow frame's line.
+std::atomic<uint64_t> g_vk_img_wall_ns{0}, g_vk_img_blocked_ns{0};
+std::atomic<uint64_t> g_vk_buf_wall_ns{0}, g_vk_buf_blocked_ns{0};
+const bool g_vk_alloc_hitch = (
+    nxrt::hitch_add_counter("vk_img_ms", []() -> uint64_t { return g_vk_img_wall_ns.load(std::memory_order_relaxed) / 1000000ull; }),
+    nxrt::hitch_add_counter("vk_img_blk_ms", []() -> uint64_t { return g_vk_img_blocked_ns.load(std::memory_order_relaxed) / 1000000ull; }),
+    nxrt::hitch_add_counter("vk_buf_ms", []() -> uint64_t { return g_vk_buf_wall_ns.load(std::memory_order_relaxed) / 1000000ull; }),
+    nxrt::hitch_add_counter("vk_buf_blk_ms", []() -> uint64_t { return g_vk_buf_blocked_ns.load(std::memory_order_relaxed) / 1000000ull; }),
+    true);
+
+uint64_t device_thread_cpu_ns() {
+#ifdef _WIN32
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
+    const uint64_t k = (static_cast<uint64_t>(kernel.dwHighDateTime) << 32) | kernel.dwLowDateTime;
+    const uint64_t u = (static_cast<uint64_t>(user.dwHighDateTime) << 32) | user.dwLowDateTime;
+    return (k + u) * 100ull;
+#else
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0;
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+#endif
+}
+
+void note_render_vma_call(bool buffer, uint64_t wall_ns, uint64_t cpu_ns) {
+    const uint64_t blocked = wall_ns > cpu_ns ? wall_ns - cpu_ns : 0;
+    if (buffer) {
+        g_vk_buf_wall_ns.fetch_add(wall_ns, std::memory_order_relaxed);
+        g_vk_buf_blocked_ns.fetch_add(blocked, std::memory_order_relaxed);
+    } else {
+        g_vk_img_wall_ns.fetch_add(wall_ns, std::memory_order_relaxed);
+        g_vk_img_blocked_ns.fetch_add(blocked, std::memory_order_relaxed);
+    }
+}
 
 std::string lower(std::string s) {
     for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -306,6 +359,10 @@ struct Device::Impl {
     std::mutex once_mu;
     VkCommandPool once_pool = VK_NULL_HANDLE;
     VkFence once_fence = VK_NULL_HANDLE;
+    // An accepted submission whose fence could not prove completion leaves the one-shot fence in
+    // an unknown state. Never reuse it for another submission; further one-shot work fails
+    // instead of racing a fence or freeing work that may still run.
+    bool once_unproven = false;
 };
 
 namespace {
@@ -1047,7 +1104,10 @@ bool Device::init(const DeviceDesc& desc, std::string* error) {
 }
 
 Device::~Device() {
-    if (device_) vkDeviceWaitIdle(device_);
+    if (device_ && wait_idle_result() != VK_SUCCESS && !device_lost()) {
+        NXLOG_E(kTag, "device idle wait failed during teardown; retaining Vulkan resources");
+        return;
+    }
     if (impl_) {
         if (impl_->once_fence) { vkDestroyFence(device_, impl_->once_fence, nullptr); vk_gauge_fences().sub(1); }
         if (impl_->once_pool) { vkDestroyCommandPool(device_, impl_->once_pool, nullptr); vk_gauge_command_pools().sub(1); }
@@ -1210,6 +1270,9 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
     Image img;
     VkImage handle = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
+    const bool render = nxrt::hitch_on_render_thread();
+    const auto img_t0 = std::chrono::steady_clock::now();
+    const uint64_t img_cpu0 = render ? device_thread_cpu_ns() : 0;
     VkResult r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
     if (r != VK_SUCCESS && ai.pool) {
         // The dedicated pool is an optimisation and must never be why a texture fails: its memory type need not cover
@@ -1219,6 +1282,11 @@ VkResult Device::create_image(const ImageDesc& d, Image* out, std::string* why) 
                 d.name ? d.name : "?", d.width, d.height, static_cast<int>(d.format));
         ai.pool = nullptr;
         r = vmaCreateImage(vma_, &ci, &ai, &handle, &alloc, nullptr);
+    }
+    if (render) {
+        const uint64_t wall = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - img_t0).count());
+        const uint64_t cpu_now = device_thread_cpu_ns();
+        note_render_vma_call(false, wall, cpu_now >= img_cpu0 ? cpu_now - img_cpu0 : 0);
     }
     if (r != VK_SUCCESS) {
         if (why) *why = "vmaCreateImage failed (" + std::to_string(r) + ")";
@@ -1290,13 +1358,26 @@ VkResult Device::create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, Memo
     if (use == MemoryUse::Readback) ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
     VmaAllocationInfo info = {};
     Buffer b;
+    const bool render = nxrt::hitch_on_render_thread();
+    const auto buf_t0 = std::chrono::steady_clock::now();
+    const uint64_t buf_cpu0 = render ? device_thread_cpu_ns() : 0;
     VkResult r = vmaCreateBuffer(vma_, &bi, &ai, &b.buffer, &b.allocation, &info);
+    if (render) {
+        const uint64_t wall = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - buf_t0).count());
+        const uint64_t cpu_now = device_thread_cpu_ns();
+        note_render_vma_call(true, wall, cpu_now >= buf_cpu0 ? cpu_now - buf_cpu0 : 0);
+    }
     if (r != VK_SUCCESS) return r;
     vk_gauge_buffers().add(1);
+    VkMemoryPropertyFlags mp = 0;
+    vmaGetAllocationMemoryProperties(vma_, b.allocation, &mp);
+    b.memory_properties = mp;
+    if ((mp & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
+        if (mp & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) g_hc_coherent_allocs.fetch_add(1, std::memory_order_relaxed);
+        else g_hc_noncoherent_allocs.fetch_add(1, std::memory_order_relaxed);
+    }
     if (use == MemoryUse::Upload || use == MemoryUse::Readback) {      // Where host-visible buffers live (device-local host-visible = resizable BAR, else system memory)
         static std::atomic<int> logged{0};
-        VkMemoryPropertyFlags mp = 0;
-        vmaGetAllocationMemoryProperties(vma_, b.allocation, &mp);
         const bool dl = (mp & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
         static std::atomic<uint64_t> n_dl{0}, n_sys{0}, b_dl{0}, b_sys{0};
         (dl ? n_dl : n_sys).fetch_add(1);
@@ -1321,17 +1402,83 @@ void Device::destroy_buffer(Buffer& b) {
 }
 
 void Device::flush_buffer(const Buffer& b) {
-    if (b.allocation) vmaFlushAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE);
+    if (!b.allocation || (b.memory_properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return;
+    g_hc_flush_calls.fetch_add(1, std::memory_order_relaxed);
+    const VkResult r = vmaFlushAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE);
+    if (r != VK_SUCCESS) {
+        g_hc_flush_failures.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            NXLOG_E("vk", "flush of host buffer failed (%d); a non-coherent write may not be visible to the GPU", static_cast<int>(r));
+        if (r == VK_ERROR_DEVICE_LOST) note_device_lost(r, "Device::flush_buffer(vmaFlushAllocation)");
+    }
 }
 
 void Device::invalidate_buffer(const Buffer& b) {
-    if (b.allocation) vmaInvalidateAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE);
+    if (!b.allocation || (b.memory_properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return;
+    g_hc_invalidate_calls.fetch_add(1, std::memory_order_relaxed);
+    const VkResult r = vmaInvalidateAllocation(vma_, b.allocation, 0, VK_WHOLE_SIZE);
+    if (r != VK_SUCCESS) {
+        g_hc_invalidate_failures.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            NXLOG_E("vk", "invalidate of host buffer failed (%d); a CPU read may see stale bytes", static_cast<int>(r));
+        if (r == VK_ERROR_DEVICE_LOST) note_device_lost(r, "Device::invalidate_buffer(vmaInvalidateAllocation)");
+    }
 }
+
+}  // namespace nxrt::gfx
+
+namespace nxrt::nvn::be::gpu {
+HostCoherenceStats host_coherence_stats() {
+    HostCoherenceStats s;
+    s.flush_calls = g_hc_flush_calls.load(std::memory_order_relaxed);
+    s.flush_failures = g_hc_flush_failures.load(std::memory_order_relaxed);
+    s.invalidate_calls = g_hc_invalidate_calls.load(std::memory_order_relaxed);
+    s.invalidate_failures = g_hc_invalidate_failures.load(std::memory_order_relaxed);
+    s.noncoherent_buffer_allocs = g_hc_noncoherent_allocs.load(std::memory_order_relaxed);
+    s.coherent_buffer_allocs = g_hc_coherent_allocs.load(std::memory_order_relaxed);
+    s.import_types_rejected_noncoherent = g_hc_import_rejected.load(std::memory_order_relaxed);
+    s.import_types_accepted_coherent = g_hc_import_accepted.load(std::memory_order_relaxed);
+    s.dummy_flushes = g_hc_dummy_flushes.load(std::memory_order_relaxed);
+    s.dummy_flush_failures = g_hc_dummy_failures.load(std::memory_order_relaxed);
+    return s;
+}
+
+void host_coherence_reset_for_test() {
+    g_hc_flush_calls.store(0, std::memory_order_relaxed);
+    g_hc_flush_failures.store(0, std::memory_order_relaxed);
+    g_hc_invalidate_calls.store(0, std::memory_order_relaxed);
+    g_hc_invalidate_failures.store(0, std::memory_order_relaxed);
+    g_hc_noncoherent_allocs.store(0, std::memory_order_relaxed);
+    g_hc_coherent_allocs.store(0, std::memory_order_relaxed);
+    g_hc_import_rejected.store(0, std::memory_order_relaxed);
+    g_hc_import_accepted.store(0, std::memory_order_relaxed);
+    g_hc_dummy_flushes.store(0, std::memory_order_relaxed);
+    g_hc_dummy_failures.store(0, std::memory_order_relaxed);
+}
+
+void host_coherence_note_import_type(bool coherent) {
+    if (coherent) g_hc_import_accepted.fetch_add(1, std::memory_order_relaxed);
+    else g_hc_import_rejected.fetch_add(1, std::memory_order_relaxed);
+}
+
+void host_coherence_note_dummy_flush(bool ok) {
+    g_hc_dummy_flushes.fetch_add(1, std::memory_order_relaxed);
+    if (!ok) g_hc_dummy_failures.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace nxrt::nvn::be::gpu
+
+namespace nxrt::gfx {
 
 // ---- one-shot submit, idle, stats -------------------------------------------------------------------------------------
 bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
     if (!device_ || device_lost()) return false;
     std::lock_guard<std::mutex> lk(impl_->once_mu);
+    if (impl_->once_unproven) {
+        NXLOG_E(kTag, "Device::submit_once: the one-shot fence never proved completion; refusing new one-shot work");
+        return false;
+    }
     VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     ai.commandPool = impl_->once_pool;
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -1352,7 +1499,8 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
         std::lock_guard<std::mutex> ql(queue_mutex_);
         sr = vkQueueSubmit(queue_, 1, &si, impl_->once_fence);
     }
-    bool ok = (sr == VK_SUCCESS);
+    const bool accepted = (sr == VK_SUCCESS);
+    bool ok = accepted;
     if (!ok) note_device_lost(sr, "Device::submit_once(vkQueueSubmit)");
     if (ok) {
         for (;;) {
@@ -1364,20 +1512,41 @@ bool Device::submit_once(const std::function<void(VkCommandBuffer)>& fn) {
             break;
         }
     }
-    if (ok && !device_lost()) vkResetFences(device_, 1, &impl_->once_fence);
-    vkFreeCommandBuffers(device_, impl_->once_pool, 1, &cmd);
-    vk_gauge_command_buffers().sub(1);
+    bool completed = ok || device_lost();
+    if (accepted && !completed) {
+        // The queue accepted the work but the fence wait failed without a lost device: the
+        // command buffer may still be in flight. Wait for idle before freeing it; if even idle
+        // cannot prove completion, quarantine the buffer instead of destroying live work.
+        const VkResult ir = wait_idle_result();
+        completed = ir == VK_SUCCESS || device_lost();
+        if (!completed) {
+            impl_->once_unproven = true;
+            NXLOG_E(kTag, "Device::submit_once: accepted work could not be proved complete (%d); its command buffer is quarantined",
+                    static_cast<int>(ir));
+        }
+    }
+    if (!accepted || completed) {
+        if (ok && !device_lost()) vkResetFences(device_, 1, &impl_->once_fence);
+        vkFreeCommandBuffers(device_, impl_->once_pool, 1, &cmd);
+        vk_gauge_command_buffers().sub(1);
+    }
     return ok;
 }
 
 void Device::wait_idle() {
-    if (!device_ || device_lost()) return;
+    (void)wait_idle_result();
+}
+
+VkResult Device::wait_idle_result() {
+    if (!device_) return VK_ERROR_INITIALIZATION_FAILED;
+    if (device_lost()) return VK_ERROR_DEVICE_LOST;
     VkResult r = VK_SUCCESS;
     {
         std::lock_guard<std::mutex> ql(queue_mutex_);
         r = vkDeviceWaitIdle(device_);
     }
     note_device_lost(r, "Device::wait_idle");
+    return r;
 }
 
 bool Device::device_lost() const {

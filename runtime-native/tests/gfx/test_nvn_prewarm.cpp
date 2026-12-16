@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "nvn_app.h"
+#include "nvn_gpu.h"
 #include "nvn_keyfile.h"
 #include "nvn_pipeline.h"
 #include "nxrt/config.h"
@@ -233,9 +234,11 @@ NXTEST(key_file_written_and_reloaded) {
     CHECK(keys_bytes > 16);
 
     {
+        const gpu::PrewarmStats before = gpu::prewarm_stats();
         App app;
         REQUIRE(app.init(o));
-        const gpu::PrewarmStats before = gpu::prewarm_stats();
+        gpu::prewarm_init();
+        wait_until_settled(before);               // build the recorded pipeline before SetShaders, so coverage cannot come from a queued job
         std::vector<uint8_t> px;
         REQUIRE(draw_triangle(app, &px));
         check_triangle(px);
@@ -250,6 +253,17 @@ NXTEST(key_file_written_and_reloaded) {
         CHECK(d.taken >= 1);
         CHECK(d.claimed + d.taken >= d.queued);
         CHECK_EQ(d.recorded, 0ull);
+        // The key file covers this program: once its whole pipeline is built, SetShaders must not speculate its shader
+        // parts again. The old promotion-count test queued them here because a finished job has no promotion to report.
+        if (gpu::gpl_active()) {
+            const gpu::GplStats g = gpu::gpl_stats();
+            std::printf("    run 2: programs set %llu, covered %llu, new %llu, part jobs %llu\n",
+                        static_cast<unsigned long long>(g.prog_set), static_cast<unsigned long long>(g.prog_covered),
+                        static_cast<unsigned long long>(g.prog_new), static_cast<unsigned long long>(g.jobs));
+            CHECK(g.prog_set >= 1);
+            CHECK(g.prog_covered >= 1);
+            CHECK_EQ(g.jobs, 0ull);
+        }
         app.shutdown();
     }
 }
@@ -561,6 +575,32 @@ bool find_cached_stage_pair(uint64_t* vertex, uint64_t* fragment) {
     }
     return *vertex && *fragment;
 }
+
+// One cached fragment module whose hash is not `except`. The coverage case builds a part for a program outside the key
+// file through the gpl fallback; a real module keeps that build representative (an untranslatable hash would exercise a
+// different path, which the same case checks separately).
+bool find_cached_fragment_other(uint64_t except, uint64_t* out) {
+    if (!be::shader_cache().is_open()) return false;
+    std::ifstream f(shader_cache_dir() + "/results.tsv");
+    std::string line;
+    std::getline(f, line);
+    for (int row = 0; row < 400 && std::getline(f, line); ++row) {
+        const size_t t1 = line.find('\t');
+        const size_t t2 = t1 == std::string::npos ? std::string::npos : line.find('\t', t1 + 1);
+        const size_t t3 = t2 == std::string::npos ? std::string::npos : line.find('\t', t2 + 1);
+        if (t3 == std::string::npos) continue;
+        const std::string hash = line.substr(0, t1);
+        if (hash.size() != 16 || line.substr(t2 + 1, t3 - t2 - 1) != "fragment") continue;
+        const uint64_t h = std::strtoull(hash.c_str(), nullptr, 16);
+        if (h == except) continue;
+        const be::ShaderInfo* s = be::shader_cache().load_stub(hash);
+        if (s && s->stage == be::ShaderStage::Fragment) {
+            *out = h;
+            return true;
+        }
+    }
+    return false;
+}
 }  // namespace
 
 // A recorded compute key is built by a worker from boot, and the first dispatch takes that finished pipeline instead of creating
@@ -695,6 +735,77 @@ NXTEST(a_record_with_swapped_stage_hashes_is_skipped_not_failed) {
     CHECK_EQ(d.built, 0ull);            // nothing was handed to the driver
     CHECK_EQ(d.failed, 0ull);           // a swapped record is not a driver error
     CHECK(d.missing >= 1ull);
+    gpu::prewarm_shutdown();
+    app.shutdown();
+}
+
+// Coverage is the exact program, not any record that shares a stage: a key-file record may be queued, built or already
+// taken by a draw, and in every case the whole pipeline is the one the game asks for. A record that only shares the
+// vertex or fragment hash with another program does not cover that program.
+NXTEST(program_coverage_is_the_exact_key_file_record) {
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+
+    App app;
+    REQUIRE(app.init(o));
+    uint64_t vh = 0, fh = 0, other_fh = 0;
+    if (!find_cached_stage_pair(&vh, &fh)) {
+        app.shutdown();
+        nxtest::skip("the shader cache holds no vertex/fragment pair");
+        return;
+    }
+    if (!find_cached_fragment_other(fh, &other_fh)) {
+        app.shutdown();
+        nxtest::skip("the shader cache holds no second fragment shader");
+        return;
+    }
+    {
+        std::ofstream f(keys, std::ios::binary);
+        const char magic[8] = {'N', 'X', 'P', 'K', 'E', 'Y', 'S', '2'};
+        const uint32_t size = static_cast<uint32_t>(offsetof(gpu::GraphicsKey, tess) - 3 * sizeof(void*)), pad = 0;
+        f.write(magic, 8);
+        f.write(reinterpret_cast<const char*>(&size), 4);
+        f.write(reinterpret_cast<const char*>(&pad), 4);
+        write_key_record(f, vh, fh, 0, 0, 0x5b, false);
+        write_key_record(f, 0x4444000000000004ull, 0x5555000000000005ull, 0, 0, 0x5b, false);   // no translation
+    }
+
+    // The part path reads the module bytes from these objects, so they are the cache's own stubs, not stack copies of a hash.
+    const be::ShaderInfo* vs = be::shader_cache().load_stub(hex16(vh));
+    const be::ShaderInfo* fs = be::shader_cache().load_stub(hex16(fh));
+    const be::ShaderInfo* other_fs = be::shader_cache().load_stub(hex16(other_fh));
+    REQUIRE(vs != nullptr);
+    REQUIRE(fs != nullptr);
+    REQUIRE(other_fs != nullptr);
+    be::ShaderInfo missing_vs, missing_fs;
+    missing_vs.hash = "4444000000000004";
+    missing_fs.hash = "5555000000000005";
+    const be::ShaderInfo* covered[6] = {vs, fs, nullptr, nullptr, nullptr, nullptr};
+    const be::ShaderInfo* shares_only_the_vertex[6] = {vs, other_fs, nullptr, nullptr, nullptr, nullptr};
+    const be::ShaderInfo* missing_stages[6] = {&missing_vs, &missing_fs, nullptr, nullptr, nullptr, nullptr};
+
+    const gpu::PrewarmStats before = gpu::prewarm_stats();
+    gpu::prewarm_init();
+    wait_until_settled(before);                 // built or missing: the record must still cover the program
+    const gpu::PrewarmStats d = since(before);
+    std::printf("    key record: queued %llu, built %llu, missing %llu, failed %llu\n", static_cast<unsigned long long>(d.queued),
+                static_cast<unsigned long long>(d.built), static_cast<unsigned long long>(d.missing), static_cast<unsigned long long>(d.failed));
+    CHECK(gpu::prewarm_covers_program(covered));
+    CHECK(!gpu::prewarm_covers_program(shares_only_the_vertex));
+    CHECK(!gpu::prewarm_covers_program(missing_stages));   // a record the cache cannot translate keeps the part fallback
+    // The real call path: a program the key file covers must not queue speculative shader parts after its whole
+    // pipeline is already built. A program outside the key file still does (the second half keeps the check honest).
+    if (gpu::gpl_active()) {
+        const uint64_t jobs_before = gpu::gpl_stats().jobs;
+        gpu::prewarm_program_shaders(covered);
+        CHECK_EQ(gpu::gpl_stats().jobs, jobs_before);
+        gpu::prewarm_program_shaders(shares_only_the_vertex);
+        CHECK(gpu::gpl_stats().jobs > jobs_before);
+    }
     gpu::prewarm_shutdown();
     app.shutdown();
 }

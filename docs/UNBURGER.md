@@ -32,12 +32,15 @@ repositories.
 ## Selection
 
 A ZIP is never selected because it is first, newest, largest or the only asset. Adapters classify
-assets by their real names and then inspect the archive:
+assets by their real names and then inspect the archive. Every provider uses the same edition
+classifier, which accepts both the long `Switch2`/`Switch1` and the short `SW2`/`SW1` forms and
+never treats one edition as the other:
 
 Xenoblade 2:
 
-- Translation asset stem `xenoblade-2-unburger-switch2-` and voice asset stem
-  `xenoblade-2-voice-subtitles-unburger-switch2-`.
+- Translation asset stem `xenoblade-2-unburger-switch2-` or `xenoblade-2-unburger-sw2-`, and voice
+  asset stem `xenoblade-2-voice-subtitles-unburger-switch2-` or
+  `xenoblade-2-voice-subtitles-unburger-sw2-`.
 - Switch 2 layout: at least one `romfs/ub/*.bdat` and one `exefs/<build-id>.ips`, and no
   `romfs/bdat/*` entry.
 - The IPS Build ID must match the installed `exefs/main` NSO0 Build ID (exact, trailing-zero or
@@ -45,8 +48,8 @@ Xenoblade 2:
 
 Xenoblade 1 Definitive Edition:
 
-- Translation asset stem `xenoblade-1-de-unburger-sw2-` (the Switch 1 prefix is never a
-  candidate).
+- Translation asset stem `xenoblade-1-de-unburger-sw2-` or `xenoblade-1-de-unburger-switch2-`
+  (the matching Switch 1 stem is never a candidate).
 - Switch 2 layout: at least one `romfs/ub/*.bdat` and one `exefs/<build-id>.ips`. `romfs/bdat/gb`
   belongs to the Switch 1 archive and is rejected.
 - The IPS Build ID must match the installed XB1 `main` Build ID `BB7B2F62784F5FAA1282AA5F5C61EF168763DCD7`.
@@ -56,7 +59,8 @@ Xenoblade 1 Definitive Edition:
 
 Xenoblade X Definitive Edition:
 
-- Translation asset stem `xenoblade-x-de-unburger-sw2-` (the `sw1` prefix is never a candidate).
+- Translation asset stem `xenoblade-x-de-unburger-sw2-` or `xenoblade-x-de-unburger-switch2-`
+  (the matching `sw1`/`switch1` stem is never a candidate).
 - Switch 2 layout: at least one `romfs/ub/*.bdat` and one `exefs/<build-id>.ips`; the Switch 1
   `romfs/mod/bdat` tree (`exefs/subsdk9` and `main.npdm`, no IPS) is rejected.
 - The IPS Build ID must match the installed XBX `main` Build ID
@@ -67,8 +71,8 @@ Xenoblade X Definitive Edition:
 
 Xenoblade 3:
 
-- Translation asset stem `xenoblade-3-unburger-switch2-` (the Switch 1 prefix is never a
-  candidate).
+- Translation asset stem `xenoblade-3-unburger-sw2-` or `xenoblade-3-unburger-switch2-` (the
+  matching Switch 1 stem is never a candidate).
 - Switch 2 layout: `romfs/bdat/ub/*.bdat` plus `romfs/bdat/ub/sortkey.bin`. `romfs/bdat/gb` and
   `romfs/bdat/jp` belong to other editions and are rejected.
 - The IPS32 Build IDs must target the installed XB3 `main` Build ID. For the pinned v0.5.0 release
@@ -238,13 +242,21 @@ offers a check and an update. A check reads release metadata only and never down
 
 - An automatic check runs when a translation is installed and reuses the per-repository release
   cache for one hour. While the cache is fresh it answers without contacting the release index. A
-  manual check bypasses the cache, and a pinned or local installation answers from its record
-  without a request.
+  manual check bypasses a fresh cache and performs a new request.
 - Only a newer stable release with a real Switch 2 translation asset is offered. Both the GitHub
   prerelease flag and the tag must identify a stable release for a stable installation; a
-  prerelease is considered only when the installed version is itself a prerelease. A pinned
-  installation reports its pinned release, and a local archive is never replaced by a repository
-  release.
+  prerelease is considered only when the installed version is itself a prerelease.
+- A pinned installation keeps its pinned release and a local archive is never replaced by a
+  repository release. Both still discover and report a newer compatible official release, which
+  their policy does not offer as an update.
+- Force Update sits beside the normal update. It bypasses the discovery cache and the download
+  cache, selects the newest compatible official release even when the installed version is current,
+  and can reinstall the same version when the asset was replaced without a version bump. It keeps
+  the enabled state, language, voice settings and unrelated mods, and uses the same transactional
+  install and content-difference maintenance as a normal update. A pinned or local installation
+  needs explicit confirmation before it is replaced; after a confirmed Force Update the installation
+  follows the latest compatible release again. A failed download, validation or install leaves the
+  existing payload unchanged.
 - A disabled installation still reports a newer release; applying the update keeps it disabled.
 - A network or API failure is reported as a failed check, never as "up to date". A previously
   cached available release survives a failed refresh.
@@ -295,7 +307,7 @@ Authoritative state is not duplicated:
 ## English voice subtitles (Xenoblade 2)
 
 - Discovered only from published release assets matching
-  `xenoblade-2-voice-subtitles-unburger-switch2-*`.
+  `xenoblade-2-voice-subtitles-unburger-switch2-*` or `xenoblade-2-voice-subtitles-unburger-sw2-*`.
 - The translation works without a voice pack. The pack is independent and optional.
 - Only `voice_subtitles/*.json` is extracted; the pack's README and other files are ignored.
 - Enabling it writes `voice_subtitles/unburger_en.json`, `[xc2] voice_subtitles = true` and

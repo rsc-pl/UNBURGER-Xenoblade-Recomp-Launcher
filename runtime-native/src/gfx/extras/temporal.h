@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "extras/dlss_model.h"
 #include "nxrt/extras.h"
 
 namespace nxrt::extras {
@@ -36,6 +37,7 @@ struct TemporalFrame {
     VkExtent2D render = {}, out = {};
     float jitter_px[2] = {};         // the projection's sub-pixel offset in pixels (FSR convention: +x right, +y down in the picture)
     float mv_scale[2] = {};          // motion vectors are in UV units: times the render size gives pixels
+    uint32_t network_id = 0;         // NVN DLSS network id; 0 for the single caller of the generic scene path
     bool reset = false;              // no usable history (first frame, camera cut, size change)
     bool depth_inverted = true;      // true: reversed-Z (near=1, far=0); false: forward-Z (near=0/-1, far=1)
     bool is_hdr = true;              // true: linear HDR colour before the tonemap; false: post-tonemap LDR [0..1]
@@ -108,9 +110,14 @@ TemporalBackend* temporal_dlss(void* gfx_device, bool dlaa);
 bool temporal_ffx_available();
 bool temporal_dlss_available();
 bool temporal_dlss_started();   // Streamline was initialised before the Vulkan instance (needed for DLSS; set by streamline_preinit)
-// [dlss] preset: the DLSS model ("default", "J", "K", "L", "M") for every mode; the live call applies on the next evaluation.
+// [dlss] preset: the DLSS model ("default", "J", "K", "L", "M", "auto" alias) as requested; the live call applies on the next evaluation.
 void set_dlss_preset_live(const char* preset);
 std::string dlss_preset_current();
+// Requested vs effective model reporting (DlssModelReport in dlss_model.h). effective is the hint for the active
+// quality mode; actual is filled only from runtime log lines and stays "unconfirmed" without one.
+DlssModelReport dlss_model_report();
+// Guest thread: the NVN network is finalized. The render thread releases its NGX feature slots before the next create.
+void temporal_dlss_network_finalized(uint32_t network_id);
 // Live FSR version override (e.g. "3.1", "4.1", "2.3"): tears down and rebuilds the FidelityFX context on the next evaluation.
 void set_ffx_version_live(const char* version);
 std::string temporal_ffx_active_version();   // e.g. "FSR 3.1.6" / "FSR 4.1.2" once a context has been created

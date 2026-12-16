@@ -179,18 +179,22 @@ bool real_programs(std::vector<Prog>* out) {
 // One fixed-size pipeline_keys.bin record: the three stage code hashes, the fragment usampler mask
 // and the key bytes after the stage pointers. The rest stays zero (the default raster state), which
 // is what a recorded prebuild key carries.
-void write_key_record(std::ofstream& f, const Prog& prog) {
+void write_key_record(std::ofstream& f, const Prog& prog, uint8_t poly = 0, uint8_t clamp = 1, uint8_t neg = 1) {
     constexpr size_t rest_bytes = offsetof(gpu::GraphicsKey, tess) - 3 * sizeof(void*);
     struct Rec { uint64_t h[3]; uint64_t uint_samplers; uint8_t rest[rest_bytes]; };
     Rec r{};
     r.h[0] = prog.vs;
     r.h[1] = prog.fs;
     r.h[2] = prog.gs;
+    r.rest[gpu::keyfile::kPolyOff] = poly;
+    r.rest[gpu::keyfile::kClampOff] = clamp;   // the console API's default raster state: depth clamp and negative-one-to-one on
+    r.rest[gpu::keyfile::kNegOff] = neg;
     f.write(reinterpret_cast<const char*>(&r), sizeof r);
 }
 
-// A key file in the format nvn_prewarm.cpp writes, with one record per program.
-bool write_key_file(const fs::path& p, const std::vector<Prog>& progs) {
+// A key file in the format nvn_prewarm.cpp writes, with one record per program. The default raster state is the one
+// write_key_record writes; `poly` selects another state for a case that checks the preparation invalidates on growth.
+bool write_key_file(const fs::path& p, const std::vector<Prog>& progs, uint8_t poly = 0) {
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     if (!f) return false;
     constexpr size_t rest_bytes = offsetof(gpu::GraphicsKey, tess) - 3 * sizeof(void*);
@@ -199,7 +203,7 @@ bool write_key_file(const fs::path& p, const std::vector<Prog>& progs) {
     f.write(magic, 8);
     put_u32(f, size);
     put_u32(f, pad);
-    for (const Prog& prog : progs) write_key_record(f, prog);
+    for (const Prog& prog : progs) write_key_record(f, prog, poly);
     return static_cast<bool>(f);
 }
 
@@ -416,6 +420,56 @@ NXTEST(only_if_needed_and_force) {
     CHECK(r3.parts > 0);
     std::printf("    second call: already_ready %d, parts %llu; forced call: parts %llu\n", r2.already_ready ? 1 : 0,
                 static_cast<unsigned long long>(r2.parts), static_cast<unsigned long long>(r3.parts));
+    app.shutdown();
+}
+
+// Play appends a pipeline key for every new draw. When that record only names a program the static list already prepares
+// at the same (default) raster state, it adds no build unit: the next launch must not replay the whole preparation.
+NXTEST(key_file_growth_without_a_new_build_unit_does_not_reprepare) {
+    if (!real_data_available()) { nxtest::skip("work/shader_cache not found"); return; }
+    std::vector<Prog> progs;
+    REQUIRE(real_programs(&progs));
+    TempDir td;
+    PrepareConfig cfg(td.path);
+    const fs::path keys = td.path / "pipeline_keys.bin";
+    REQUIRE(write_key_file(keys, {progs[0]}));
+    const fs::path file = td.path / "programs.bin";
+    REQUIRE(write_programs(file, progs));
+    App app;
+    REQUIRE(start(app));
+    if (!gpu::gpl_active()) {
+        app.shutdown();
+        nxtest::skip("pipeline libraries not supported on this GPU");
+        return;
+    }
+    nxrt::nvn::ShaderPrepareOptions o;
+    o.programs_file = file.string();
+    o.threads = 2;
+    nxrt::nvn::ShaderPrepareResult first;
+    REQUIRE(nxrt::nvn::prepare_shaders(o, &first));
+    const std::string state = read_text(td.path / "prepare.state");
+    const size_t key_at = state.find("key: ");
+    REQUIRE(key_at != std::string::npos);
+    const std::string first_key = state.substr(key_at + 5, state.find('\n', key_at) - key_at - 5);
+
+    REQUIRE(write_key_file(keys, {progs[0], progs[1]}));   // one more recorded draw, same program list, same default state
+    nxrt::nvn::ShaderPrepareOptions again = o;
+    again.only_if_needed = true;
+    nxrt::nvn::ShaderPrepareResult second;
+    CHECK(nxrt::nvn::prepare_shaders(again, &second));
+    std::printf("    first key: %s\n    second: already_ready %d, parts %llu\n", first_key.c_str(), second.already_ready ? 1 : 0,
+                static_cast<unsigned long long>(second.parts));
+    CHECK(second.already_ready);
+    CHECK_EQ(second.parts, 0ull);
+
+    // A new raster state is a new build unit and must still invalidate the finished marker.
+    REQUIRE(write_key_file(keys, {progs[0]}, 1));
+    nxrt::nvn::ShaderPrepareResult third;
+    CHECK(nxrt::nvn::prepare_shaders(again, &third));
+    std::printf("    new raster state: already_ready %d, parts %llu\n", third.already_ready ? 1 : 0,
+                static_cast<unsigned long long>(third.parts));
+    CHECK(!third.already_ready);
+    CHECK(third.parts > 0);
     app.shutdown();
 }
 

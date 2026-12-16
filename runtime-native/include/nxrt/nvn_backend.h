@@ -46,6 +46,12 @@ void backend_trace_frames(int count);   // trace the next `count` presented fram
 // Updates keep-aspect letterboxing live on the presenting thread (also initialized from BackendDesc::keep_aspect).
 void set_keep_aspect(bool on);
 
+// [nvn] prep_mode for the running background pipeline workers. `value` is "balanced" or "smooth"; false for an unknown value or
+// before the workers start. Safe on any thread; a switch keeps every queued job and its order. `prep_mode_live` reports the order
+// the workers use now ("balanced" or "smooth").
+bool set_prep_mode(const char* value);
+const char* prep_mode_live();
+
 // Reports the game's live 3D scene render resolution and base/UI output resolution.
 // When apply_present_crop is true and base_w/base_h are smaller than the NVN window texture,
 // presentation automatically crops to (0, 0, base_w, base_h) so native 1080p/1440p fills the screen.
@@ -74,6 +80,13 @@ struct DlssLiveInfo {
     std::string active_name;
     float sharpness = 0.0f;
     bool fsr_available = false;
+    std::string preset_requested;       // canonical requested label or "default"
+    std::string preset_effective;       // hint for the active slot/mode; "unknown" before one is created
+    std::string ngx_mode;               // active PerfQuality name
+    std::string ngx_runtime_version;    // parsed from the runtime library filename, or "unknown"
+    std::string actual_preset;          // only from a captured runtime line; "unconfirmed" otherwise
+    std::string overridden;             // none, drs, default, unknown
+    bool actual_confirmed = false;
 };
 DlssLiveInfo dlss_live_info();
 

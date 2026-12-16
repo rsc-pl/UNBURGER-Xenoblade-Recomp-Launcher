@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Shared freshness contract for the two compiler archives `libnxrt.a` (nxrt) and
-# `libnxrt_gfx.a` (nxrt_gfx). Sourced by both native boot builders:
+# Shared freshness contract for the two runtime archives `libnxrt.a` (nxrt) and
+# `libnxrt_gfx.a` (nxrt_gfx). Sourced by all four native boot builders:
 #
+#   runtime-native/targets/xc1de/native/build_native_boot.sh
 #   runtime-native/targets/xc2ns2/native/build_native_boot.sh
 #   runtime-native/targets/xc3ns2/native/build_native_boot.sh
+#   runtime-native/targets/xcxns2/native/build_native_boot.sh
 #
 # Source of truth is the configured CMake/Ninja build itself, not a hand-maintained input map:
 #

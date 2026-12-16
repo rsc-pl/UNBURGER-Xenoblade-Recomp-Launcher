@@ -22,6 +22,7 @@
 
 #include "nxrt/abi.h"
 #include "nxrt/config.h"
+#include "nxrt/host_path.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
@@ -110,11 +111,20 @@ bool readable(uint64_t addr, uint64_t n) {
     return true;
 }
 
-// <exe path without extension>_crash.txt
+// An isolated fallback when the executable path is unavailable (POSIX module_path_utf8 returns
+// empty): never resolve a relative diagnostic path against the process working directory.
+std::string isolated_report_path() {
+    const char* tmp = std::getenv("TMPDIR");
+    std::string dir = (tmp && tmp[0] == '/') ? std::string(tmp) : std::string("/tmp");
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    return dir + "/nxrt_" + std::to_string(static_cast<unsigned long>(GetCurrentProcessId())) + "_crash.txt";
+}
+
+// <exe path without extension>_crash.txt, or an isolated path when no absolute executable path is known.
 std::string default_report_path() {
-    char exe[1024] = {};
-    DWORD n = GetModuleFileNameA(nullptr, exe, sizeof exe);
-    std::string p(exe, n < sizeof exe ? n : sizeof exe - 1);
+    std::string p = host::executable_path_utf8();
+    const bool absolute = !p.empty() && (p[0] == '/' || p[0] == '\\' || (p.size() > 1 && p[1] == ':'));
+    if (!absolute) return isolated_report_path();
     size_t slash = p.find_last_of("\\/");
     size_t dot = p.find_last_of('.');
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash)) p.erase(dot);
@@ -122,7 +132,11 @@ std::string default_report_path() {
 }
 
 bool write_file(const std::string& path, const std::string& text) {
+#ifdef _WIN32
+    HANDLE h = CreateFileW(host::path_from_utf8(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+#else
     HANDLE h = CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+#endif
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD done = 0;
     BOOL ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &done, nullptr);

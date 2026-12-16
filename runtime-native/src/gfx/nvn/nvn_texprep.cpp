@@ -704,6 +704,24 @@ void ready_textures(std::vector<Ref<Texture>>& out, size_t max) {
     S().ready_seen = S().ready_gen;
 }
 
+void not_uploaded(const std::vector<Ref<Texture>>& textures) {
+    if (!g_state || textures.empty() || !enabled()) return;
+    State& s = S();
+    std::lock_guard<std::mutex> lk(s.mu);
+    bool again = false;
+    for (const Ref<Texture>& rt : textures) {
+        if (!rt) continue;
+        auto it = s.map.find(rt.get());
+        if (it == s.map.end()) continue;
+        Entry& e = it->second;
+        if (e.st == Entry::Done && e.offered && e.res && e.keep && !rt->destroyed.load()) {
+            e.offered = false;
+            again = true;
+        }
+    }
+    if (again) { ++s.ready_gen; s.ready_seen = s.ready_gen - 1; }
+}
+
 Stats stats() {
     if (!g_state) return Stats();
     std::lock_guard<std::mutex> lk(S().mu);

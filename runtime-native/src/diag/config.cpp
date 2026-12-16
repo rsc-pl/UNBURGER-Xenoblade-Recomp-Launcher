@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "nxrt/config.h"
 
+#include "nxrt/host_path.h"
 #include "nxrt/log.h"
 
 #include <cerrno>
@@ -73,7 +74,8 @@ struct Found {
 // env > ini > nothing. Does not touch g_seen.
 Found lookup(const std::string& section, const std::string& key) {
     std::string env = config_env_name(section.c_str(), key.c_str());
-    if (const char* e = std::getenv(env.c_str())) return {true, e, "env"};
+    std::string e;
+    if (host::getenv_utf8(env.c_str(), &e)) return {true, e, "env"};
     std::lock_guard<std::mutex> g(g_mu);
     const std::string id = canon_id(section, key);
     auto it = g_ini.find(id);
@@ -222,7 +224,7 @@ bool config_load_file(const char* path) {
         std::lock_guard<std::mutex> g(g_mu);
         g_file = S(path);
     }
-    std::FILE* f = path ? std::fopen(path, "rb") : nullptr;
+    std::FILE* f = path ? host::fopen_utf8(path, "rb") : nullptr;
     if (!f) {
         config_clear();
         return false;
@@ -255,9 +257,11 @@ bool config_write(const char* section, const char* key, const std::string& value
     bool quote = !v.empty() && (is_space(v.front()) || is_space(v.back()) || v.front() == '"');
     for (size_t i = 1; i < v.size() && !quote; ++i) quote = (v[i] == ';' || v[i] == '#') && is_space(v[i - 1]);
     if (quote) v = "\"" + v + "\"";
+    const fs::path fs_path = host::path_from_utf8(path);
+    const fs::path tmp_path = host::path_from_utf8(path + ".tmp");
     std::string base;
     {
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(fs_path, std::ios::binary);
         if (in) base.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
     const std::string sec = S(section);
@@ -265,7 +269,7 @@ bool config_write(const char* section, const char* key, const std::string& value
     const std::string text = ini_merge(base, upd);
     const std::string tmp = path + ".tmp";
     {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
         if (!out) {
             if (err) *err = "cannot write " + tmp;
             return false;
@@ -275,15 +279,15 @@ bool config_write(const char* section, const char* key, const std::string& value
         if (!out) {
             if (err) *err = "cannot write " + tmp;
             std::error_code ec;
-            fs::remove(tmp, ec);
+            fs::remove(tmp_path, ec);
             return false;
         }
     }
     std::error_code ec;
-    fs::rename(tmp, path, ec);
+    fs::rename(tmp_path, fs_path, ec);
     if (ec) {
         std::error_code rm;
-        fs::remove(tmp, rm);
+        fs::remove(tmp_path, rm);
         if (err) *err = "cannot replace " + path + ": " + ec.message();
         return false;
     }

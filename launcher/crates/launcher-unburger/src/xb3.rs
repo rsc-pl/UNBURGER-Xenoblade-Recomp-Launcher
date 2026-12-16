@@ -39,7 +39,9 @@ use crate::ips::{self, build_id_matches, parse_ips, sha256_hex};
 use crate::manifest::IpsRecord;
 use crate::mods_ini::{self, LanguageRestore};
 use crate::patch::{self, CommandRunner, PatchState, SystemRunner};
-use crate::profile::{AssetKind, Edition, GithubAsset, GithubRelease, ProbeResult};
+use crate::profile::{
+    AssetKind, Edition, GithubAsset, GithubRelease, ProbeResult, RepositoryAssetStems,
+};
 use crate::update::{
     self, ContentDiff, InstalledUpdateFacts, UpdateCheck, UpdatePlan, UpdatePolicy, UpdateTitle,
 };
@@ -71,23 +73,17 @@ pub const RELEASE_050_BYTES: u64 = 4_294_633;
 /// a future release may legitimately add or re-pack entries.
 pub const RELEASE_050_BDAT_FILES: usize = 4200;
 
-pub const SWITCH2_TRANSLATION_PREFIX: &str = "xenoblade-3-unburger-switch2-";
-pub const SWITCH1_TRANSLATION_PREFIX: &str = "xenoblade-3-unburger-switch1-";
+/// Xenoblade 3 asset stems. The shared classifier accepts the long `Switch2`/`Switch1` and the
+/// short `SW2`/`SW1` edition markers.
+pub const ASSET_STEMS: RepositoryAssetStems = RepositoryAssetStems {
+    translation: "xenoblade-3-unburger",
+    voice: None,
+};
 
 /// Classify an XB3 asset by its real name. `xenoblade-3-unburger-0-3-0.zip` (the old joint
 /// archive) is `Other`: its edition cannot be proven from the name, so it is never offered.
 pub fn classify_asset(name: &str) -> AssetKind {
-    let lower = name.trim().to_ascii_lowercase();
-    if !lower.ends_with(".zip") {
-        return AssetKind::Other;
-    }
-    if lower.starts_with(SWITCH2_TRANSLATION_PREFIX) {
-        return AssetKind::Translation(Edition::Switch2);
-    }
-    if lower.starts_with(SWITCH1_TRANSLATION_PREFIX) {
-        return AssetKind::Translation(Edition::Switch1);
-    }
-    AssetKind::Other
+    crate::profile::classify_repository_asset(name, ASSET_STEMS)
 }
 
 pub fn is_switch2_translation(name: &str) -> bool {
@@ -486,6 +482,8 @@ pub fn select_compatible_release(
 pub enum Xb3TranslationChoice {
     Original,
     LatestCompatible,
+    /// Newest compatible official release with fresh metadata and a fresh archive download.
+    ForceLatest,
     Release(String),
     LocalArchive(PathBuf),
 }
@@ -746,7 +744,9 @@ impl Xb3Provider {
     ) -> Result<Xb3SelectedPackage, String> {
         let update_policy = match choice {
             Xb3TranslationChoice::Original => UpdatePolicy::Unknown,
-            Xb3TranslationChoice::LatestCompatible => UpdatePolicy::LatestCompatible,
+            Xb3TranslationChoice::LatestCompatible | Xb3TranslationChoice::ForceLatest => {
+                UpdatePolicy::LatestCompatible
+            }
             Xb3TranslationChoice::Release(tag) => UpdatePolicy::Pinned(tag.clone()),
             Xb3TranslationChoice::LocalArchive(_) => UpdatePolicy::LocalArchive,
         };
@@ -755,7 +755,10 @@ impl Xb3Provider {
                 Err("the original script has no XB3 UNBURGER package to select".into())
             }
             Xb3TranslationChoice::LocalArchive(path) => self.select_local(path, ctx),
-            Xb3TranslationChoice::LatestCompatible | Xb3TranslationChoice::Release(_) => {
+            Xb3TranslationChoice::LatestCompatible
+            | Xb3TranslationChoice::ForceLatest
+            | Xb3TranslationChoice::Release(_) => {
+                let fresh = matches!(choice, Xb3TranslationChoice::ForceLatest);
                 let mut releases = self.fetch_releases()?;
                 if let Xb3TranslationChoice::Release(tag) = choice {
                     releases.retain(|release| &release.tag_name == tag);
@@ -768,6 +771,7 @@ impl Xb3Provider {
                     http: self.http.as_ref(),
                     dir: &self.paths.downloads,
                     expected_build_id: &ctx.main_build_id,
+                    fresh,
                     downloaded: BTreeMap::new(),
                 };
                 let selected = select_compatible_release(&releases, &mut probe)
@@ -928,11 +932,14 @@ impl Xb3Provider {
     /// alone never invalidates a build: when the effective IPS patch set is unchanged, only the
     /// RomFS payload is replaced and the patched ExeFS, lift, link and shader artifacts stay
     /// valid. A changed effective patch set uses the full transactional install path. An update
-    /// never changes the enabled state; a disabled mod stays disabled.
+    /// never changes the enabled state; a disabled mod stays disabled. `force` marks a Force
+    /// Update: it refreshes the official payload and makes the installation follow the latest
+    /// compatible release again, without forcing maintenance that content does not require.
     pub fn update(
         &self,
         package: &Xb3SelectedPackage,
         enable: bool,
+        force: bool,
     ) -> Result<Xb3InstallOutcome, String> {
         let context = Xb3CompatibilityContext::new(TARGET_BUILD_ID_40);
         self.validate_for_install(package, &context)?;
@@ -946,7 +953,11 @@ impl Xb3Provider {
         if diff.exefs_changed {
             let _ = fs::remove_dir_all(&stage_root);
             let mut updated = package.clone();
-            updated.update_policy = installed.effective_update_policy();
+            updated.update_policy = if force {
+                UpdatePolicy::LatestCompatible
+            } else {
+                installed.effective_update_policy()
+            };
             return self.install(&updated, effective_enable);
         }
 
@@ -1008,7 +1019,11 @@ impl Xb3Provider {
                 .collect();
             updated.enabled = effective_enable;
             updated.installed_at = timestamp();
-            updated.update_policy = installed.effective_update_policy();
+            updated.update_policy = if force {
+                UpdatePolicy::LatestCompatible
+            } else {
+                installed.effective_update_policy()
+            };
 
             let mut manifest = manifest.clone();
             manifest.previous = Some(installed.clone());
@@ -1096,8 +1111,9 @@ impl Xb3Provider {
             .as_ref()
             .map(Xb3Installed::effective_update_policy)
             .unwrap_or_default();
-        // The release index is fetched lazily: a pinned or local installation, a missing
-        // installation and a fresh automatic cache answer without a request.
+        // The release index is fetched lazily: a missing installation answers without a request
+        // and a fresh automatic cache can answer for any policy. A pinned or local installation
+        // still discovers a newer compatible release; its policy keeps it from being offered.
         update::check_from_fetch(
             &self.update_cache_path(),
             REPO,
@@ -1447,6 +1463,7 @@ struct DownloadProbe<'a> {
     http: &'a dyn HttpClient,
     dir: &'a Path,
     expected_build_id: &'a str,
+    fresh: bool,
     downloaded: BTreeMap<String, PathBuf>,
 }
 
@@ -1462,12 +1479,17 @@ impl Xb3CandidateProbe for DownloadProbe<'_> {
         release: &GithubRelease,
         asset: &GithubAsset,
     ) -> Result<ProbeResult, String> {
-        let destination = self.dir.join(format!(
-            "{}-{}",
-            release.tag_name.replace('/', "_"),
-            asset.name
-        ));
-        if !destination.is_file() {
+        let destination = if self.fresh {
+            self.dir
+                .join(format!("force-{}-{}", unique_stamp(), asset.name))
+        } else {
+            self.dir.join(format!(
+                "{}-{}",
+                release.tag_name.replace('/', "_"),
+                asset.name
+            ))
+        };
+        if self.fresh || !destination.is_file() {
             self.http
                 .download(&asset.browser_download_url, &destination)?;
         }
@@ -1740,12 +1762,15 @@ mod tests {
     }
 
     struct FakeHttp {
+        releases: Option<String>,
         archives: BTreeMap<String, Vec<u8>>,
     }
 
     impl HttpClient for FakeHttp {
         fn get_text(&self, _url: &str) -> Result<String, String> {
-            Err("no network in this test".into())
+            self.releases
+                .clone()
+                .ok_or_else(|| "no network in this test".into())
         }
 
         fn download(&self, url: &str, destination: &Path) -> Result<u64, String> {
@@ -1865,6 +1890,7 @@ mod tests {
             "python3",
             dir.path().join("app"),
             Box::new(FakeHttp {
+                releases: None,
                 archives: BTreeMap::new(),
             }),
             Box::new(FakeRunner::new()),
@@ -1921,6 +1947,7 @@ mod tests {
             "python3",
             dir.path().join("app"),
             Box::new(FakeHttp {
+                releases: None,
                 archives: BTreeMap::new(),
             }),
             Box::new(Shared(runner.clone())),
@@ -1978,6 +2005,7 @@ mod tests {
             "python3",
             dir.path().join("app"),
             Box::new(FakeHttp {
+                releases: None,
                 archives: BTreeMap::new(),
             }),
             Box::new(Shared(runner.clone())),
@@ -2014,6 +2042,7 @@ mod tests {
             "python3",
             dir.path().join("app"),
             Box::new(FakeHttp {
+                releases: None,
                 archives: BTreeMap::new(),
             }),
             Box::new(FakeRunner::new()),
@@ -2030,10 +2059,34 @@ mod tests {
 
     #[test]
     fn release_selection_ignores_switch1_and_prefers_the_newest_compatible_switch2() {
-        let switch2 = GithubRelease {
+        let short_switch2 = GithubRelease {
+            tag_name: "V0.6.0".into(),
+            name: None,
+            published_at: Some("2026-12-14T00:20:34Z".into()),
+            body: None,
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                GithubAsset {
+                    name: "Xenoblade-3-Unburger-SW1-0-6.0.zip".into(),
+                    size: 1,
+                    browser_download_url: "https://example.invalid/s1".into(),
+                    digest: None,
+                    content_type: None,
+                },
+                GithubAsset {
+                    name: "Xenoblade-3-Unburger-SW2-0-6.0.zip".into(),
+                    size: 1,
+                    browser_download_url: "https://example.invalid/s2".into(),
+                    digest: None,
+                    content_type: None,
+                },
+            ],
+        };
+        let legacy_switch2 = GithubRelease {
             tag_name: "v0.5.0".into(),
             name: None,
-            published_at: Some("2026-01-01T00:00:00Z".into()),
+            published_at: Some("2026-12-05T23:55:50Z".into()),
             body: None,
             draft: false,
             prerelease: false,
@@ -2041,14 +2094,14 @@ mod tests {
                 GithubAsset {
                     name: "Xenoblade-3-Unburger-Switch1-0.5.0.zip".into(),
                     size: 1,
-                    browser_download_url: "https://example.invalid/s1".into(),
+                    browser_download_url: "https://example.invalid/legacy-s1".into(),
                     digest: None,
                     content_type: None,
                 },
                 GithubAsset {
                     name: "Xenoblade-3-Unburger-Switch2-0.5.0.zip".into(),
                     size: 1,
-                    browser_download_url: "https://example.invalid/s2".into(),
+                    browser_download_url: "https://example.invalid/legacy-s2".into(),
                     digest: None,
                     content_type: None,
                 },
@@ -2063,7 +2116,7 @@ mod tests {
             ) -> Result<ProbeResult, String> {
                 Ok(ProbeResult {
                     archive_sha256: "x".into(),
-                    structure_switch2: asset.name.contains("Switch2"),
+                    structure_switch2: is_switch2_translation(&asset.name),
                     ips_build_ids: vec![TARGET_BUILD_ID_40.into()],
                     build_id_compatible: true,
                     patched_exefs_sha256: None,
@@ -2071,14 +2124,62 @@ mod tests {
                 })
             }
         }
-        let selected = select_compatible_release(&[switch2], &mut Probe).unwrap();
-        assert_eq!(selected.release.tag_name, "v0.5.0");
-        assert!(selected.asset.name.contains("Switch2"));
+        let selected =
+            select_compatible_release(&[legacy_switch2, short_switch2], &mut Probe).unwrap();
+        assert_eq!(selected.release.tag_name, "V0.6.0");
+        assert_eq!(selected.asset.name, "Xenoblade-3-Unburger-SW2-0-6.0.zip");
         assert!(!selected.skipped_newer);
         assert_eq!(
             classify_asset("Xenoblade-3-Unburger-0-3-0.zip"),
             AssetKind::Other
         );
+    }
+
+    #[test]
+    fn force_latest_refreshes_the_download_for_the_current_release() {
+        let dir = TempDir::new("force");
+        let paths = install_root(dir.path());
+        let zip = dir.path().join("xb3.zip");
+        xb3_zip(&zip);
+        let bytes = fs::read(&zip).unwrap();
+        let tag = "V0.6.0";
+        let asset = "Xenoblade-3-Unburger-SW2-0-6.0.zip";
+        let url = "https://example.invalid/Xenoblade-3-Unburger-SW2-0-6.0.zip";
+        let releases = format!(
+            r#"[{{"tag_name":"{tag}","published_at":"2026-12-14T00:20:34Z","assets":[
+                {{"name":"Xenoblade-3-Unburger-SW1-0-6.0.zip","size":1,"browser_download_url":"https://example.invalid/sw1.zip"}},
+                {{"name":"{asset}","size":{},"browser_download_url":"{url}"}}]}}]"#,
+            bytes.len()
+        );
+        let cached = paths.downloads.join(format!("{tag}-{asset}"));
+        fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        fs::write(&cached, b"stale cached archive").unwrap();
+        let mut archives = BTreeMap::new();
+        archives.insert(url.to_string(), bytes.clone());
+        let provider = Xb3Provider::with_io(
+            paths,
+            "python3",
+            dir.path().join("app"),
+            Box::new(FakeHttp {
+                releases: Some(releases),
+                archives,
+            }),
+            Box::new(FakeRunner::new()),
+        );
+        let context = Xb3CompatibilityContext::new(TARGET_BUILD_ID_40);
+        let package = provider
+            .select(&Xb3TranslationChoice::ForceLatest, &context)
+            .unwrap();
+        assert_eq!(package.release.unwrap().tag_name, tag);
+        assert_eq!(package.update_policy, UpdatePolicy::LatestCompatible);
+        assert_eq!(fs::read(&package.path).unwrap(), bytes);
+        assert_ne!(package.path, cached);
+        assert!(package
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("force-"));
     }
 
     #[test]

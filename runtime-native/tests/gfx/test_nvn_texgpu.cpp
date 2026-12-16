@@ -4,6 +4,13 @@
 // layout transitions, samplers and border colours, CPU and GPU write rules, the download of a render target, the failure path and
 // the dummy views. Each case builds its own device and textures and checks that validation reports nothing and that no VMA
 // allocation is left after shutdown.
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1570,12 +1577,15 @@ NXTEST(device_lost_drains_deferred_and_stops_recording) {
         const uint64_t s1 = gpu::run_frame_sync([&](Frame&) { ++recorded; });
         CHECK_EQ(recorded, 0);
         CHECK_EQ(destroyed, 1);
-        CHECK(gpu::serial_done(s1));
+        // A lost device permits teardown, not successful execution of skipped work.
+        CHECK(s1 != 0);
+        CHECK(!gpu::serial_done(s1));
+        CHECK(!gpu::wait_serial(s1, 1000000ull));
 
         const uint64_t s2 = gpu::submit({});
         CHECK(s2 > s1);
-        CHECK(gpu::serial_done(s2));
-        CHECK(gpu::wait_serial(s2, 1000000ull));
+        CHECK(!gpu::serial_done(s2));
+        CHECK(!gpu::wait_serial(s2, 1000000ull));
         CHECK(gpu::mirror_capture_take() == nullptr);
     }
     gpu::finish();

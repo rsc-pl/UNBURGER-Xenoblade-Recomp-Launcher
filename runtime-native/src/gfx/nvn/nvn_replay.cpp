@@ -1235,7 +1235,7 @@ void flush_rt_cpu_readback() {
             vkCmdCopyImageToBuffer(F->cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_rt_rb_buf.buffer, 1, &c);
             any = true;
             defer_destroy([ref, off, bytes]() {
-                if (!g_rt_rb_buf || !g_rt_rb_buf.mapped || !ref || ref->destroyed.load() || !ref->mem) return;
+                if (device().device_lost() || !g_rt_rb_buf || !g_rt_rb_buf.mapped || !ref || ref->destroyed.load() || !ref->mem) return;
                 device().invalidate_buffer(g_rt_rb_buf);
                 const uint8_t* src = static_cast<const uint8_t*>(g_rt_rb_buf.mapped) + off;
                 std::memcpy(ref->mem, src, bytes);
@@ -1282,7 +1282,7 @@ void flush_rt_cpu_readback() {
         vkCmdCopyImageToBuffer(F->cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buffer, 1, &c);
         any = true;
         defer_destroy([ref, rb, L]() mutable {
-            if (rb && rb.mapped && ref && ref->mem && nxrt::mem::is_mapped(reinterpret_cast<uint64_t>(ref->mem), ref->storage_size)) {
+            if (!device().device_lost() && rb && rb.mapped && ref && !ref->destroyed.load() && ref->mem && nxrt::mem::is_mapped(reinterpret_cast<uint64_t>(ref->mem), ref->storage_size)) {
                 device().invalidate_buffer(rb);
                 const tegra::LevelLayout& lv = L.layout.levels[0];   // only level 0 was copied
                 tegra::tile_level(L.desc, lv, static_cast<const uint8_t*>(rb.mapped) + lv.linear_offset, ref->mem + lv.tiled_offset);
@@ -1381,7 +1381,12 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         tex_mark_gpu_written(t);
         note_rt_cpu_readback(t, P.color[i].level, P.color[i].layer);
         VkImageView v = tex_attachment_view(t, P.color[i].level, P.color[i].layer, P.color[i].layers, P.color[i].view_format, int_outputs_wanted());
-        if (!v) continue;
+        if (!v) {
+            // A bound color target with no usable view is a required handle that is gone. Do not record
+            // a reduced pass that silently drops the attachment: fail before emitting anything.
+            if (tex_image(t) == VK_NULL_HANDLE) return false;
+            continue;
+        }
         colors[i].imageView = v;
         colors[i].imageLayout = cl;
         colors[i].loadOp = fresh ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -1411,7 +1416,9 @@ bool ensure_pass(bool depth_ro = false, bool writes = false, bool depth_general 
         tex_transition(dt, *F, dlayout);
         if (!depth_ro) tex_mark_gpu_written(dt);
         VkImageView v = tex_attachment_view(dt, P.depth.level, P.depth.layer, P.depth.layers, P.depth.view_format);
-        if (v) {
+        if (!v) {
+            if (tex_image(dt) == VK_NULL_HANDLE) return false;
+        } else {
             depth.imageView = stencil.imageView = v;
             depth.imageLayout = stencil.imageLayout = dlayout;
             depth.loadOp = stencil.loadOp = (fresh && !depth_ro) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -2307,6 +2314,9 @@ void feedback_prepare(const ProgLayout& pl) {
         }
         Texture* c = feedback_clone(r.tex);
         if (!c) continue;
+        // Both physical images must resolve to a live handle: a feedback clone never runs with a missing
+        // required image, and the copy is not recorded when either side has none.
+        if (tex_image(r.tex) == VK_NULL_HANDLE || tex_image(c) == VK_NULL_HANDLE) continue;
         // [nvn] fb_reuse (default 1): consecutive self-sampling draws (e.g. 96 ground decals sampling G-buffer t286/t288)
         // in the same render-target set without an intervening barrier, clear, copy, dispatch or non-feedback write reuse
         // the snapshot taken before the first draw, matching console texture-cache semantics and avoiding ~96 full-screen
@@ -2421,6 +2431,7 @@ void vol3d_prepare(const ProgLayout& pl) {
         if (!tex_gpu_scaled(c.get(), tex_scale(r.tex))) continue;
         const uint64_t serial = F ? F->serial : 0;
         if (e.copied != serial || r.tex->cpu_dirty.load()) {
+            if (tex_image(r.tex) == VK_NULL_HANDLE || tex_image(c.get()) == VK_NULL_HANDLE) continue;
             out_texture_read(r.tex);
             end_pass();
             tex_ensure_current(r.tex, *F);
@@ -5961,7 +5972,7 @@ bool begin_draw(int mode, bool indexed, int index_type, VkPrimitiveTopology* top
         ++g_rs.keys;
         GraphicsKey key;
         { RsScope rs(kRsKey); build_key(key, topo); }
-        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, draw_may_defer); }
+        { RsScope rs(kRsLookup); g_pipe = graphics_pipeline(key, *pl, PipelineDemand::Required, draw_may_defer); }
         g_pipe_key = key;             // [nvn] earlyz: the depth pre-pass runs this key with the colour writes masked off
         g_pipe_key_valid = true;
         g_pipe_xfb = key.xfb != 0;
@@ -7352,6 +7363,7 @@ bool try_bypass_upscaled_output_compute(const ShaderInfo& cs, const ProgLayout& 
     if (!tex_gpu_attachment(dst)) return false;
     const float dst_want = tex_scale_wanted(dst);
     if (tex_scale(dst) != dst_want) tex_rescale(dst, *F, dst_want, "upscaler already at output size", false);
+    if (tex_image(src) == VK_NULL_HANDLE || tex_image(dst) == VK_NULL_HANDLE) return false;
     tex_transition(src, *F, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     tex_transition(dst, *F, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     tex_mark_gpu_written(dst);
@@ -9573,6 +9585,7 @@ void replay_begin_submit(Frame& f) {
                     bytes += t->storage_size;
                     ++n;
                 }
+                texprep::not_uploaded(ready);
                 static uint64_t total = 0, calls = 0;
                 total += n;
                 if ((++calls & 255) == 1) NXLOG_I(kTag, "tex_preupload: %llu textures uploaded at submission start so far", (unsigned long long)total);

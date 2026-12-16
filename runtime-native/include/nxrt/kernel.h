@@ -49,7 +49,13 @@ constexpr uint32_t kHandleWaitMask = 0x40000000;   // set in a guest mutex word 
 // ---- objects ---------------------------------------------------------------------------------------------------------------
 enum class ObjType { Unknown, Thread, Event, Session, SharedMemory, TransferMemory, Process, Port };
 
+inline uint64_t next_kernel_object_generation() {
+    static std::atomic<uint64_t> n{1};
+    return n.fetch_add(1, std::memory_order_relaxed);
+}
+
 struct KObject {
+    const uint64_t generation = next_kernel_object_generation();
     virtual ~KObject() = default;
     virtual ObjType type() const { return ObjType::Unknown; }
     virtual bool signaled() const { return false; }        // for WaitSynchronization
@@ -88,6 +94,39 @@ std::shared_ptr<T> handle_as(uint32_t h) { return std::dynamic_pointer_cast<T>(h
 void handles_reset();                                      // tests
 
 // ---- guest threads ---------------------------------------------------------------------------------------------------------
+// Bounded producer-side attribution: one thread's work between two wait-delivery events (a signal or a mutex
+// handover). The thread that delivers a traced wait is timed from its previous delivery to the current one.
+// Only fixed-size counters are used; the thread itself updates them and the kernel snapshots them under its lock.
+struct ProducerCause {
+    bool valid = false;                 // an interval was measured since the previous delivery of this thread
+    uint32_t svc_calls = 0;
+    uint32_t max_svc = 0;               // slowest SVC number in the interval, 0 if none
+    uint8_t wait_kind = 0;              // tracked wait of the longest wait: 1 ArbitrateLock, 2 WaitProcessWideKeyAtomic, 3 WaitForAddress, 4 WaitSynchronization
+    uint32_t wait_svc = 0;              // longest wait SVC in the interval (SleepThread, WaitSynchronization, ArbitrateLock, WaitProcessWideKeyAtomic, WaitForAddress)
+    uint32_t host_waits = 0;            // slow nn::os::LockBusyMutex waits on this thread
+    uint64_t wall_ns = 0;               // interval since the previous traced delivery
+    uint64_t cpu_ns = 0;                // this thread's CPU time in the interval
+    uint64_t blocked_ns = 0;            // wall - cpu (saturating); includes runqueue delay
+    uint64_t svc_ns = 0;                // wall time inside SVCs
+    uint64_t svc_ipc_ns = 0;            // SendSyncRequest / SendSyncRequestWithUserBuffer / SendAsyncRequestWithUserBuffer
+    uint64_t svc_wait_ns = 0;           // the five blocking wait SVCs
+    uint64_t svc_other_ns = 0;          // every other SVC (memory, handles, time, ...)
+    uint64_t svc_sleep_ns = 0, svc_sync_ns = 0, svc_lock_ns = 0, svc_cv_ns = 0, svc_addr_ns = 0;
+    uint64_t max_svc_ns = 0, max_svc_lr = 0, max_svc_lr2 = 0;
+    uint64_t wait_ns = 0, wait_lr = 0, wait_lr2 = 0;
+    uint64_t wait_peer_lr = 0, wait_peer_id = 0;
+    char wait_peer[24] = {};
+    // WaitSynchronization dependency identity: the waited object set, the object kind, the result
+    // and index, the requested timeout and the overshoot beyond it.
+    uint32_t wait_sync_handles = 0;
+    uint8_t wait_sync_object = 0;
+    int32_t wait_sync_index = -1;
+    uint32_t wait_sync_result = 0;
+    int64_t wait_sync_timeout_ns = 0;
+    uint64_t wait_sync_overshoot_ns = 0;
+    uint64_t host_wait_ns = 0, host_max_ns = 0, host_max_lr = 0;
+};
+
 struct KThread : KObject {
     uint64_t id = 0;                    // svcGetThreadId value
     uint32_t handle = 0;
@@ -112,6 +151,40 @@ struct KThread : KObject {
     uint32_t wait_result = 0;
     uint64_t wait_mutex = 0, wait_key = 0, wait_addr = 0;
     uint32_t wait_tag = 0;
+    // Causal wait attribution, recorded only while the calling thread is the game's presenting thread (hitch_on_game_present_thread()).
+    // All fields are protected by the kernel lock and reset by the next blocking wait of this thread.
+    bool wait_trace = false;
+    bool wait_mutex_queued = false;
+    uint8_t wait_trace_kind = 0;          // 1 ArbitrateLock, 2 WaitProcessWideKeyAtomic, 3 WaitForAddress, 4 WaitSynchronization
+    bool wait_have_signal = false, wait_have_handover = false, wait_have_wake = false;
+    uint64_t wait_reg_qpc = 0, wait_signal_qpc = 0, wait_handover_qpc = 0, wait_wake_qpc = 0, wait_resume_qpc = 0;
+    uint64_t wait_entry_mutex = 0, wait_entry_key = 0, wait_handover_mutex = 0;
+    // WaitSynchronization object set and result, captured under the kernel lock.
+    uint32_t wait_entry_handles = 0, wait_entry_object_type = 0;
+    uint64_t wait_entry_handle = 0;
+    uint64_t wait_entry_object_generation = 0;
+    int64_t wait_timeout_ns = 0;
+    uint64_t wait_sync_deadline_ns = 0;
+    int32_t wait_sync_index = -1;
+    uint32_t wait_sync_result = 0;
+    uint32_t wait_sync_signal_op = 0;
+    uint64_t wait_sync_signal_lr = 0;
+    uint32_t wait_sync_notify_seq = 0;
+    uint32_t wait_sync_spurious = 0;
+    uint64_t wait_notify_qpc = 0, wait_notify_tid = 0;
+    char wait_notify_thread[24] = {};
+    uint32_t wait_signal_count = 0;
+    uint64_t wait_signal_lr = 0, wait_signal_tid = 0, wait_handover_lr = 0, wait_handover_tid = 0;
+    char wait_signal_thread[24] = {};
+    char wait_handover_thread[24] = {};
+    uint64_t wait_trace_seq = 0;          // incremented by every registered blocking wait; lets the SVC timer tell a blocked call from a fast return
+    ProducerCause wait_signal_prod;       // the signaler's work before this wait's signal
+    ProducerCause wait_handover_prod;     // the handover actor's work before this wait's mutex handover
+    // Producer-side attribution for this thread once it has delivered a traced wait. The thread updates prod;
+    // the other fields are written by that thread under the kernel lock when it signals or hands over a wait.
+    bool prod_trace = false;
+    uint64_t prod_last_qpc = 0, prod_last_cpu_ns = 0;
+    ProducerCause prod;
     void* cv_storage[1] = {nullptr};    // CONDITION_VARIABLE is pointer sized: this thread's own wake-up (kernel_sync.cpp)
     std::weak_ptr<KThread> self;
     ~KThread() override;                // closes host_handle
@@ -187,8 +260,47 @@ void sleep_ns(int64_t ns);               // high-resolution sleep; <= 0 yields
 // ---- kernel-level synchronisation (the SVC semantics; kernel_sync.cpp) -------------------------------------------------------
 // ArbitrateLock / WaitProcessWideKeyAtomic / WaitForAddress ... operate on guest memory words. Exposed for tests and for HLE code.
 uint32_t arbitrate_lock(uint32_t owner_handle, uint64_t addr, uint32_t tag);
-uint32_t arbitrate_unlock(uint64_t addr);
+uint32_t arbitrate_unlock(uint64_t addr, uint64_t caller_lr = 0);
 uint32_t wait_process_wide_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout_ns);
+// Causal breakdown of the last blocking wait on a thread (recorded on the presenting thread and on a thread that
+// has delivered a traced wait): registration, signal/release, wake and run-again timestamps plus the
+// signaler/releaser identity, caller site, mutex state and the bounded producer work summary.
+struct WaitCause {
+    uint32_t kind = 0;                    // 1 ArbitrateLock, 2 WaitProcessWideKeyAtomic, 3 WaitForAddress, 4 WaitSynchronization
+    bool have_signal = false, have_handover = false, have_wake = false, mutex_queued = false;
+    uint32_t signal_count = 0;
+    uint64_t signal_lr = 0, signal_thread_id = 0, handover_lr = 0, handover_thread_id = 0;
+    char signal_thread[24] = {};
+    char handover_thread[24] = {};
+    uint64_t entry_mutex_word = 0, entry_key_word = 0, handover_mutex_word = 0;
+    // WaitSynchronization dependency identity: waited object set, object kind, result index,
+    // requested timeout and overshoot, plus the notifier identity.
+    uint32_t sync_handles = 0, sync_object_type = 0, sync_result = 0;
+    uint64_t sync_object_handle = 0;
+    uint64_t sync_object_generation = 0;
+    int32_t sync_index = -1;
+    int64_t sync_timeout_ns = 0;
+    uint64_t sync_deadline_ns = 0;
+    uint64_t sync_overshoot_ns = 0;
+    uint32_t sync_notify_thread_id = 0;
+    char sync_notify_thread[24] = {};
+    uint32_t sync_signal_op = 0;          // 1 notify/broadcast, 2 SystemEvent host signal, 3 thread exit, 4 svcSignalEvent, 5 ServiceEvent, 0 unknown
+    uint64_t sync_signal_op_lr = 0;
+    uint32_t sync_notify_seq = 0;
+    uint32_t sync_spurious_wakes = 0;
+    bool sync_ambiguous_signal = false;
+    uint64_t total_ns = 0;
+    uint64_t reg_to_signal_ns = 0, reg_to_handover_ns = 0, signal_to_handover_ns = 0, handover_to_wake_ns = 0, wake_to_run_ns = 0;
+    ProducerCause signal_prod;            // bounded work summary of the thread that signalled this wait
+    ProducerCause handover_prod;          // bounded work summary of the thread that handed over the mutex
+};
+bool last_wait_cause(const KThread* t, WaitCause* out);
+// Producer-side attribution hooks. producer_trace_active is true on a thread that has delivered a traced wait;
+// its SVC dispatcher then calls producer_note_svc for each SVC on that thread, and the busy-mutex HLE calls
+// producer_note_host_wait for a contended host lock. Both are fixed-size counter updates on the calling thread.
+bool producer_trace_active();
+void producer_note_svc(uint32_t number, uint64_t start_ticks, uint64_t end_ticks, uint64_t lr, uint64_t site0, uint64_t site1, uint64_t wait_seq);
+void producer_note_host_wait(uint64_t ticks, uint64_t lr);
 // Wakes a guest nn::os::SystemEvent from the host: its futex word (a process-wide key at +0x20 of the type) is where
 // TimedWaitSystemEvent parks, and the handle alone leaves that waiter asleep.
 void signal_system_event(uint64_t ev);
@@ -199,12 +311,15 @@ bool any_waiter_on(uint64_t key);
 void watch_system_event(uint64_t ev);
 void clear_watched_system_events();   // a movie starting: only what parks after it belongs to the player
 size_t watched_system_events(uint64_t* out, size_t max);
-uint32_t signal_process_wide_key(uint64_t key, int32_t count);
+uint32_t signal_process_wide_key(uint64_t key, int32_t count, uint64_t caller_lr = 0);
 uint32_t wait_for_address(uint64_t addr, uint32_t arb_type, int32_t value, int64_t timeout_ns);     // 0 less, 1 dec+less, 2 equal
-uint32_t signal_to_address(uint64_t addr, uint32_t signal_type, int32_t value, int32_t count);     // 0 signal, 1 +1 if equal, 2 modify by waiting
+uint32_t signal_to_address(uint64_t addr, uint32_t signal_type, int32_t value, int32_t count, uint64_t caller_lr = 0);     // 0 signal, 1 +1 if equal, 2 modify by waiting
 uint32_t wait_synchronization(const uint32_t* handles, int32_t count, int64_t timeout_ns, int32_t* index_out);
 uint32_t cancel_synchronization(uint32_t thread_handle);
-void notify_waitable_changed();          // wake threads blocked in wait_synchronization (call after changing an object's signaled state)
+// Wake threads blocked in wait_synchronization (call after changing an object's signaled state). signal_op names
+// the signalling operation (1 notify/broadcast default, 2 SystemEvent host signal, 3 thread exit, 4 svcSignalEvent,
+// 5 ServiceEvent::signal) and signal_lr its caller site.
+void notify_waitable_changed(uint32_t signal_op = 0, uint64_t signal_lr = 0);
 // A host function that one host thread runs while it is blocked in a kernel wait (WaitSynchronization, mutex, condition variable and address
 // waits, and SleepThread longer than 10 ms): its wait is cut into 10 ms slices and fn runs between them, without the kernel lock. The play layer gives the window's thread one,
 // so the window keeps working while the game waits on something the player must do (the software keyboard applet). fn null: off.

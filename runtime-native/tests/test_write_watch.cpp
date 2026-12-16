@@ -240,3 +240,26 @@ NXTEST(writers_race_for_the_same_armed_pages) {
     CHECK(ww::faults() > faults0);
     teardown(r);
 }
+
+NXTEST(pending_arm_tracks_writes_without_claiming_a_copy) {
+    ww::Region* r = setup();
+    REQUIRE(r != nullptr);
+    CHECK(ww::arm_pending(r, 2, 2));
+    CHECK(!ww::page_valid(r, 2) && !ww::page_valid(r, 3));
+    CHECK_EQ(prot_of(mem::kHeapBase + 2 * kPg), static_cast<DWORD>(PAGE_READONLY));
+    CHECK(ww::all_armed(r, 2, 2));                      // the write watch is active from now on
+    ww::mark_valid(r, 2, 2);                            // the recorded copy has reached the mirror
+    CHECK(ww::all_valid(r, 2, 2));
+    teardown(r);
+}
+
+NXTEST(a_page_the_guest_made_read_only_is_stable_not_writable) {
+    ww::Region* r = setup();
+    REQUIRE(r != nullptr);
+    CHECK(ww::page_stable(r, 4) == ww::PageStable::No);
+    CHECK(mem::protect(mem::kHeapBase + 4 * kPg, kPg, mem::Prot::R));
+    CHECK(ww::page_stable(r, 4) == ww::PageStable::ReadOnly);
+    CHECK(mem::protect(mem::kHeapBase + 4 * kPg, kPg, mem::Prot::RW));
+    CHECK(ww::page_stable(r, 4) == ww::PageStable::No);
+    teardown(r);
+}

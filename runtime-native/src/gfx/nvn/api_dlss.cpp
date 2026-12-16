@@ -13,6 +13,7 @@
 #include <mutex>
 #include <unordered_set>
 
+#include "extras/temporal.h"
 #include "nvn_cmd.h"
 #include "nvn_impl.h"
 #include "nxrt/log.h"
@@ -66,7 +67,11 @@ void release_net(NVNdlssNetwork* n) {
         if (g_live.erase(h.host)) host = h.host;
     }
     std::memset(n, 0, sizeof h);
-    if (host) host->unref();   // command lists that still hold evaluations keep it alive
+    if (host) {
+        const uint32_t id = host->id;
+        extras::temporal_dlss_network_finalized(id);
+        host->unref();   // command lists that still hold evaluations keep it alive
+    }
 }
 
 const char* method_name(int m) { return m == 0 ? "up to 2x" : m == 1 ? "3x" : m == 2 ? "1x (DLAA)" : "?"; }

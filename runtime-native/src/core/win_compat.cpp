@@ -28,6 +28,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
 #include <semaphore.h>
@@ -58,6 +59,20 @@ DWORD& last_error_ref() {
 }  // namespace wc
 
 using namespace wc;
+
+namespace {
+// Linux futex on the 32-bit atomic words of the suspend handshake. The signal handler cannot take a mutex or
+// allocate, and a target waiting on a futex does not burn CPU while parked. The timeout is relative and null waits
+// until the word changes or a signal interrupts the wait.
+static_assert(std::atomic<uint32_t>::is_always_lock_free && sizeof(std::atomic<uint32_t>) == sizeof(uint32_t),
+              "the suspend handshake needs lock-free 32-bit atomics for futex");
+int atomic_futex_wait(std::atomic<uint32_t>& word, uint32_t expected, const timespec* timeout) {
+    return static_cast<int>(syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word), FUTEX_WAIT_PRIVATE, expected, timeout, nullptr, 0));
+}
+void atomic_futex_wake(std::atomic<uint32_t>& word) {
+    (void)syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word), FUTEX_WAKE_PRIVATE, 0x7fffffff, nullptr, nullptr, 0);
+}
+}  // namespace
 
 DWORD GetLastError() { return last_error_ref(); }
 void SetLastError(DWORD e) { last_error_ref() = e; }
@@ -767,15 +782,18 @@ bool wc::thread_signaled_locked(void* hthread) {
     // The wait set passes the handle already untagged (same convention as process_signaled_locked); re-Untagging a raw
     // pointer always fails the kind check, which left thread waits spinning until timeout.
     ThreadObj* t = static_cast<ThreadObj*>(hthread);
-    return t && t->exited;
+    return t && t->exited.load(std::memory_order_acquire);
 }
 
 static void mark_thread_exited(ThreadObj* t, DWORD code) {
     if (!t) return;
-    std::lock_guard<std::mutex> lk(ws().m);
-    t->exited = true;
-    t->exit_code = code;
-    notify_all_locked();
+    {
+        std::lock_guard<std::mutex> lk(ws().m);
+        t->exited.store(true, std::memory_order_release);
+        t->exit_code = code;
+        notify_all_locked();
+    }
+    atomic_futex_wake(t->suspend_ack);   // a SuspendThread waiting for the park wakes and cancels
 }
 
 static ThreadObj* resolve_thread(HANDLE h) {
@@ -825,12 +843,17 @@ DWORD ResumeThread(HANDLE h) {
     }
     ThreadObj* t = resolve_thread(h);
     if (!t) { set_errno_win(ERROR_INVALID_HANDLE); return (DWORD)-1; }
-    int prev = t->suspend_count.load(std::memory_order_relaxed);
+    std::unique_lock<std::mutex> lk(t->suspend_mtx);
+    const uint32_t prev = t->suspend_count.load(std::memory_order_acquire);
     if (prev > 0) {   // release a sampling suspend; the park is only lifted once the count reaches 0
-        if (t->suspend_count.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            t->suspend_want.store(0, std::memory_order_release);   // the handler's park loop ends
-        return prev;
+        if (prev == 1) {
+            t->suspend_req.store(0, std::memory_order_release);   // the handler's park loop ends
+            atomic_futex_wake(t->suspend_req);
+        }
+        t->suspend_count.store(prev - 1, std::memory_order_release);
+        return (DWORD)prev;
     }
+    lk.unlock();
     if (t->created_suspended) {
         BOOL first = !t->resumed;
         t->resumed = true;
@@ -842,22 +865,35 @@ DWORD ResumeThread(HANDLE h) {
 
 // Cross-thread sampling: Windows stops a thread inside the kernel and reads its context there. Linux offers
 // nothing equivalent, so the shim stops the thread inside its own address space: a dedicated real-time signal
-// (SIGRTMIN+1, unused elsewhere in nxrt) parks the target at whatever instruction it was on, with the delivered
-// ucontext copied into the ThreadObj. GetThreadContext then translates that ucontext into a CONTEXT64, and the
-// next ResumeThread lets the handler return, so the thread continues exactly where it was interrupted. The park
-// loop is atomic-loads + sched_yield only, which is async-signal-safe.
+// parks the target at whatever instruction it was on, with the delivered ucontext copied into the ThreadObj.
+// GetThreadContext translates that ucontext into a CONTEXT64, and the next ResumeThread lets the handler return,
+// so the thread continues where it was interrupted. A per-request id separates a release from the next request:
+// the handler parks while suspend_req still holds its own id, and a late or delayed handler never mistakes a newer
+// request for the one it acknowledged. The handler touches only atomics, a futex wait and memcpy, all safe in a
+// signal context.
 namespace {
 int kSigSuspend() { return SIGRTMIN + 2; }   // glibc claims SIGRTMIN and +1 internally; +2 is the first free one.
                                               // SIGRTMIN is a function call in glibc, so no constexpr here.
 std::once_flag g_suspend_sig_once;
+std::atomic<bool> g_suspend_test_hold{false};
+std::atomic<bool> g_suspend_test_held{false};
 
 void suspend_handler(int, siginfo_t*, void* uc) {
     ThreadObj* t = tls_self;
-    if (!t || t->suspend_want.load(std::memory_order_acquire) != 1) return;  // spurious or already released
-    std::memcpy(&t->saved_ctx, uc, sizeof(ucontext_t));                      // uc points into the signal frame: copy now
-    t->suspend_ack.store(1, std::memory_order_release);
-    while (t->suspend_want.load(std::memory_order_acquire) == 1)
-        sched_yield();
+    if (!t) return;
+    const uint32_t req = t->suspend_req.load(std::memory_order_acquire);
+    if (req == 0 || t->suspend_ack.load(std::memory_order_acquire) == req) return;   // no request, or a duplicate delivery
+    std::memcpy(&t->saved_ctx, uc, sizeof(ucontext_t));                            // uc points into the signal frame: copy now
+    t->suspend_ack.store(req, std::memory_order_release);
+    atomic_futex_wake(t->suspend_ack);
+    if (g_suspend_test_hold.load(std::memory_order_acquire)) {                     // test seam for the handshake races
+        g_suspend_test_held.store(true, std::memory_order_release);
+        while (g_suspend_test_hold.load(std::memory_order_acquire))
+            sched_yield();
+        g_suspend_test_held.store(false, std::memory_order_release);
+    }
+    while (t->suspend_req.load(std::memory_order_acquire) == req)
+        atomic_futex_wait(t->suspend_req, req, nullptr);
 }
 
 void install_suspend_signal() {
@@ -869,32 +905,55 @@ void install_suspend_signal() {
 }
 }  // namespace
 
+int wc::suspend_signal_number() { return kSigSuspend(); }
+void wc::suspend_test_hold_after_ack(bool hold) {
+    g_suspend_test_held.store(false, std::memory_order_release);
+    g_suspend_test_hold.store(hold, std::memory_order_release);
+}
+bool wc::suspend_test_ack_held() { return g_suspend_test_held.load(std::memory_order_acquire); }
+
 DWORD SuspendThread(HANDLE h) {
     ThreadObj* t = resolve_thread(h);
     if (!t || !t->has_pt) { set_errno_win(ERROR_INVALID_HANDLE); return (DWORD)-1; }
-    int prev = t->suspend_count.fetch_add(1, std::memory_order_acq_rel);
-    if (prev > 0) return prev;   // already parked: the count is all a nested suspend needs
+    std::lock_guard<std::mutex> lk(t->suspend_mtx);
+    if (t->exited.load(std::memory_order_acquire)) { set_errno_win(ERROR_INVALID_HANDLE); return (DWORD)-1; }
+    const uint32_t prev = t->suspend_count.load(std::memory_order_acquire);
+    t->suspend_count.store(prev + 1, std::memory_order_release);
+    if (prev > 0) return (DWORD)prev;   // already parked: the count is all a nested suspend needs
     std::call_once(g_suspend_sig_once, install_suspend_signal);
-    t->suspend_ack.store(0, std::memory_order_relaxed);
-    t->suspend_want.store(1, std::memory_order_release);
+    uint32_t req = 0;
+    do {
+        req = ++t->suspend_next;
+    } while (req == 0 || req == t->suspend_ack.load(std::memory_order_acquire));
+    t->suspend_req.store(req, std::memory_order_release);
     if (pthread_kill(t->pt, kSigSuspend()) != 0) {
-        t->suspend_want.store(0, std::memory_order_release);
-        t->suspend_count.fetch_sub(1, std::memory_order_acq_rel);
+        t->suspend_req.store(0, std::memory_order_release);
+        atomic_futex_wake(t->suspend_req);
+        t->suspend_count.store(prev, std::memory_order_release);
         set_errno_win(ERROR_INVALID_HANDLE);
         return (DWORD)-1;
     }
     // Wait for the park, bounded: a thread that exits or never takes the signal must not hang the sampler.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!t->suspend_ack.load(std::memory_order_acquire)) {
-        if (t->exited || std::chrono::steady_clock::now() >= deadline) {
-            t->suspend_want.store(0, std::memory_order_release);   // a late-arriving handler must not park
-            t->suspend_count.fetch_sub(1, std::memory_order_acq_rel);
+    for (;;) {
+        if (t->suspend_ack.load(std::memory_order_acquire) == req) return (DWORD)prev;
+        const auto now = std::chrono::steady_clock::now();
+        if (t->exited.load(std::memory_order_acquire) || now >= deadline) {
+            t->suspend_req.store(0, std::memory_order_release);   // a late-arriving handler must not park
+            atomic_futex_wake(t->suspend_req);
+            t->suspend_count.store(prev, std::memory_order_release);
             set_errno_win(ERROR_TIMEOUT);
             return (DWORD)-1;
         }
-        sched_yield();
+        const int64_t left_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
+        const int64_t slice_ns = (std::min)(left_ns, static_cast<int64_t>(20000000));   // check exit within 20 ms
+        timespec ts {};
+        ts.tv_sec = static_cast<time_t>(slice_ns / 1000000000ll);
+        ts.tv_nsec = static_cast<long>(slice_ns % 1000000000ll);
+        const uint32_t ack = t->suspend_ack.load(std::memory_order_acquire);
+        if (ack == req) continue;
+        atomic_futex_wait(t->suspend_ack, ack, &ts);
     }
-    return prev;   // the previous suspend count, like Windows
 }
 
 BOOL GetThreadContext(HANDLE h, CONTEXT* ctx) {
@@ -902,7 +961,9 @@ BOOL GetThreadContext(HANDLE h, CONTEXT* ctx) {
     if (!t || !ctx) { set_errno_win(ERROR_INVALID_PARAMETER); return FALSE; }
     // Windows refuses to read a context the caller has no right to inspect; the shim requires the park: without
     // it there is no trustworthy snapshot to hand over.
-    if (t->suspend_count.load(std::memory_order_acquire) == 0 || t->suspend_ack.load(std::memory_order_acquire) != 1) {
+    const uint32_t req = t->suspend_req.load(std::memory_order_acquire);
+    if (t->suspend_count.load(std::memory_order_acquire) == 0 || req == 0 ||
+        t->suspend_ack.load(std::memory_order_acquire) != req) {
         set_errno_win(ERROR_ACCESS_DENIED);
         return FALSE;
     }

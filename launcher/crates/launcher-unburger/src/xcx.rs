@@ -32,7 +32,9 @@ use crate::manifest::{
 };
 use crate::mods_ini;
 use crate::patch;
-use crate::profile::{AssetKind, Edition, GithubAsset, GithubRelease, ProbeResult};
+use crate::profile::{
+    AssetKind, Edition, GithubAsset, GithubRelease, ProbeResult, RepositoryAssetStems,
+};
 use crate::update::{self, InstalledUpdateFacts, UpdateCheck, UpdatePolicy, UpdateTitle};
 
 pub const REPO: &str = "rsc-pl/Xenoblade-X-DE-Unburger";
@@ -62,23 +64,17 @@ pub const RELEASE_050_BYTES: u64 = 7_116_323;
 /// The audited archive's BDAT count. Reported in the manifest; not a hard install gate.
 pub const RELEASE_050_BDAT_FILES: usize = 1_802;
 
-pub const SWITCH2_TRANSLATION_PREFIX: &str = "xenoblade-x-de-unburger-sw2-";
-pub const SWITCH1_TRANSLATION_PREFIX: &str = "xenoblade-x-de-unburger-sw1-";
+/// Xenoblade X Definitive Edition asset stems. The shared classifier accepts the long and short
+/// edition markers; the Switch 1 archive is still never offered as the Switch 2 translation.
+pub const ASSET_STEMS: RepositoryAssetStems = RepositoryAssetStems {
+    translation: "xenoblade-x-de-unburger",
+    voice: None,
+};
 
 /// Classify an XBX asset by its real name. The Switch 1 archive is a distinct edition and is
 /// never offered as the Switch 2 translation.
 pub fn classify_asset(name: &str) -> AssetKind {
-    let lower = name.trim().to_ascii_lowercase();
-    if !lower.ends_with(".zip") {
-        return AssetKind::Other;
-    }
-    if lower.starts_with(SWITCH2_TRANSLATION_PREFIX) {
-        return AssetKind::Translation(Edition::Switch2);
-    }
-    if lower.starts_with(SWITCH1_TRANSLATION_PREFIX) {
-        return AssetKind::Translation(Edition::Switch1);
-    }
-    AssetKind::Other
+    crate::profile::classify_repository_asset(name, ASSET_STEMS)
 }
 
 pub fn is_switch2_translation(name: &str) -> bool {
@@ -747,6 +743,8 @@ pub fn select_compatible_release(
 pub enum XcxTranslationChoice {
     Original,
     LatestCompatible,
+    /// Newest compatible official release with fresh metadata and a fresh archive download.
+    ForceLatest,
     Release(String),
     LocalArchive(PathBuf),
 }
@@ -830,7 +828,10 @@ impl XcxProvider {
                 Err("the original game has no XBX UNBURGER package to select".into())
             }
             XcxTranslationChoice::LocalArchive(path) => self.select_local(path, expected_build_id),
-            XcxTranslationChoice::LatestCompatible | XcxTranslationChoice::Release(_) => {
+            XcxTranslationChoice::LatestCompatible
+            | XcxTranslationChoice::ForceLatest
+            | XcxTranslationChoice::Release(_) => {
+                let fresh = matches!(choice, XcxTranslationChoice::ForceLatest);
                 let mut releases = self.fetch_releases()?;
                 if let XcxTranslationChoice::Release(tag) = choice {
                     releases.retain(|release| &release.tag_name == tag);
@@ -843,6 +844,7 @@ impl XcxProvider {
                     http: self.http.as_ref(),
                     dir: &self.paths.downloads,
                     expected_build_id,
+                    fresh,
                     downloaded: BTreeMap::new(),
                 };
                 let selected = select_compatible_release(&releases, &mut probe)
@@ -937,11 +939,14 @@ impl XcxProvider {
     }
 
     /// Replace an installed translation. A version string alone never invalidates the build: the
-    /// effective IPS set decides whether the staged ExeFS, lift and link stay valid.
+    /// effective IPS set decides whether the staged ExeFS, lift and link stay valid. `force` marks
+    /// a Force Update: it refreshes the official payload and makes the installation follow the
+    /// latest compatible release again.
     pub fn update(
         &self,
         package: &XcxSelectedPackage,
         enable: bool,
+        force: bool,
     ) -> Result<XcxInstallOutcome, String> {
         let manifest = read_manifest(&self.paths.manifest);
         let Some(installed) = manifest.installed.clone() else {
@@ -951,7 +956,11 @@ impl XcxProvider {
         let mut outcome = self.install(package, installed.enabled)?;
         let mut record = read_manifest(&self.paths.manifest);
         if let Some(updated) = record.installed.as_mut() {
-            updated.update_policy = installed.effective_update_policy();
+            updated.update_policy = if force {
+                UpdatePolicy::LatestCompatible
+            } else {
+                installed.effective_update_policy()
+            };
         }
         record.language.previous = manifest.language.previous.clone();
         record.language.changed_by_unburger = manifest.language.changed_by_unburger;
@@ -1000,6 +1009,7 @@ struct DownloadProbe<'a> {
     http: &'a dyn HttpClient,
     dir: &'a Path,
     expected_build_id: Option<&'a str>,
+    fresh: bool,
     downloaded: BTreeMap<String, PathBuf>,
 }
 
@@ -1022,7 +1032,16 @@ impl XcxCandidateProbe for DownloadProbe<'_> {
             return Ok(probe_result(&validated));
         }
         fs::create_dir_all(self.dir).map_err(|e| e.to_string())?;
-        let target = self.dir.join(&asset.name);
+        let target = if self.fresh {
+            self.dir.join(format!(
+                "force-{}-{}-{}",
+                now_stamp(),
+                std::process::id(),
+                asset.name
+            ))
+        } else {
+            self.dir.join(&asset.name)
+        };
         self.http
             .download(&asset.browser_download_url, &target)
             .map_err(|e| e.to_string())?;
@@ -1248,6 +1267,103 @@ mod tests {
         let restored = fs::read_to_string(&paths.ini).unwrap();
         assert!(restored.contains("language = English"), "{restored}");
         assert!(validate(&paths).installed_version.is_none());
+    }
+
+    struct CatalogHttp(&'static str);
+
+    impl HttpClient for CatalogHttp {
+        fn get_text(&self, _url: &str) -> Result<String, String> {
+            Ok(self.0.to_string())
+        }
+
+        fn download(&self, _url: &str, _destination: &Path) -> Result<u64, String> {
+            Err("the metadata check never downloads an archive".into())
+        }
+    }
+
+    struct ArchiveHttp {
+        releases: String,
+        archives: BTreeMap<String, Vec<u8>>,
+    }
+
+    impl HttpClient for ArchiveHttp {
+        fn get_text(&self, _url: &str) -> Result<String, String> {
+            Ok(self.releases.clone())
+        }
+
+        fn download(&self, url: &str, destination: &Path) -> Result<u64, String> {
+            let bytes = self
+                .archives
+                .get(url)
+                .ok_or_else(|| format!("unexpected download {url}"))?;
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            fs::write(destination, bytes).map_err(|error| error.to_string())?;
+            Ok(bytes.len() as u64)
+        }
+    }
+
+    #[test]
+    fn force_latest_refreshes_the_download_for_the_current_release() {
+        let dir = TempDir::new("force");
+        let paths = install_root(dir.path());
+        let zip = dir.path().join("xcx.zip");
+        xcx_zip(&zip);
+        let bytes = fs::read(&zip).unwrap();
+        let tag = "V0.6.0";
+        let asset = "Xenoblade-X-DE-Unburger-SW2-0-6.0.zip";
+        let url = "https://example.invalid/Xenoblade-X-DE-Unburger-SW2-0-6.0.zip";
+        let releases = format!(
+            r#"[{{"tag_name":"{tag}","published_at":"2026-12-14T00:22:13Z","assets":[
+                {{"name":"Xenoblade-X-DE-Unburger-SW1-0-6.0.zip","size":1,"browser_download_url":"https://example.invalid/sw1.zip"}},
+                {{"name":"{asset}","size":{},"browser_download_url":"{url}"}}]}}]"#,
+            bytes.len()
+        );
+        let cached = paths.downloads.join(asset);
+        fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        fs::write(&cached, b"stale cached archive").unwrap();
+        let mut archives = BTreeMap::new();
+        archives.insert(url.to_string(), bytes.clone());
+        let provider = XcxProvider::with_http(paths, Box::new(ArchiveHttp { releases, archives }));
+        let package = provider
+            .select(&XcxTranslationChoice::ForceLatest, Some(TARGET_BUILD_ID_40))
+            .unwrap();
+        assert_eq!(package.source, tag);
+        assert_eq!(fs::read(&package.path).unwrap(), bytes);
+        assert_ne!(package.path, cached);
+        assert!(package
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("force-"));
+    }
+
+    #[test]
+    fn update_check_discovers_a_newer_sw2_release() {
+        let dir = TempDir::new("update-sw2");
+        let paths = install_root(dir.path());
+        let zip = dir.path().join("Xenoblade-X-DE-Unburger-SW2-0-5-0.zip");
+        xcx_zip(&zip);
+        install_archive(
+            &paths,
+            &zip,
+            "V0.5.0",
+            "Xenoblade-X-DE-Unburger-SW2-0-5-0.zip",
+            "https://example.invalid/V0.5.0.zip",
+            "V0.5.0",
+            true,
+        )
+        .unwrap();
+        let catalog = r#"[{"tag_name":"V0.5.1","published_at":"2026-12-05T00:00:00Z","draft":false,"prerelease":false,"assets":[
+            {"name":"Xenoblade-X-DE-Unburger-SW1-0-5-1.zip","size":1,"browser_download_url":"https://example.invalid/sw1.zip"},
+            {"name":"Xenoblade-X-DE-Unburger-SW2-0-5-1.zip","size":1,"browser_download_url":"https://example.invalid/sw2.zip"}]}]"#;
+        let provider = XcxProvider::with_http(paths, Box::new(CatalogHttp(catalog)));
+        let check = provider.check_update(true, 10);
+        assert_eq!(check.update_tag(), Some("V0.5.1"));
+        assert!(check.error.is_none());
+        assert!(check.update_available());
     }
 
     struct FakeProbe {

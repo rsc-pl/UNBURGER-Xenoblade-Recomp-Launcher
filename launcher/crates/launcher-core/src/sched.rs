@@ -674,6 +674,7 @@ fn process_affinity() -> Option<CpuSet> {
     }
 }
 
+#[cfg(unix)]
 fn read_proc_status_affinity() -> Option<CpuSet> {
     let text = fs::read_to_string("/proc/self/status").ok()?;
     text.lines().find_map(|line| {

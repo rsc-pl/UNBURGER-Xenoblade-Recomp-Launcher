@@ -1,0 +1,108 @@
+{
+  "schema": "p32r2.windows-update-swap-cases/1",
+  "description": "Staged Windows launcher update, next-start swap and rollback decisions. A running launcher executable is never overwritten in place; every outcome preserves game installs and user data.",
+  "cases": [
+    {
+      "name": "install_while_game_running_refused",
+      "request": "install_update",
+      "given": {"game_running": true, "download_sha_ok": true, "zip_safe": true, "manifest_version_ok": true, "target_running": false, "helper_available": true},
+      "expected": {"outcome": "refuse", "reason": "game_running"}
+    },
+    {
+      "name": "install_checksum_mismatch_refused",
+      "request": "install_update",
+      "given": {"game_running": false, "download_sha_ok": false, "zip_safe": true, "manifest_version_ok": true, "target_running": false, "helper_available": true},
+      "expected": {"outcome": "refuse", "reason": "checksum_mismatch"}
+    },
+    {
+      "name": "install_unsafe_zip_refused",
+      "request": "install_update",
+      "given": {"game_running": false, "download_sha_ok": true, "zip_safe": false, "manifest_version_ok": true, "target_running": false, "helper_available": true},
+      "expected": {"outcome": "refuse", "reason": "unsafe_archive"}
+    },
+    {
+      "name": "install_manifest_version_mismatch_refused",
+      "request": "install_update",
+      "given": {"game_running": false, "download_sha_ok": true, "zip_safe": true, "manifest_version_ok": false, "target_running": false, "helper_available": true},
+      "expected": {"outcome": "refuse", "reason": "manifest_mismatch"}
+    },
+    {
+      "name": "install_stages_then_marks_pending",
+      "request": "install_update",
+      "given": {"game_running": false, "download_sha_ok": true, "zip_safe": true, "manifest_version_ok": true, "target_running": true, "helper_available": true},
+      "expected": {"outcome": "staged_pending_next_start", "mutates_running_exe": false}
+    },
+    {
+      "name": "install_no_helper_refused",
+      "request": "install_update",
+      "given": {"game_running": false, "download_sha_ok": true, "zip_safe": true, "manifest_version_ok": true, "target_running": true, "helper_available": false},
+      "expected": {"outcome": "refuse", "reason": "helper_unavailable"}
+    },
+    {
+      "name": "apply_target_locked_refused",
+      "request": "apply_pending",
+      "given": {"pending_state": true, "target_running": true, "helper_available": true, "swap_result": "success", "backup_valid": true},
+      "expected": {"outcome": "refuse", "reason": "locked_target"}
+    },
+    {
+      "name": "apply_success_retains_previous",
+      "request": "apply_pending",
+      "given": {"pending_state": true, "target_running": false, "helper_available": true, "swap_result": "success", "backup_valid": true},
+      "expected": {"outcome": "applied", "retains_previous": true}
+    },
+    {
+      "name": "apply_fail_before_rename_rolls_back",
+      "request": "apply_pending",
+      "given": {"pending_state": true, "target_running": false, "helper_available": true, "swap_result": "fail_before_rename", "backup_valid": true},
+      "expected": {"outcome": "rolled_back", "target_matches": "old"}
+    },
+    {
+      "name": "apply_fail_after_rename_backup_valid_restores",
+      "request": "apply_pending",
+      "given": {"pending_state": true, "target_running": false, "helper_available": true, "swap_result": "fail_after_rename", "backup_valid": true},
+      "expected": {"outcome": "rolled_back", "target_matches": "old"}
+    },
+    {
+      "name": "apply_fail_after_rename_backup_corrupt_manual",
+      "request": "apply_pending",
+      "given": {"pending_state": true, "target_running": false, "helper_available": true, "swap_result": "fail_after_rename", "backup_valid": false},
+      "expected": {"outcome": "failed_manual", "target_matches": "unknown"}
+    },
+    {
+      "name": "recover_target_already_new_marks_applied",
+      "request": "recover",
+      "given": {"pending_state": true, "pending_version": "0.4.0.4", "target_matches": "new", "backup_valid": true},
+      "expected": {"outcome": "applied", "retains_previous": true}
+    },
+    {
+      "name": "recover_target_still_old_restores_pending",
+      "request": "recover",
+      "given": {"pending_state": true, "pending_version": "0.4.0.4", "target_matches": "old", "backup_valid": true},
+      "expected": {"outcome": "rolled_back", "target_matches": "old"}
+    },
+    {
+      "name": "recover_unknown_target_requires_manual",
+      "request": "recover",
+      "given": {"pending_state": true, "pending_version": "0.4.0.4", "target_matches": "unknown", "backup_valid": true},
+      "expected": {"outcome": "failed_manual"}
+    },
+    {
+      "name": "rollback_previous_valid",
+      "request": "rollback",
+      "given": {"game_running": false, "target_running": false, "previous_valid": true},
+      "expected": {"outcome": "rolled_back", "target_matches": "old"}
+    },
+    {
+      "name": "rollback_previous_corrupt_refused",
+      "request": "rollback",
+      "given": {"game_running": false, "target_running": false, "previous_valid": false},
+      "expected": {"outcome": "refuse", "reason": "previous_invalid"}
+    },
+    {
+      "name": "rollback_while_game_running_refused",
+      "request": "rollback",
+      "given": {"game_running": true, "target_running": false, "previous_valid": true},
+      "expected": {"outcome": "refuse", "reason": "game_running"}
+    }
+  ]
+}
