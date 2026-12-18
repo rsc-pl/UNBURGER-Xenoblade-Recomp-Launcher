@@ -631,6 +631,22 @@ std::vector<SDL_DisplayID> display_ids() {
 
 int display_count() { return static_cast<int>(display_ids().size()); }
 
+bool desktop_size(int* w, int* h) {
+    if (w) *w = 0;
+    if (h) *h = 0;
+    if (!g_inited) return false;
+    SDL_DisplayID id = SDL_GetPrimaryDisplay();
+    if (!id) {
+        const std::vector<SDL_DisplayID> ids = display_ids();
+        if (!ids.empty()) id = ids.front();
+    }
+    const SDL_DisplayMode* m = id ? SDL_GetDesktopDisplayMode(id) : nullptr;
+    if (!m || m->w <= 0 || m->h <= 0) return false;
+    if (w) *w = m->w;
+    if (h) *h = m->h;
+    return true;
+}
+
 bool display_name(int number, char* out, int cap) {
     if (!out || cap <= 0) return false;
     out[0] = '\0';

@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Execution-backend boundary.
 //!
+//! Defines the execution plans used by Play and Setup: Proton for the supported Linux
+//! compatibility route, native Linux ELF, and native Windows PE. A caller selects the backend
+//! explicitly.
+//!
 //! The GUI and the setup/config/mods/voice/update/diagnostics code never construct a game
 //! process themselves. They ask [`select_backend`] for an [`ExecutionBackend`] and submit a
-//! [`LaunchTarget`] plus a [`LaunchRequest`]. This keeps Proton a replaceable implementation
-//! detail rather than a permanent architectural dependency.
-//!
-//! Two real backends exist: [`proton::ProtonBackend`] (the verified baseline) and
-//! [`native_linux::NativeLinuxBackend`] (the native ELF target). Both implement the same
-//! [`ExecutionBackend`] contract; selection is a caller choice, not a hidden fallback.
+//! [`LaunchTarget`] plus a [`LaunchRequest`]. [`proton::ProtonBackend`],
+//! [`native_linux::NativeLinuxBackend`] and [`native_windows::NativeWindowsBackend`] implement
+//! the same [`ExecutionBackend`] contract.
 
 pub mod native_linux;
+pub mod native_windows;
 pub mod proton;
 pub mod selection;
 pub mod xb1_native;
@@ -26,6 +28,8 @@ use std::path::{Path, PathBuf};
 pub enum BackendId {
     Proton,
     NativeLinux,
+    /// A native Windows PE executed directly by the Windows host, without Proton, UMU or Wine.
+    NativeWindows,
 }
 
 impl BackendId {
@@ -33,7 +37,13 @@ impl BackendId {
         match self {
             BackendId::Proton => "proton",
             BackendId::NativeLinux => "native-linux",
+            BackendId::NativeWindows => crate::platform::native_windows::BACKEND_ID_STR,
         }
+    }
+
+    /// True when the game executable runs directly on the host without Proton, UMU or Wine.
+    pub const fn is_native(self) -> bool {
+        matches!(self, BackendId::NativeLinux | BackendId::NativeWindows)
     }
 
     /// Accept the names used by the launcher config, environment and command line. Unknown
@@ -44,6 +54,8 @@ impl BackendId {
             "native" | "native-linux" | "native_linux" | "linux" | "linux-gnu" | "elf" => {
                 Some(BackendId::NativeLinux)
             }
+            "native-windows" | "native_windows" | "windows-native" | "windows_native"
+            | "native-windows-x64" => Some(BackendId::NativeWindows),
             _ => None,
         }
     }
@@ -54,6 +66,7 @@ impl BackendId {
         match self {
             BackendId::Proton => crate::runtime::BuildTarget::WindowsGnu,
             BackendId::NativeLinux => crate::runtime::BuildTarget::LinuxGnu,
+            BackendId::NativeWindows => crate::runtime::BuildTarget::WindowsNative,
         }
     }
 }
@@ -80,13 +93,14 @@ pub enum InstallKind {
     Checkout,
 }
 
-/// Concrete paths the backend needs. These are data, not policy: the GUI/setup layer decides
-/// where the shared and platform-specific roots live.
+/// Concrete paths the backend needs. These are data; the GUI/setup layer decides where the
+/// shared and platform-specific roots live.
 #[derive(Clone, Debug)]
 pub struct LaunchTarget {
     pub kind: InstallKind,
-    /// Executable to start (`xc2_boot.exe` in a package). For checkout mode this is the game exe
-    /// used by the developer script; it is still passed for logging/validation.
+    /// Executable to start (for example `xc2_boot.exe` or a native title executable). For checkout
+    /// mode this is the game exe used by the developer script; it is still passed for
+    /// logging/validation.
     pub executable: PathBuf,
     /// Folder the game runs in and resolves relative ini paths against.
     pub run_dir: PathBuf,
@@ -169,8 +183,8 @@ pub fn effective_exefs_for(target: &LaunchTarget) -> ExefsResolution {
     resolution
 }
 
-/// How the runtime presents the game. Proton accepts `--gfx window|headless`; the native ELF
-/// accepts the same values, so this is a backend-neutral request field rather than a Proton flag.
+/// How the runtime presents the game. Proton, the native Linux ELF and the native Windows PE
+/// accept `--gfx window|headless`, so this is a backend-neutral request field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GfxMode {
     #[default]
@@ -187,7 +201,7 @@ impl GfxMode {
     }
 }
 
-/// User choices, not backend choices. Values are already validated by config code.
+/// User choices shared across backends. Values are already validated by config code.
 #[derive(Clone, Debug, Default)]
 pub struct LaunchRequest {
     pub safe_mode: bool,
@@ -201,7 +215,7 @@ pub struct LaunchRequest {
     pub extra_env: BTreeMap<String, String>,
     /// Deterministic session stamp for log names/tests. `None` uses wall-clock seconds.
     pub session_stamp: Option<u64>,
-    /// Windowed (default) or headless presentation. Both backends consume it.
+    /// Windowed (default) or headless presentation. All backends consume it.
     pub gfx: GfxMode,
     /// Per-game CPU scheduling policy from the launcher document. The plan service resolves it
     /// against the live topology and the runtime's own advanced override before spawn.

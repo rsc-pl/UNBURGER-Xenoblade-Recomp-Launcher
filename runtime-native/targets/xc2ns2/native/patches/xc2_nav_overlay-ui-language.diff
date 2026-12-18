@@ -8,7 +8,7 @@
  
  namespace xc2::nav {
  namespace {
-@@ -1745,31 +1746,31 @@
+@@ -1741,31 +1742,31 @@
      "Cofre",
  };
  
@@ -20,11 +20,11 @@
 +// The language of this overlay's own interface chrome only: banner labels, key hints, F3 toasts, and the F4 picker's
 +// title, buttons and placeholder. It is *not* the language of the game's text: map, sub-area, landmark, NPC and chest
 +// names come from the game's BDAT tables and stay in the game language.
-+// nxrt::ui::language() is the runtime interface language - controls.ini [fps] menu_lang (the F1 overlay setting), else
-+// the host locale. It is independent of the [system] language slot that selects game resources, which UNBURGER requires
-+// to stay Japanese; keying our chrome off profile().language is what drew Japanese buttons under correctly translated
-+// English game names. Resolved on every call so an F1 menu-language change applies live; the tables are static, so this
-+// is a pointer switch, not an allocation.
++// nxrt::ui::language() is the runtime interface language: controls.ini [fps] menu_lang, the F1 overlay setting. An explicit
++// en or zh value is honored; an absent or unrecognized key uses American English, and the host locale never selects it.
++// It is independent of the [system] language slot that selects game resources, which UNBURGER requires to stay Japanese;
++// keying our chrome off profile().language drew Japanese buttons under translated English game names. Resolved on every call
++// so an F1 menu-language change applies live; the tables are static, so this is a pointer switch, not an allocation.
  const NavStrings& nav_strings() {
 -    static const NavStrings s = []() -> NavStrings {
 -        using L = nxrt::services::Language;
@@ -64,7 +64,7 @@
  }
  
  uint32_t resolve_ribbon_color(MarkerKind kind, bool is_custom_chest) {
-@@ -1802,6 +1803,15 @@
+@@ -1798,6 +1799,15 @@
              : (scheme == 1) ? S.toast_color_crimson
              : (scheme == 2) ? S.toast_color_auto
                              : S.toast_color_cyan;
@@ -80,7 +80,7 @@
      } else {
          msg = (mode == 2) ? S.toast_full : (mode == 1) ? S.toast_beacon : S.toast_off;
      }
-@@ -2371,24 +2380,36 @@
+@@ -2383,24 +2393,36 @@
      }
  }
  

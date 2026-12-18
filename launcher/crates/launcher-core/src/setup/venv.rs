@@ -7,14 +7,15 @@
 //! could inspect the dump. The launcher must not rely on that interpreter:
 //!
 //! * it creates one venv at `<install>/work/python-venv` with the host `python3`;
-//! * it installs `capstone`, `lz4` and `zstandard` there (no `sudo`, no
+//! * it installs `capstone`, `lz4`, `zstandard`, `pillow` and `numpy` there (no `sudo`, no
 //!   `--break-system-packages`, no system site-packages);
 //! * it exposes the **pure-Python** `nxrecomp` package that travels inside the payload through a
 //!   `.pth` file; `nxrecomp` is not a PyPI dependency and is never downloaded blindly;
 //! * it exposes the package's sibling `games/` directory too: `nxrecomp.config.load_game()` resolves
 //!   `<nxrecomp package parent>/games/<name>/config.py`, so linking the package alone leaves
 //!   `games/xc2ns2/config.py` missing and the lifter dies with `FileNotFoundError`;
-//! * it validates `import capstone, lz4.block, zstandard, nxrecomp` before the doctor proceeds.
+//! * it validates `import capstone, lz4.block, zstandard, nxrecomp, PIL, numpy` before the doctor
+//!   proceeds.
 //!
 //! The venv is the interpreter exported as `XC2_PYTHON` to every package-mode engine invocation.
 //! The stacked `python-resolve.patch` makes the upstream script prefer it and never execute the
@@ -80,7 +81,7 @@ pub const MANAGED_PAYLOAD_ABI: &str = "cpython-313-x86_64-linux-gnu";
 /// records every payload file and its SHA-256; pinning the manifest identity here keeps a
 /// substituted payload from passing integrity checks.
 pub const MANAGED_PAYLOAD_MANIFEST_SHA256: &str =
-    "7ed5cf0981c9a25527a5e36616f299179b55dd803c90289a28439f784f11400a";
+    "515323c0b0f108a10be65955a024b3ab7629f1e362b81925c2602d161861ee27";
 
 /// Marker in a managed venv recording which interpreter and packages produced it.
 pub const VENV_SOURCE_MARKER: &str = ".xc2-python-source.json";
@@ -89,19 +90,38 @@ pub const VENV_SOURCE_MARKER: &str = ".xc2-python-source.json";
 /// it is source that ships with the payload, not a published wheel.
 ///
 /// The versions are pinned because pip otherwise selects the newest release on every run and may
-/// fall back to an sdist for a new CPython ABI. These three releases publish binary wheels for
-/// CPython 3.10 through 3.14: capstone is a `py3` wheel, lz4 4.4.5 has cp310..cp314 manylinux
-/// wheels, and zstandard 0.25.0 has cp310..cp314 manylinux wheels.
-pub const PIP_PACKAGES: &[&str] = &["capstone==5.0.9", "lz4==4.4.5", "zstandard==0.25.0"];
+/// fall back to an sdist for a new CPython ABI. These releases publish binary wheels for CPython
+/// 3.11 through 3.14: capstone is a `py3` wheel, lz4 4.4.5 and zstandard 0.25.0 have
+/// cp311..cp314 wheels, Pillow 12.3.0 has cp311..cp315 wheels and NumPy 2.3.5 has cp311..cp314
+/// wheels.
+pub const PIP_PACKAGES: &[&str] = &[
+    "capstone==5.0.9",
+    "lz4==4.4.5",
+    "zstandard==0.25.0",
+    "pillow==12.3.0",
+    "numpy==2.3.5",
+];
 
 /// CPython minor versions with a validated binary-wheel set for [`PIP_PACKAGES`].
-pub const SUPPORTED_PYTHON_MINORS: &[u32] = &[10, 11, 12, 13, 14];
+pub const SUPPORTED_PYTHON_MINORS: &[u32] = &[11, 12, 13, 14];
 
-/// Modules the doctor and lift steps must be able to import from the managed venv.
-pub const REQUIRED_IMPORTS: &[&str] = &["capstone", "lz4.block", "zstandard", "nxrecomp"];
+/// Modules the doctor, lift steps and PBR Workbench must be able to import from the managed
+/// payload.
+pub const REQUIRED_IMPORTS: &[&str] = &[
+    "capstone",
+    "lz4.block",
+    "zstandard",
+    "nxrecomp",
+    "PIL",
+    "numpy",
+];
 
 /// The import expression used by the validation command and by the upstream package doctor.
-pub const IMPORT_SNIPPET: &str = "import capstone, lz4.block, zstandard, nxrecomp";
+pub const IMPORT_SNIPPET: &str = "import capstone, lz4.block, zstandard, nxrecomp, PIL, numpy";
+
+/// Modules an upstream Linux payload must provide. The upstream v0.4.0 payload predates the
+/// PBR Workbench dependencies, so its interpreter is validated with this narrower list.
+const UPSTREAM_PAYLOAD_IMPORT_SNIPPET: &str = "import capstone, lz4.block, zstandard, nxrecomp";
 
 /// A JSON probe that identifies the interpreter and whether this ABI can use the pinned wheels.
 pub const PYTHON_PROBE_SNIPPET: &str = r#"import json, platform, sys, sysconfig, importlib.util
@@ -169,7 +189,7 @@ fn command(program: PathBuf, args: Vec<String>, cwd: PathBuf) -> AdapterCommand 
 /// A read-only import validation command for a bundled payload interpreter. `-B` prevents the
 /// interpreter from writing bytecode beside a writable payload even though `-E` ignores the
 /// environment.
-fn payload_validate_command(layout: &VenvLayout, python: &Path) -> AdapterCommand {
+fn payload_validate_command(layout: &VenvLayout, python: &Path, snippet: &str) -> AdapterCommand {
     command(
         python.to_path_buf(),
         vec![
@@ -177,7 +197,7 @@ fn payload_validate_command(layout: &VenvLayout, python: &Path) -> AdapterComman
             "-s".into(),
             "-B".into(),
             "-c".into(),
-            IMPORT_SNIPPET.into(),
+            snippet.into(),
         ],
         layout.root.clone(),
     )
@@ -347,6 +367,7 @@ pub fn configure_nxrecomp(
 }
 
 /// Point `link` at `source`, replacing a stale file, directory or symlink.
+#[cfg(not(windows))]
 fn replace_symlink(link: &Path, source: &Path) -> Result<(), VenvError> {
     match fs::symlink_metadata(link) {
         Ok(metadata) if metadata.file_type().is_symlink() || metadata.is_file() => {
@@ -371,10 +392,25 @@ fn replace_symlink(link: &Path, source: &Path) -> Result<(), VenvError> {
     })?;
     #[cfg(not(unix))]
     {
+        let _ = (link, source);
         return Err(VenvError::Io(
             "the managed venv nxrecomp links need Unix symlinks".into(),
         ));
     }
+    Ok(())
+}
+
+/// Windows uses a directory junction so the managed link works without symlink privilege.
+#[cfg(windows)]
+fn replace_symlink(link: &Path, source: &Path) -> Result<(), VenvError> {
+    crate::platform::fs::HostFs::link_dir(&crate::platform::fs::SystemHostFs, source, link)
+        .map_err(|error| {
+            VenvError::Io(format!(
+                "could not link {} -> {}: {error}",
+                link.display(),
+                source.display()
+            ))
+        })?;
     Ok(())
 }
 
@@ -526,7 +562,7 @@ fn evaluate_python_with(
 ) -> Result<Vec<&'static str>, String> {
     if info.implementation != "cpython" {
         return Err(format!(
-            "{} is not CPython; only CPython 3.10 through 3.14 has the validated wheel set",
+            "{} is not CPython; only CPython 3.11 through 3.14 has the validated wheel set",
             if info.implementation.is_empty() {
                 "the interpreter"
             } else {
@@ -561,24 +597,24 @@ fn evaluate_python_with(
     }
     if info.major != 3 {
         return Err(format!(
-            "Python {}.{} is not supported; CPython 3.10 through 3.14 is required",
+            "Python {}.{} is not supported; CPython 3.11 through 3.14 is required",
             info.major, info.minor
         ));
     }
     if !SUPPORTED_PYTHON_MINORS.contains(&info.minor) {
-        let reason = if info.minor < 10 {
+        let reason = if info.minor < 11 {
             format!(
-                "CPython 3.{} is older than the supported CPython 3.10 through 3.14 wheel matrix",
+                "CPython 3.{} is older than the supported CPython 3.11 through 3.14 wheel matrix",
                 info.minor
             )
         } else if info.minor == 15 {
             format!(
-                "CPython 3.15 has no validated binary wheel set: lz4 4.4.5 publishes no cp315 wheel (capstone 5.0.9 is a py3 wheel and zstandard 0.26.0 has cp315, while the pinned zstandard 0.25.0 stops at cp314); {}",
+                "CPython 3.15 has no validated binary wheel set: lz4 4.4.5 and numpy 2.3.5 publish no cp315 wheel (capstone 5.0.9 is a py3 wheel and zstandard 0.26.0 has cp315, while the pinned zstandard 0.25.0 stops at cp314); {}",
                 info.header_note()
             )
         } else {
             format!(
-                "CPython 3.{} is newer than the validated binary wheel matrix (CPython 3.10 through 3.14); {}",
+                "CPython 3.{} is newer than the validated binary wheel matrix (CPython 3.11 through 3.14); {}",
                 info.minor,
                 info.header_note()
             )
@@ -923,7 +959,7 @@ pub fn verify_payload_python(
         root: payload_root.join(PAYLOAD_PYTHON_DIR),
         python: python.clone(),
     };
-    let validate = payload_validate_command(&layout, &python);
+    let validate = payload_validate_command(&layout, &python, UPSTREAM_PAYLOAD_IMPORT_SNIPPET);
     let output = run_output(runner, &validate, cancel, log)?;
     if output.status != 0 {
         return Err(VenvError::PayloadImportsFailed {
@@ -1357,6 +1393,20 @@ fn verify_managed_python_payload_with(
             payload_root.join(PAYLOAD_BUNDLED_TOOLS_RELATIVE),
         ));
     }
+    for name in ["pillow", "numpy"] {
+        if !bundled_notice.contains(name) {
+            return Err(VenvError::PayloadInvalid {
+                path: payload_root.join(PAYLOAD_BUNDLED_TOOLS_RELATIVE),
+                reason: format!("the bundled-tools notice does not name the {name} dependency"),
+            });
+        }
+    }
+    let dependency_provenance = payload_root.join("licenses/DEPENDENCY-PROVENANCE.txt");
+    let provenance_metadata = fs::symlink_metadata(&dependency_provenance)
+        .map_err(|_| VenvError::PayloadLicenseMissing(dependency_provenance.clone()))?;
+    if !provenance_metadata.is_file() || provenance_metadata.len() == 0 {
+        return Err(VenvError::PayloadLicenseMissing(dependency_provenance));
+    }
     for license in &manifest.licenses {
         if !is_safe_payload_relative(license) {
             return Err(invalid(format!(
@@ -1478,7 +1528,7 @@ fn verify_managed_python_payload_with(
         root: payload_python_dir,
         python: python.clone(),
     };
-    let validate = payload_validate_command(&layout, &python);
+    let validate = payload_validate_command(&layout, &python, IMPORT_SNIPPET);
     let output = run_output(runner, &validate, cancel, log)?;
     if output.status != 0 {
         return Err(VenvError::PayloadImportsFailed {
@@ -1761,11 +1811,11 @@ impl std::fmt::Display for VenvError {
             }
             VenvError::PipFailed(detail) => write!(
                 formatter,
-                "could not install capstone/lz4/zstandard into the managed Python venv: {detail}"
+                "could not install the pinned Python packages (capstone, lz4, zstandard, pillow, numpy) into the managed Python venv: {detail}"
             ),
             VenvError::ValidationFailed(detail) => write!(
                 formatter,
-                "the managed Python venv cannot import capstone/lz4.block/zstandard/nxrecomp: {detail}"
+                "the managed Python venv cannot import capstone, lz4.block, zstandard, nxrecomp, PIL or numpy: {detail}"
             ),
             VenvError::PayloadMissing(path) => write!(
                 formatter,
@@ -1793,7 +1843,7 @@ impl std::fmt::Display for VenvError {
             ),
             VenvError::PayloadImportsFailed { path, detail } => write!(
                 formatter,
-                "the bundled upstream Python interpreter {} cannot import capstone/lz4.block/zstandard/nxrecomp: {detail}",
+                "the bundled Python interpreter {} cannot import its required modules: {detail}",
                 path.display()
             ),
             VenvError::MissingSitePackages(path) => write!(
@@ -2120,7 +2170,7 @@ pub fn ensure_venv(
                     }
                     let _ = writeln!(
                         log,
-                        "venv: reusing {} (capstone/lz4/zstandard/nxrecomp importable)",
+                        "venv: reusing {} (capstone/lz4/zstandard/nxrecomp/PIL/numpy importable)",
                         layout.python.display()
                     );
                     return Ok(VenvProvision {
@@ -2155,7 +2205,7 @@ pub fn ensure_venv(
     let Some(host_python) = host_python else {
         return Err(payload_error.unwrap_or_else(|| {
             VenvError::InterpreterMissing(
-                "no verified managed Python payload and no native host CPython 3.10 through 3.14 is available; set XC2_PYTHON to a compatible native interpreter".into(),
+                "no verified managed Python payload and no native host CPython 3.11 through 3.14 is available; set XC2_PYTHON to a compatible native interpreter".into(),
             )
         }));
     };
@@ -2825,9 +2875,13 @@ mod tests {
     }
 
     fn is_validate(command: &AdapterCommand) -> bool {
-        command.args.iter().any(|arg| arg == IMPORT_SNIPPET)
+        command
+            .args
+            .iter()
+            .any(|arg| arg == IMPORT_SNIPPET || arg == UPSTREAM_PAYLOAD_IMPORT_SNIPPET)
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_compatible_alternative_interpreter_is_selected_when_the_primary_has_no_wheels() {
         let root = TempDir::new("alt-select");
@@ -3714,7 +3768,7 @@ mod tests {
         fs::create_dir_all(&licenses).unwrap();
         fs::write(
             licenses.join("BUNDLED_TOOLS.txt"),
-            "tools/python CPython 3.13.18 (PSF-2.0) with capstone (BSD-3), lz4 (BSD-2), zstandard (BSD-3), nxrecomp (GPL-3.0-or-later)\n",
+            "tools/python CPython 3.13.18 (PSF-2.0) with capstone (BSD-3), lz4 (BSD-2), zstandard (BSD-3), pillow (MIT-CMU), numpy (BSD-3), nxrecomp (GPL-3.0-or-later)\n",
         )
         .unwrap();
         for name in [
@@ -3722,8 +3776,11 @@ mod tests {
             "capstone-LICENSE.TXT",
             "lz4-LICENSE",
             "zstandard-LICENSE",
+            "pillow-LICENSE",
+            "numpy-LICENSE",
             "nxrecomp-GPL-3.0.txt",
             "NXRECOMP-PROVENANCE.txt",
+            "DEPENDENCY-PROVENANCE.txt",
         ] {
             fs::write(licenses.join(name), format!("{name} fixture licence\n")).unwrap();
         }
@@ -3769,6 +3826,8 @@ mod tests {
                 {"name": "capstone", "version": "5.0.9", "wheel": "capstone.whl", "wheel_sha256": "0".repeat(64), "license_file": "licenses/capstone-LICENSE.TXT"},
                 {"name": "lz4", "version": "4.4.5", "wheel": "lz4.whl", "wheel_sha256": "1".repeat(64), "license_file": "licenses/lz4-LICENSE"},
                 {"name": "zstandard", "version": "0.25.0", "wheel": "zstandard.whl", "wheel_sha256": "2".repeat(64), "license_file": "licenses/zstandard-LICENSE"},
+                {"name": "pillow", "version": "12.3.0", "wheel": "pillow.whl", "wheel_sha256": "3".repeat(64), "license_file": "licenses/pillow-LICENSE"},
+                {"name": "numpy", "version": "2.3.5", "wheel": "numpy.whl", "wheel_sha256": "4".repeat(64), "license_file": "licenses/numpy-LICENSE"},
             ],
             "required_imports": REQUIRED_IMPORTS,
             "licenses": [
@@ -3778,8 +3837,11 @@ mod tests {
                 "licenses/capstone-LICENSE.TXT",
                 "licenses/lz4-LICENSE",
                 "licenses/zstandard-LICENSE",
+                "licenses/pillow-LICENSE",
+                "licenses/numpy-LICENSE",
                 "licenses/nxrecomp-GPL-3.0.txt",
                 "licenses/NXRECOMP-PROVENANCE.txt",
+                "licenses/DEPENDENCY-PROVENANCE.txt",
             ],
             "files": files,
             "file_count": files.len(),

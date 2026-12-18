@@ -284,6 +284,8 @@ struct FrameInfo {
     VkImageLayout scene_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool scene_depth_flip_y = false;
     int scene_depth_mode = 0;             // 0=fwd [0,1], 1=rev [0,1], 2=fwd [-1,1], 3=rev [-1,1]
+    bool has_scene_vp = false;            // true when scene_vp holds the current render frame's unjittered view-proj
+    float scene_vp[16] = {};              // column-major view-projection matrix captured from the frame's G-Buffer draw
 };
 
 struct RendererStats {
@@ -345,6 +347,8 @@ public:
     void set_overlay_hook(std::function<void(const FrameInfo&)> hook);
     // Optional per-frame read-only 3D scene depth view handed to the overlay hook (cleared after end_frame).
     void set_scene_depth(VkImageView view, VkImageLayout layout, bool flip_y, int depth_mode);
+    // Optional per-frame unjittered column-major view-projection matrix handed to the overlay hook (cleared after end_frame).
+    void set_scene_camera(const float vp[16]);
 
     // Present mode. The request is remembered; the mode in use is the closest the surface supports (Mailbox -> Immediate ->
     // Fifo, Immediate -> Mailbox -> Fifo, FifoRelaxed -> Fifo). Recreates the swapchain; false if recreation failed.

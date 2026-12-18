@@ -84,15 +84,16 @@ first scene texture is used; the game module does so in its render hooks.
 
 ### Modes are preserved
 
-- The **console** mode (`share == 0`) keeps the guest's own dynamic resolution: the title does not
+- The **console** mode (`share == 0`) uses the title's own dynamic resolution: the title does not
   pin a scene, the scene hooks stay out, and the guest resizes its targets itself.
 - `native`, `quality`, `balanced`, `performance` and `ultra_performance` each resolve through the
-  same `render_quality_scales()` and, for a fixed title, the same fixed-scene derivation. None of
-  them forces a different output; the selected output resolution still governs the swapchain and
-  the upscaler output. For a title whose scene is capped (Xenoblade 3 at 1920x1080), presets whose
-  share would exceed the cap resolve to the same scene size; the effective sizes are reported as
-  described above rather than presented as a larger render.
-- No mode adds a launcher option. There is no ultrawide or unlocked-FPS behaviour in this path.
+  same `render_quality_scales()` and, for a fixed title, the same fixed-scene derivation. For a
+  title whose scene is capped (Xenoblade 3 at 1920x1080), presets whose share would exceed the cap
+  resolve to the same scene size; the effective sizes are reported as described above rather than
+  presented as a larger render.
+- Render-quality presets select the scene scale. Output resolution and aspect ratio are selected
+  independently by the display settings and the title's resolution hooks. The frame limit is
+  independent of the scene preset, and no mode adds a launcher option.
 
 ## 4. Attachment classification (`attachment_scale`)
 
@@ -145,7 +146,9 @@ object, so nothing survives into a later frame's unrelated texture. The explicit
 - **Upscaler.** The reconstruction input is the scene extent; the output resolves to the output
   size via rule 1. In- and out-dims are read from the evaluation's regions, not assumed equal.
 - **Aspect.** The present crop uses the guest base size; the fixed scene size is whatever the game
-  published (it already accounts for the aspect). No path rescales by a guessed 16:9.
+  published (it already accounts for the aspect). Output resolution and aspect are selected by the
+  display settings (`[am] resolution`, `[display]` in `controls.ini` and `[xc2] ultrawide`) and the
+  title's resolution hooks; no path rescales by a guessed 16:9.
 
 ## 6. XB2 / non-fixed titles
 
@@ -169,9 +172,9 @@ G-buffer camera and depth for it. `[upscale] mode = fsr1` or `nis` is the post-p
 sharpener, not a scene upscaler, and does not select the scene backend. XBX normally leaves
 `[upscale] mode` unset, because its upscale is that compute pass rather than an NVN DLSS call; the
 same replacement therefore follows `[dlss] upscaler` when it selects `dlss` or `fsr3` (`auto`
-follows the available backend). The replacement reads the colour picture and the G-buffer depth. The colour picture is the active
-region: it stays at the fixed post-tonemap size (1920x1080, scaled to the output) while the
-title's DRS changes the G-buffer depth size. The input pass samples both in normalised
+follows the available backend). The replacement reads the colour picture and the G-buffer depth.
+The colour picture is the active region: it stays at the fixed post-tonemap size (1920x1080,
+scaled to the output) while the title's DRS changes the G-buffer depth size. The input pass samples both in normalised
 coordinates at the colour size, so a smaller DRS depth target is resampled to the colour region
 instead of being read as a top-left crop. The temporal input therefore stays at the colour size
 across a DRS step, which preserves native DLAA and avoids feature switching. Without a backend for

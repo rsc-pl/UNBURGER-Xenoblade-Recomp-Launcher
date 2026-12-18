@@ -114,7 +114,8 @@ NXTEST(core_boot_ini_defaults_cover_the_fault_settings) {
             if (!std::strcmp(d->section, section) && !std::strcmp(d->key, key)) return d->value;
         return nullptr;
     };
-    CHECK(str_eq(find("nvn", "present_ahead"), "0"));         // the guest waits for the present: no torn cutscene frames
+    CHECK(str_eq(find("nvn", "present_ahead"), "auto"));      // NVIDIA leads by one frame; other vendors wait for the present
+    CHECK(g.present_ahead_auto_nvidia_only);                  // the title permits the lead only on NVIDIA (the live-read race)
     CHECK(str_eq(find("nvn", "earlyz_fs"), "auto"));          // every fragment shader: the format gate selects the list writers
     CHECK(str_eq(find("nvn", "mirror_capture"), "auto"));     // whole-pool copies when the card's budget holds them
     CHECK(str_eq(find("nvn", "snapshot_instances"), "auto")); // the instanced streams already read the captured copy

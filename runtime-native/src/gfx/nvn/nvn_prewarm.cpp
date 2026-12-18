@@ -308,13 +308,14 @@ void saver_main() {
             next_summary += std::chrono::seconds(30);
             log_summary_locked();
         }
-        // Save the pipeline cache periodically (every 30 s when dirty) rather than on every 2 s tick so the exclusive
-        // vkGetPipelineCacheData lock does not stall in-flight shader compiles on the render thread during boot/area loads.
+        // Save the pipeline cache every 30 s when dirty. The periodic save is non-blocking: while pipeline compiles
+        // hold the cache shared it skips and tries again on the next tick, so a waiting writer never stalls new
+        // compiles on Windows. Shutdown and explicit flushes still save with the blocking path.
         if (now_tp >= next_cache_save && pipeline_cache_dirty()) {
-            next_cache_save = now_tp + std::chrono::seconds(30);
             lk.unlock();
-            pipeline_cache_save();
+            const bool saved = pipeline_cache_save_periodic();
             lk.lock();
+            next_cache_save = now_tp + (saved ? std::chrono::seconds(30) : std::chrono::seconds(2));
         }
     }
 }

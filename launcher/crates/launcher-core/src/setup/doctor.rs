@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Native setup doctor.
+//! Linux Setup prerequisite checks.
 //!
-//! Upstream `doctor.ps1` checks a Windows toolchain. The native path cannot use that answer: it
-//! needs a native Python, a native Linux ELF Zig, enough room in the XDG data/cache filesystems,
-//! the player's own dump and (for a resume) a completed lift. This module reports each fact as a
-//! [`DoctorCheck`]; the orchestrator turns the first blocking check into a concrete
+//! These checks cover the native Linux setup path: a native Linux Python (or the verified managed
+//! payload), a native Linux ELF Zig for the Windows-target link, enough room in the XDG data and
+//! cache filesystems, the player's own dump and, for a resume, a completed lift. The native
+//! executable checks require ELF files; a Windows `python.exe` or `zig.exe` found beside a
+//! package is reported as unusable and is not executed under Proton. This module reports each
+//! fact as a [`DoctorCheck`]; the orchestrator turns the first blocking check into a concrete
 //! [`SetupFailure`] reason. Nothing here writes to the install.
 //!
-//! The doctor deliberately has no "fall back to Windows" branch. A Windows `python.exe` or
-//! `zig.exe` found beside a package is reported as unusable, not executed under Proton.
+//! Windows Setup uses its own doctor in `setup/native_windows.rs`, invoked by the orchestrator.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -350,7 +351,7 @@ fn check_dump(input: &GameInput, exefs: &Path, romfs: &Path, install_root: &Path
             ok: true,
             warning: true,
             detail: format!(
-                "{} looks like a Wine ExeFS junction and its modules are unreadable from native Linux; the completed lift manifest is trusted (reference behaviour), and inputs are rechecked when the junction becomes readable",
+                "{} looks like a Wine ExeFS junction and its modules are unreadable from native Linux; the completed lift manifest is used, and inputs are rechecked when the junction becomes readable",
                 exefs.display()
             ),
         };
@@ -553,7 +554,7 @@ fn check_xcx_dlc(input: &GameInput, install_root: &Path) -> DoctorCheck {
     }
 }
 
-/// Evaluate every native prerequisite. The first non-warning failure sets `reason`.
+/// Evaluate the Linux Setup prerequisites. The first non-warning failure sets `reason`.
 pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
     let mut checks = Vec::new();
     let mut warnings = Vec::new();
@@ -735,20 +736,12 @@ pub fn evaluate_doctor(inputs: &DoctorInputs<'_>) -> DoctorReport {
         inputs.aoc_dir,
     ));
 
-    // The evidence the *matching* setup step records. XB3's lift runs inside the native link and
+    // The evidence the matching setup step records. XB3's lift runs inside the native link and
     // records `build/lift/<module>/module_<module>.cpp`; the Windows/XB2 path records the `lift`
-    // object in `build/install-manifest.json`. Asking the wrong question made every complete XB3
-    // install report "no completed lift yet" on resume, which is a fabricated diagnostic.
-    let lift = match inputs.game {
-        crate::game::GameKind::Xc3 => crate::setup::xb3::xb3_lift_complete(inputs.install_root),
-        crate::game::GameKind::Xc2 => lift_is_reusable(inputs.install_root),
-        crate::game::GameKind::Xc1 => {
-            crate::setup::xb1::xb1_patched_exefs_complete(inputs.install_root)
-        }
-        crate::game::GameKind::Xcx => {
-            crate::setup::xcx::xcx_patched_exefs_complete(inputs.install_root)
-        }
-    };
+    // object in `build/install-manifest.json`. The check asks the same question as the matching
+    // setup step for the selected game and build target.
+    let lift =
+        crate::setup::target_lift_ready(inputs.install_root, inputs.game, inputs.build_target);
     checks.push(DoctorCheck {
         id: "lift",
         title: "Lift manifest",
@@ -936,6 +929,7 @@ mod tests {
         nup
     }
 
+    #[cfg(unix)]
     #[test]
     fn xcx_dump_and_resumed_install_report_the_same_addon_content() {
         let root = TempDir::new("xcx-dlc");
@@ -988,8 +982,7 @@ mod tests {
             );
         }
 
-        // The runtime mapping is unchanged: the same folder the diagnostic names is the folder
-        // `NXRT_AOC_DIR` receives.
+        // The same folder the diagnostic names is the folder `NXRT_AOC_DIR` receives.
         let paths = crate::setup::xcx::XcxPaths::new(&root.0);
         assert_eq!(paths.aoc_dir(), Some(expected));
     }
@@ -1172,6 +1165,7 @@ mod tests {
         assert_eq!(report.reason, Some(SetupFailure::DiskSpace));
     }
 
+    #[cfg(unix)]
     #[test]
     fn wine_junction_is_read_through_the_lift_manifest() {
         let root = TempDir::new("wine");
@@ -1201,8 +1195,8 @@ mod tests {
 
     /// A complete native XB3 install records its lift only as `build/lift/<module>` files plus
     /// `build/lift-state.json`; it has no Windows `build/install-manifest.json` `lift` object. The
-    /// doctor used the XB2 rule for both and told the player "no completed lift yet" on every
-    /// resume, which is a fabricated diagnostic about an artifact the target does not write.
+    /// doctor uses the per-target rule and does not report "no completed lift yet" for an
+    /// artifact the target does not write.
     #[test]
     fn xb3_lift_is_recognised_from_the_native_layout_not_the_windows_manifest() {
         let root = TempDir::new("xb3-lift");

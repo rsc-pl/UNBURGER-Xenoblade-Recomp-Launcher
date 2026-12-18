@@ -415,6 +415,8 @@ fn install_root_inference_distinguishes_the_fourth_title() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(root.join("shader_cache/spirv")).unwrap();
     fs::create_dir_all(root.join("build")).unwrap();
+    fs::create_dir_all(root.join("romfs")).unwrap();
+    fs::write(root.join("romfs/sts.ard"), b"archive").unwrap();
     fs::create_dir_all(root.join("work/native")).unwrap();
     fs::write(root.join("xcx_boot"), b"\x7fELFfixture").unwrap();
     fs::write(root.join("shader_cache/spirv/base.spv"), b"spv").unwrap();

@@ -67,9 +67,10 @@ pub struct LauncherConfig {
     pub installs: Vec<InstallRecord>,
     /// Last logical window size, stored in the launcher document (XDG config), never in the game.
     pub window_size: Option<WindowSize>,
-    /// The launcher-wide execution-backend choice (`proton` or `native-linux`). Missing means no
-    /// stored choice. This key is also written beside a per-game choice for older readers; see
-    /// [`LauncherConfig::execution_mode`] for how the two are resolved.
+    /// The launcher-wide execution-backend choice (`proton`, `native-linux` or
+    /// `native-windows`). Missing means no stored choice. This key is also written beside a
+    /// per-game choice for older readers; see [`LauncherConfig::execution_mode`] for how the two
+    /// are resolved.
     pub backend: Option<String>,
     /// Per-game execution-backend choice, keyed by the launcher game id (`xb2`/`xb3`/`xb1de`).
     /// Each game keeps its own target instead of inheriting the other profile's last choice. Only
@@ -105,7 +106,7 @@ pub enum ExecutionModeSource {
     /// Such a key may be an older explicit selection or the old implicit default, and the document
     /// cannot tell them apart. It is preserved and the caller can report the limitation.
     LegacyAmbiguous,
-    /// No stored choice; the fresh Linux default applies.
+    /// No stored choice; the fresh host default applies.
     Default,
 }
 
@@ -464,13 +465,17 @@ impl LauncherConfig {
     /// A per-game entry wins because only an explicit selection writes one. The launcher-wide
     /// `backend` key is accepted next for documents written before per-game choices existed; its
     /// provenance is ambiguous, so it is preserved as [`ExecutionModeSource::LegacyAmbiguous`].
-    /// With neither key the fresh default is Native Linux on Linux. A title without a Windows/Zig
-    /// target never resolves to Proton, even when an old document names it.
+    /// With neither key the fresh default follows the host: Native Linux on Linux, native Windows
+    /// elsewhere. A title without a Windows/Zig target never resolves to Proton, even when an old
+    /// document names it.
     pub fn execution_mode(&self, game: GameKind, host_is_linux: bool) -> ExecutionModeChoice {
-        let default = if host_is_linux || !game.supports_proton() {
+        // Each host has exactly one target that runs without a compatibility layer, so the fresh
+        // default never depends on the title. Proton stays reachable as an explicit choice on the
+        // titles that have a Windows/Zig artifact.
+        let default = if host_is_linux {
             BackendId::NativeLinux
         } else {
-            BackendId::Proton
+            BackendId::NativeWindows
         };
         let (raw, source) = if let Some(raw) = self.game_backends.get(game.id()) {
             (raw.as_str(), ExecutionModeSource::Explicit)
@@ -495,10 +500,10 @@ impl LauncherConfig {
         };
         if backend == BackendId::Proton && !game.supports_proton() {
             return ExecutionModeChoice {
-                backend: BackendId::NativeLinux,
+                backend: default,
                 source,
                 notice: Some(format!(
-                    "{} has no Windows/Zig target; using Native Linux",
+                    "{} has no Windows/Zig target; using {default}",
                     game.id()
                 )),
             };
@@ -762,17 +767,16 @@ impl LauncherConfig {
             })?;
         }
         let text = self.to_json_text()?;
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, text).map_err(|error| ConfigError::Io {
-            path: temp.clone(),
+        // Write to a unique temporary file, then replace the destination atomically.
+        // On Windows, retry if a reader holds the destination open.
+        crate::platform::fs::HostFs::atomic_write(
+            &crate::platform::fs::SystemHostFs,
+            path,
+            text.as_bytes(),
+        )
+        .map_err(|error| ConfigError::Io {
+            path: path.to_path_buf(),
             message: error.to_string(),
-        })?;
-        fs::rename(&temp, path).map_err(|error| {
-            let _ = fs::remove_file(&temp);
-            ConfigError::Io {
-                path: path.to_path_buf(),
-                message: error.to_string(),
-            }
         })
     }
 }
@@ -989,15 +993,29 @@ mod tests {
             assert_eq!(choice.source, ExecutionModeSource::Default, "{game}");
             assert!(choice.notice.is_none(), "{game}: {:?}", choice.notice);
         }
-        // Outside Linux the title with a Windows target keeps its historical default.
-        assert_eq!(
-            config.execution_mode(GameKind::Xc2, false).backend,
-            BackendId::Proton
-        );
-        assert_eq!(
-            config.execution_mode(GameKind::Xc3, false).backend,
-            BackendId::NativeLinux
-        );
+    }
+
+    #[test]
+    fn a_non_linux_host_defaults_every_title_to_native_windows() {
+        let config = LauncherConfig::default();
+        for game in GameKind::ALL {
+            let choice = config.execution_mode(game, false);
+            assert_eq!(choice.backend, BackendId::NativeWindows, "{game}");
+            assert_eq!(choice.source, ExecutionModeSource::Default, "{game}");
+            assert!(choice.notice.is_none(), "{game}: {:?}", choice.notice);
+        }
+    }
+
+    #[test]
+    fn a_windows_host_keeps_an_explicit_proton_choice_for_the_title_that_has_one() {
+        let mut config = LauncherConfig::default();
+        config
+            .game_backends
+            .insert(GAME_XB2.to_string(), "proton".into());
+        let choice = config.execution_mode(GameKind::Xc2, false);
+        assert_eq!(choice.backend, BackendId::Proton);
+        assert_eq!(choice.source, ExecutionModeSource::Explicit);
+        assert!(choice.notice.is_none());
     }
 
     #[test]

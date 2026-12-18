@@ -222,8 +222,9 @@
     },
     "lifter_correction": {
       "file": "patches/nxrecomp-bounded-discovery.diff",
+      "shared_payload_file": "patches/nxrecomp-bounded-discovery-shared.diff",
       "target": "program.py",
-      "reason": "Upstream discovery gave every entry found in an FDE-less gap the same end, so one 236 KB gap produced a 2.59 GB translation unit. The correction shortens a found entry when a later entry appears inside it and rescans it."
+      "reason": "Upstream discovery gave every entry found in an FDE-less gap the same end, so one 236 KB gap produced a 2.59 GB translation unit. The correction shortens a found entry when a later entry appears inside it and rescans it. The shared managed payload carries earlier lifter corrections, so its pinned base has a second diff and result that preserve them; patch_nxrecomp.py selects the diff for the installed base and writes the corrected program.py atomically."
     }
   },
   "manifest": {

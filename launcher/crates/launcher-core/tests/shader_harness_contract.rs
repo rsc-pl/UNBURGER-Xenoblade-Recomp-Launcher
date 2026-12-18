@@ -10,6 +10,7 @@
 #![cfg_attr(not(feature = "external-harness"), allow(dead_code, unused_imports))]
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -119,6 +120,7 @@ fn the_real_harness_prints_usage_and_translates_a_synthetic_block() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn the_explicit_proton_wrapper_runs_the_windows_exe_through_umu() {
     let root = TempDir::new("wrapper");
@@ -174,6 +176,7 @@ fn the_explicit_proton_wrapper_runs_the_windows_exe_through_umu() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_native_harness_wins_and_the_environment_names_only_the_elf() {
     let root = TempDir::new("native-env");

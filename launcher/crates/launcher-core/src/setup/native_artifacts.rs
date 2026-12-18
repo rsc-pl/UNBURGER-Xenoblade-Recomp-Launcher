@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native build artifacts: runtime DLL deployment and patched-ExeFS invalidation.
 //!
-//! Ports two internal upstream steps that the native Linux path also needs:
-//!
-//! * `native.runtime_dll_deploy`: copy every `runtime/*.dll` and `*.map` beside the executable;
-//!   remove only previously shipped DLLs that are no longer in `runtime/`; never touch a DLL the
-//!   player added; record the shipped names in `build/install-manifest.json` (`runtime_dlls`).
-//! * `native.exe_patch_recompile`: hash each ExeFS module (`main`, `sdk`, `subsdk0-3`, `rtld`)
-//!   plus its sites file. A changed code patch changes the lift hash and invalidates only that
-//!   module's lift/object output; the link hash changes, so Setup must relink. The plan is pure
-//!   and tested; applying it removes only the stale build products.
+//! * `deploy_runtime_dlls` copies every `runtime/*.dll` and `*.map` beside the executable,
+//!   removes only previously shipped DLLs that are no longer in `runtime/`, leaves player-added
+//!   DLLs untouched, and records the shipped names in the platform build manifest
+//!   (`install-manifest.json`, `runtime_dlls`).
+//! * `plan_recompile` hashes each ExeFS module (`main`, `sdk`, `subsdk0-3`, `rtld`) plus its
+//!   sites file. A changed code patch changes the lift hash and invalidates only that module's
+//!   lift/object output; the link hash changes, so Setup must relink. The plan is pure;
+//!   `apply_recompile_plan` removes only the stale build products and writes
+//!   `recompile_pending.json`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,14 +25,9 @@ pub const MODULES: [&str; 7] = [
     "main", "sdk", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "rtld",
 ];
 
-/// Per-backend marker that a manual recompile invalidated lift/link products.
-///
-/// It deliberately does **not** use the name `m3_pending.json`: that file is the *shared* M3
-/// patch-state document written by `prepare_patched_exefs` and promoted to `m3_applied.json` by
-/// [`crate::setup::finalize::finalize_link_state`]. The manual recompile document is a
-/// `LiftInputs` (`{"tool","modules"}`) with a different meaning; writing it under the M3 name
-/// made a link finalize promote lift fingerprints as if they were patch fingerprints, after which
-/// the mods snapshot compared two incompatible schemas and reported a rebuild forever.
+/// Per-backend manual-recompile marker containing `LiftInputs`. Keep it separate from
+/// `m3_pending.json`, which records ExeFS patch state and is promoted to `m3_applied.json` after
+/// linking. Their schemas and consumers differ.
 pub const RECOMPILE_PENDING_FILE: &str = "recompile_pending.json";
 
 /// The ExeFS copy the headless prefill reads. Same rule as Play and the link: the staged copy
@@ -78,29 +73,30 @@ pub fn previous_runtime_dlls(layout: &StorageLayout) -> Vec<String> {
 
 fn update_manifest(layout: &StorageLayout, dlls: &[String]) -> Result<(), String> {
     let path = manifest_path(layout);
-    let text = fs::read_to_string(&path).unwrap_or_else(|_| "{}".into());
-    let mut value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| format!("could not parse {}: {error}", path.display()))?;
-    if !value.is_object() {
-        return Err(format!("{} is not a JSON object", path.display()));
-    }
-    value["runtime_dlls"] = serde_json::Value::Array(
-        dlls.iter()
-            .map(|name| serde_json::Value::String(name.clone()))
-            .collect(),
+    let store = crate::platform::persistence::JsonStore::new(
+        std::sync::Arc::new(crate::platform::fs::SystemHostFs),
+        &path,
     );
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    if !path.is_file() {
+        store
+            .write(&serde_json::json!({
+                "version": crate::setup::manifest::MANIFEST_VERSION
+            }))
+            .map_err(|error| error.to_string())?;
     }
-    let mut pretty = serde_json::to_string_pretty(&value)
-        .map_err(|error| format!("could not serialize manifest: {error}"))?;
-    pretty.push('\n');
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, pretty)
-        .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
-    fs::rename(&temporary, &path)
-        .map_err(|error| format!("could not replace {}: {error}", path.display()))
+    store
+        .update_object(|object| {
+            object.insert(
+                "runtime_dlls".into(),
+                serde_json::Value::Array(
+                    dlls.iter()
+                        .map(|name| serde_json::Value::String(name.clone()))
+                        .collect(),
+                ),
+            );
+        })
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn files_with_extension(dir: &Path, extension: &str) -> Vec<PathBuf> {

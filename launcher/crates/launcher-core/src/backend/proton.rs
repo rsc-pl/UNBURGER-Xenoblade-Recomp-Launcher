@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Proton/UMU/Wine execution backend.
 //!
-//! This is the initial working backend for the new launcher. It preserves the upstream launch
-//! contract (working directory, `--exefs/--link/--gfx/--log`, `NXRT_*` environment, `launch.env`,
-//! safe mode) while making the process construction explicit and testable.
+//! This backend preserves the upstream launch contract (working directory,
+//! `--exefs/--link/--gfx/--log`, `NXRT_*` environment, `launch.env`, safe mode) while making the
+//! process construction explicit and testable.
 //!
-//! Runner selection order is the upstream order:
-//!   1. explicit `runner` setting (split shell-like),
-//!   2. Steam Proton (Experimental, else newest numbered; `PROTON_DIR` overrides),
-//!   3. `umu-run` (UMU; `GAMEID`, `PROTONPATH`, `WINEPREFIX`),
-//!   4. `wine`.
+//! Runner selection follows [`super::selection::resolve`]:
+//!   1. the launcher-managed runner recorded as `active` in the Proton manifest,
+//!   2. an explicit `runner` setting or an explicit `PROTON_DIR` build,
+//!   3. an explicit UMU `PROTONPATH`, else UMU's default (`umu-run` present),
+//!   4. Steam Proton only when selected explicitly,
+//!   5. a plain `wine` fallback.
 //!
-//! Unlike the v0.3.6 package path, the resolved runner words are always prepended to the game
-//! executable. The upstream `_words` binding is unused there; relying on it would not start a PE
-//! on Linux. This is an intentional correction, not a change to the game contract.
+//! Every plan sets `NXRT_NVN_ONDEMAND=0`: the Wine-hosted Windows executable cannot start the
+//! native Linux shader harness, so shader misses go to the Setup inbox instead. The resolved
+//! runner words are always prepended to the game executable.
 
 use std::collections::BTreeMap;
 use std::env;

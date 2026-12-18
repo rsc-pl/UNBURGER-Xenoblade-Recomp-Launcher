@@ -7,11 +7,11 @@
 # Missing fixtures produce an actionable error and a non-zero exit, never a printed skip.
 #
 # Usage:
-#   scripts/prepare-test-fixtures.sh
-#   XC2_TEST_FIXTURES=/data/xc2-fixtures scripts/run-acceptance.sh
+#   scripts/prepare-test-fixtures.sh --dest "$TASK_ROOT/xc2-fixtures"
+#   XC2_TEST_FIXTURES="$TASK_ROOT/xc2-fixtures" scripts/run-acceptance.sh
 #
-# Optional retail-data probes (need a game dump supplied by the tester) are run only with --retail
-# and are never counted as part of the default pass.
+# Optional retail probes need a game dump and a disposable test install containing a copy of the
+# ExeFS. --retail writes mods, config and patched ExeFS there; never point it at a normal install.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." >/dev/null 2>&1 && pwd -P)"

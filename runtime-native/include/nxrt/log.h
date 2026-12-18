@@ -2,6 +2,14 @@
 // Leveled logging to a file (and optionally stderr). Thread safe; never allocates unbounded memory.
 // Line format:  [  12.345678 I t1234 name] tag: message
 //   seconds since log_init, level letter (E W I D T), host thread id, guest/host thread name (log_set_thread_name).
+// The first occurrence of each tracked severity, tag and message is written, then matching repetitions
+// are counted and reported as "[...] log: repeated N times: tag: message". A cumulative count is emitted
+// after 4096 additional suppressed occurrences, when an entry with pending repeats is evicted, or
+// on log_flush() or log_shutdown(); N is the cumulative suppressed count for that entry. Up to 1024
+// recently seen entries are tracked. Messages are compared after newline normalization and the
+// 2000-byte truncation limit, so distinct long messages that differ only past that limit share an
+// entry. Re-initialising the log clears the table without flushing pending summaries. No wall-clock
+// reporting period or total log-file size limit is imposed.
 #pragma once
 #include <cstdarg>
 #include <cstdint>
@@ -34,7 +42,7 @@ LogLevel log_parse_level(const char* s, LogLevel fallback);
 const char* log_level_name(LogLevel l);
 
 // Counters since log_init, for tests and the end-of-run summary.
-uint64_t log_count(LogLevel l);        // lines written at exactly this level
+uint64_t log_count(LogLevel l);        // emitted lines at exactly this level; a repeat summary counts as one emitted line
 // Test hook: every formatted line (without the trailing newline) is also passed to the sink. Null removes it.
 using LogSink = void (*)(LogLevel level, const char* line, void* user);
 void log_set_sink(LogSink sink, void* user);

@@ -1,7 +1,7 @@
 # Voice Pack Format: XC2 NS2 3.0.1
 
-Voice packs are pure-text JSON files. The repository ships no dialogue, audio, textures or
-binaries; packs are created by players from their own game and are not distributed here.
+Voice packs are pure-text JSON files containing text and metadata only. The repository does not
+distribute extracted game dialogue or audio as voice packs. Create packs from your own game data.
 
 ---
 
@@ -18,10 +18,12 @@ binaries; packs are created by players from their own game and are not distribut
     <any-code>.json
 ```
 
-- `[xc2] voice_lang` is used **verbatim as the file stem**; any code works (`fr`, `ko`,
-  `mypack`, `en_unburger`,...). There is no allow-list.
-- The launcher lists every `.json` it finds in `voice_subtitles/`; a non-built-in code can be
-  selected without editing `nxrt.ini`.
+- Choose an installed voice pack by its filename stem. The launcher normalizes known language
+  aliases and accepts custom codes containing 1-32 ASCII letters, digits, underscores or hyphens;
+  imported filenames are normalized to lowercase.
+- The runtime uses the configured `[xc2] voice_lang` value as the file stem, and the launcher
+  lists every regular `.json` file in `voice_subtitles/`. A manually copied file must use the
+  normalized lowercase stem so the selection resolves it.
 - Only `en`, `ja` and `zh*` change the overlay's own label language; other codes use Latin labels.
 - Audio-track agnostic: Japanese and English voice tracks emit the same Wwise event names.
 
@@ -39,7 +41,7 @@ Valid UTF-8 JSON (BOM optional) with:
 |---|---|---|
 | `cues` | **yes** | non-empty object; event name or decimal cue id → cue |
 | `speakers` | no | voice id → speaker metadata; built-in metadata is the fallback |
-| `meta` | no | descriptive metadata; only `display_name` is read by the launcher |
+| `meta` | no | descriptive metadata; the launcher reads `display_name`, `language` and `pack_version` for pack information |
 
 The runtime reads `speakers` and `cues`; it ignores `meta` entirely.
 
@@ -64,7 +66,7 @@ strings.
 
 | Field | Type | Required | Description |
 |---|---|---|---|
-| `speaker_id` | integer | **yes** | numeric VoiceID matching `speakers` (main cast 1–28, Rare Blades 31–59, Common Blades 61–80, DLC Blades 501–506, Iira 701–709) |
+| `speaker_id` | integer | **yes** | numeric VoiceID matching `speakers` (main cast 1-28, Rare Blades 31-59, Common Blades 61-80, DLC Blades 501-506, Iira 701-709) |
 | `priority` | integer | no | `0` story/post-battle/exploration (bottom bar); `1` high-priority tactical combat (left cards); `2` ambient combat chatter (left cards, `voice_density = full`); `3` suppressed non-verbal grunts. Default `2` |
 | `tag` | string | no | `Break`, `Topple`, `Launch`, `Smash`, `SpecialReady`, `AggroWarning`, `LowHPHelp`, `HealPotion`, `Banter`, or empty |
 | `duration_sec` | number | no | display duration hint; `0` = auto from text length |
@@ -96,13 +98,13 @@ Example:
 
 ## 5. `meta` (optional)
 
-Only `display_name` is read, by the launcher's selector. Without it the file stem is shown. Packs
-whose stem extends a built-in code (`en_unburger`, `en-retranslated`) are listed right after that
-base language.
-
-Other descriptive fields are ignored by the launcher, for example `language`, `pack_version`,
-`quality`, `verified`, `upstream`, `upstream_note`, `bridge`, `root_source`, `updated`,
-`proofread_scope` and `note`. Any additional field is preserved, not rejected.
+The launcher reads `display_name`, `language` and `pack_version` for pack information. Without
+`display_name` the file stem is shown. Packs are sorted by stem. `format_version` or
+`schema_version` selects the file schema (section 9); `pack_version` describes the pack release
+and does not select a schema. Other descriptive keys do not affect import validation unless
+covered by the format rules, for example `quality`, `verified`, `upstream`, `upstream_note`,
+`bridge`, `root_source`, `updated`, `proofread_scope` and `note`. Any additional field is
+preserved, not rejected.
 
 ---
 
@@ -125,7 +127,7 @@ values in the settings table.
 
 Packs are runtime-neutral text keyed by game events. `launcher-core` keeps the directory in the
 shared layout (`crates/launcher-core/src/voice.rs`) and validates the document plus the file-stem
-safety (sections 8–9), so the native and Proton backends read the same packs without copying them.
+safety (sections 8-9), so every execution backend reads the same packs without copying them.
 
 ---
 
@@ -145,7 +147,8 @@ Accepted inputs:
 
 Stem rule (upstream `sanitize_voice_lang_stem`): trim, lower-case, keep ASCII alphanumerics,
 `_` and `-`, reject an empty result or more than 32 characters. `en_unburger` stays
-`en_unburger`; `EN (UNBURGER)` becomes `enunburger`.
+`en_unburger`; `EN (UNBURGER)` becomes `enunburger`. A manually copied file is not renamed by the
+launcher; use this normalized lowercase stem as the filename so the selection resolves it.
 
 Safety limits, matching the mod importer's rules:
 
@@ -181,12 +184,12 @@ A pack is valid when:
   types;
 - `meta`, when present, is an object.
 
-Schema version detection uses an optional top-level `format_version` or `schema_version` (also
-accepted inside `meta`). The value may be an integer (`1`) or a string whose leading major number
-is `1` (`"1"`, `"1.0"`, `"1.3"`, `"v1"`). A missing version means version 1, the only format
-upstream has produced. **Any major version other than 1 is rejected** with
-`UnsupportedVersion { found, supported: 1 }` and nothing is imported. A future pack format must be
-implemented explicitly instead of being half-read.
+Schema version detection checks a top-level `format_version`, then a top-level `schema_version`,
+then `meta.format_version`, then `meta.schema_version`. The value may be an integer (`1`) or a
+string whose leading major number is `1` (`"1"`, `"1.0"`, `"1.3"`, `"v1"`). A missing version means
+version 1, the only format upstream has produced. **Any major version other than 1 is rejected**
+with `UnsupportedVersion { found, supported: 1 }` and nothing is imported. A future pack format
+must be implemented explicitly instead of being half-read.
 
 `meta.pack_version` is the pack release (for example `1.3`), not the schema version. It is shown
 as metadata and never used to accept or reject a pack.
@@ -207,18 +210,19 @@ other sections:
 | `[xc2] voice_lang` | base label or installed stem | `zh_hans` |
 
 `voice_lang` normalisation is reused from the registry:
-`zh_cn`/`zh-cn` → `zh_hans`, `zh_tw`/`zh-tw` → `zh_hant`, `jp` → `ja`; any
-`[a-z0-9_-]{1,32}` custom stem is kept. The active pack is always the file stem named by
-`[xc2] voice_lang`; selecting a row in the GUI writes that key. The separate
-`voice_subtitles` toggle stays independent, so turning captions off does not uninstall or
-deselect a pack.
+`zh_cn`/`zh-cn`/`zh_hans`/`zh-hans` → `zh_hans`, `zh_tw`/`zh-tw`/`zh_hant`/`zh-hant` → `zh_hant`,
+`jp` → `ja`; any `[a-z0-9_-]{1,32}` custom stem is kept, and an unsupported value falls back to
+`zh_hans`. The active pack is always the file stem named by `[xc2] voice_lang`; selecting a row in
+the GUI writes that key. The separate `voice_subtitles` toggle stays independent, so turning
+captions off does not uninstall or deselect a pack.
 
 ## 11. Location and update behaviour
 
 Packs live in the shared tree (`<install>/voice_subtitles/`, `StorageLayout::shared.voice_subtitles`)
-and are runtime-neutral. Launcher/runtime replacement only rewrites the platform artifact tree
-(`work/native/state/` for the native layout, or the upstream package files); it never moves
-`voice_subtitles/`. A Proton-to-native switch therefore reuses the same installed packs.
+and are runtime-neutral. Launcher/runtime replacement only rewrites platform artifacts
+(`build/native/` and `work/native/`, `build/native-windows/` and `work/native-windows/`, or the
+upstream package files); it never moves `voice_subtitles/`. Every backend reuses the same installed
+packs.
 
 Deletion is scoped to exactly one regular file `voice_subtitles/<stem>.json`. Directories,
 symlinks, other extensions and any path outside the root are refused. Deleting the active pack
@@ -228,5 +232,6 @@ instead of silently rewriting settings.
 ## 12. Play-page action
 
 `play.open_voice_dir` opens `<install>/voice_subtitles/` (created on demand) through
-`launcher-core::shell::open_voice_dir`. The GUI never constructs a process; the opener is
-`xdg-open`, detached. Unit tests use a fake `Opener` and assert the exact path.
+`launcher-core::shell::open_voice_dir`. The GUI never constructs a process; the platform shell
+opener opens the folder (`xdg-open` on Linux, `ShellExecuteW` on Windows). Unit tests use a fake
+`Opener` and assert the exact path.

@@ -1,0 +1,148 @@
+{
+  "schema": 1,
+  "payload_version": "3.13.18",
+  "payload_name": "python-payload-win-x64-3.13.18",
+  "platform": "windows-x86_64",
+  "machine": "x86_64",
+  "python": {
+    "version": "3.13.18",
+    "major": 3,
+    "minor": 13,
+    "patch": 18,
+    "implementation": "cpython",
+    "abi": "cp313-win_amd64",
+    "executable": "tools/python/python.exe",
+    "source": "astral-sh/python-build-standalone",
+    "release": "20261211",
+    "asset": "cpython-3.13.18+20261211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.13.18%2B20261211-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+    "size": 22421509,
+    "sha256": "4a00e4412e88a7fd2ca85331432f975f1da007e125b304a36c5b21a7a443bdfc"
+  },
+  "runtime_dlls": [
+    "tools/python/vcruntime140.dll",
+    "tools/python/vcruntime140_1.dll",
+    "tools/python/Lib/site-packages/numpy.libs/msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll"
+  ],
+  "dependencies": [
+    {
+      "name": "capstone",
+      "version": "5.0.9",
+      "license": "BSD-3-Clause",
+      "wheel": "capstone-5.0.9-py3-none-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/50/e6/6f06fdb6a9ed32b2f7cd9c036b92d5324112c3ef7080f2c71efc367d40dd/capstone-5.0.9-py3-none-win_amd64.whl",
+      "size": 1273459,
+      "sha256": "732cedbbb56d42e723f14d7af6387f1454194a820b4b96b56d1e53f865ef85d0",
+      "license_source": "capstone-5.0.9.dist-info/LICENSE.TXT",
+      "license_target": "licenses/capstone-LICENSE.TXT",
+      "bundled_native_libraries": [
+        "capstone/lib/capstone.dll"
+      ],
+      "bundled_library_note": "capstone/lib/capstone.dll is the Capstone disassembly library built from the pinned capstone 5.0.9 release."
+    },
+    {
+      "name": "lz4",
+      "version": "4.4.5",
+      "license": "BSD-2-Clause",
+      "wheel": "lz4-4.4.5-cp313-cp313-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/18/e0/f06028aea741bbecb2a7e9648f4643235279a770c7ffaf70bd4860c73661/lz4-4.4.5-cp313-cp313-win_amd64.whl",
+      "size": 99502,
+      "sha256": "da68497f78953017deb20edff0dba95641cc86e7423dfadf7c0264e1ac60dc22",
+      "license_source": "lz4-4.4.5.dist-info/licenses/LICENSE",
+      "license_target": "licenses/lz4-LICENSE",
+      "bundled_native_libraries": [],
+      "bundled_library_note": "The lz4 extension modules link the lz4 4.4.5 library sources built into the wheel."
+    },
+    {
+      "name": "zstandard",
+      "version": "0.25.0",
+      "license": "BSD-3-Clause",
+      "wheel": "zstandard-0.25.0-cp313-cp313-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/d9/82/b9c06c870f3bd8767c201f1edbdf9e8dc34be5b0fbc5682c4f80fe948475/zstandard-0.25.0-cp313-cp313-win_amd64.whl",
+      "size": 506232,
+      "sha256": "1f830a0dac88719af0ae43b8b2d6aef487d437036468ef3c2ea59c51f9d55fd5",
+      "license_source": "zstandard-0.25.0.dist-info/licenses/LICENSE",
+      "license_target": "licenses/zstandard-LICENSE",
+      "bundled_native_libraries": [],
+      "bundled_library_note": "The zstandard extension modules link the zstd 1.5.7 sources built into the wheel."
+    },
+    {
+      "name": "pillow",
+      "version": "12.3.0",
+      "license": "MIT-CMU",
+      "wheel": "pillow-12.3.0-cp313-cp313-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/a6/9b/7a58e61d62be561da3a356fe2384d4059a6345fc130e23ef1c36a5b81d24/pillow-12.3.0-cp313-cp313-win_amd64.whl",
+      "size": 7239691,
+      "sha256": "1cca606cd25738df4ed873d5ad46bbdb3d83b5cbca291f6b4ff13a4df6b0bbe8",
+      "license_source": "pillow-12.3.0.dist-info/licenses/LICENSE",
+      "license_target": "licenses/pillow-LICENSE",
+      "bundled_native_libraries": [],
+      "bundled_library_note": "The Windows Pillow extension modules include the codec libraries built into the wheel. Their upstream licences, including AOM, Brotli, FreeType, HarfBuzz, lcms2, libavif, libjpeg, liblzma, libpng, libtiff, libwebp, OpenJPEG, XAU and zstd, are reproduced in pillow-LICENSE."
+    },
+    {
+      "name": "numpy",
+      "version": "2.3.5",
+      "license": "BSD-3-Clause",
+      "wheel": "numpy-2.3.5-cp313-cp313-win_amd64.whl",
+      "url": "https://files.pythonhosted.org/packages/0c/88/e2eaa6cffb115b85ed7c7c87775cb8bcf0816816bc98ca8dbfa2ee33fe6e/numpy-2.3.5-cp313-cp313-win_amd64.whl",
+      "size": 12779090,
+      "sha256": "00dc4e846108a382c5869e77c6ed514394bdeb3403461d25a829711041217d5b",
+      "license_source": "numpy-2.3.5.dist-info/LICENSE.txt",
+      "license_target": "licenses/numpy-LICENSE",
+      "bundled_native_libraries": [
+        "numpy.libs/libscipy_openblas64_-9e3e5a4229c1ca39f10dc82bba9e2b2b.dll",
+        "numpy.libs/msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll"
+      ],
+      "bundled_library_note": "numpy.libs/libscipy_openblas64_-9e3e5a4229c1ca39f10dc82bba9e2b2b.dll is OpenBLAS with LAPACK (BSD-3-Clause and BSD-3-Clause-Open-MPI). numpy.libs/msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll is the Microsoft Visual C++ runtime DLL redistributed by the NumPy wheel; see VCRUNTIME-NOTICE.txt. numpy-LICENSE reproduces the NumPy, OpenBLAS and LAPACK licences."
+    }
+  ],
+  "nxrecomp": {
+    "version": "0.4.0",
+    "license": "GPL-3.0-or-later",
+    "source_repository": "https://github.com/weile10000/xc2-ns2-recomp",
+    "source_tag": "v0.4.0",
+    "source_commit": "1732b2b64b9106bbce4e7942fb4553bd1167a127",
+    "source_package": "XC2-package-dist-0.4.0.zip",
+    "source_package_url": "https://github.com/weile10000/xc2-ns2-recomp/releases/download/v0.4.0/XC2-package-dist-0.4.0.zip",
+    "source_package_size": 250957764,
+    "source_package_sha256": "bcc356ba2d826f1f0ee5e82bd856a0ddd875b068c088ffe02b9292b3d2fed58a",
+    "source_subdirectory": "tools/python/Lib/site-packages",
+    "components": ["nxrecomp", "games"],
+    "tree_files": 36,
+    "tree_bytes": 336256,
+    "tree_sha256": "600bd099294676c71d0e159bf115125a1eda4c226438849f2813aa783a2c9576"
+  },
+  "required_imports": ["capstone", "lz4.block", "zstandard", "nxrecomp", "PIL", "numpy"],
+  "license_notices": {
+    "python_license": "tools/python/LICENSE.txt",
+    "bundled_tools": "licenses/BUNDLED_TOOLS.txt",
+    "python_license_copy": "licenses/PYTHON-PSF.txt",
+    "nxrecomp_gpl": "licenses/nxrecomp-GPL-3.0.txt",
+    "nxrecomp_provenance": "licenses/NXRECOMP-PROVENANCE.txt",
+    "dependency_provenance": "licenses/DEPENDENCY-PROVENANCE.txt",
+    "vcruntime_notice": "licenses/VCRUNTIME-NOTICE.txt",
+    "required": [
+      "tools/python/LICENSE.txt",
+      "licenses/BUNDLED_TOOLS.txt",
+      "licenses/PYTHON-PSF.txt",
+      "licenses/capstone-LICENSE.TXT",
+      "licenses/lz4-LICENSE",
+      "licenses/zstandard-LICENSE",
+      "licenses/pillow-LICENSE",
+      "licenses/numpy-LICENSE",
+      "licenses/nxrecomp-GPL-3.0.txt",
+      "licenses/NXRECOMP-PROVENANCE.txt",
+      "licenses/DEPENDENCY-PROVENANCE.txt",
+      "licenses/VCRUNTIME-NOTICE.txt"
+    ]
+  },
+  "expected": {
+    "file_count": 1229,
+    "total_bytes": 91531418,
+    "manifest_sha256": "5dacc61e11bf40bcc78e7e64bc47432d65afc187770a3180a3c8c5bc37cb7179",
+    "tree_digest": "1ea7a10c668e63062e17b1ead856544f063acff70ba8d2e11e91b61e8216a576",
+    "licenses_digest": "16e08939c903bcb8023fceb000193d5f8318a300303eda6a51ab1c67e0065f41",
+    "archive_sha256": "3ded48f8664be1f0b018cd09aef31fce3c92799f1b323a4b2a4299b96b74e277",
+    "archive_size": 30901224
+  }
+}

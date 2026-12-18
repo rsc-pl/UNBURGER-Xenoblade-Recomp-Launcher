@@ -148,7 +148,7 @@ fn assert_paths_under(app: &App, root: &Path) {
     assert_eq!(app.native_layout.shared.root, root, "native layout root");
     assert_eq!(app.target.run_dir, root, "launch run dir");
     assert_eq!(app.target.exefs, root.join("exefs"), "ExeFS");
-    assert_eq!(app.target.romfs, root.join("game/romfs-301"), "RomFS mount");
+    assert_eq!(app.target.romfs, root.join("romfs"), "RomFS mount");
     assert_eq!(app.target.save_dir, root.join("save"), "saves");
     assert_eq!(
         app.target.shader_cache,

@@ -15,7 +15,7 @@ use launcher_core::backend::{GfxMode, LaunchRequest};
 use launcher_core::game::GameKind;
 use launcher_core::platform::dirs::{HostDirs, HostEnv, HostOverrides, KnownFolders};
 use launcher_core::platform::fs::{
-    validate_archive_entry, ArchiveEntryKind, PathReject, SystemHostFs,
+    validate_archive_entry, ArchiveEntryKind, HostFs, PathReject, SystemHostFs,
 };
 use launcher_core::platform::manifests::{
     discover_portable_package, PortablePackageState, WindowsInstallManifest, WindowsPackageManifest,
@@ -652,7 +652,7 @@ fn check_manifests() -> usize {
     // Package manifest.
     let package_bytes = fs::read(data_file("windows-package-manifest.example.json")).unwrap();
     let package = WindowsPackageManifest::parse(&package_bytes).unwrap();
-    assert_eq!(package.version, "0.4.0.3");
+    assert_eq!(package.version, "0.4.0.4");
     assert_eq!(package.platform, "windows-x86_64");
     assert_eq!(package.shader_harness.source_digest, harness.source_digest);
 
@@ -697,47 +697,103 @@ fn minimal_pe(machine: u16, subsystem: u16, dll_char: u16, dll: bool) -> Vec<u8>
     bytes
 }
 
+fn manifest_game_name(game: GameKind) -> &'static str {
+    match game {
+        GameKind::Xc2 => "xb2",
+        GameKind::Xc3 => "xb3",
+        GameKind::Xc1 => "xb1",
+        GameKind::Xcx => "xbx",
+    }
+}
+
+fn title_prefix(game: GameKind) -> &'static str {
+    match game {
+        GameKind::Xc2 => "xc2",
+        GameKind::Xc3 => "xc3",
+        GameKind::Xc1 => "xc1",
+        GameKind::Xcx => "xcx",
+    }
+}
+
 fn ready_windows_install(root: &Path) -> (NativeWindowsLayout, WindowsInstallManifest) {
-    let layout = NativeWindowsLayout::for_game(GameKind::Xc2, root);
+    ready_windows_install_for(root, GameKind::Xc2)
+}
+
+fn ready_windows_install_for(
+    root: &Path,
+    game: GameKind,
+) -> (NativeWindowsLayout, WindowsInstallManifest) {
+    let profile = game.profile();
+    let prefix = title_prefix(game);
+    let layout = NativeWindowsLayout::for_game(game, root);
     fs::create_dir_all(&layout.exefs).unwrap();
-    for module in [
-        "main", "sdk", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "rtld",
-    ] {
+    for module in profile.modules {
         fs::write(layout.exefs.join(module), format!("module-{module}")).unwrap();
+    }
+    fs::create_dir_all(&layout.romfs).unwrap();
+    match profile.romfs_archive {
+        Some(archive) => {
+            fs::write(layout.romfs.join(archive), b"archive").unwrap();
+        }
+        None => {
+            fs::create_dir_all(layout.romfs.join("map")).unwrap();
+            fs::write(layout.romfs.join("map").join("ma01a.wilay"), b"map").unwrap();
+        }
     }
     let sites = root.join("app").join("xc2").join("sites");
     fs::create_dir_all(&sites).unwrap();
-    fs::write(sites.join("sites-main.txt"), b"main-sites").unwrap();
+    for module in profile.modules {
+        fs::write(
+            sites.join(format!("sites-{module}.txt")),
+            format!("{module}-sites"),
+        )
+        .unwrap();
+    }
     fs::create_dir_all(root.join("app/tools/python/Lib/site-packages/nxrecomp")).unwrap();
     fs::write(
         root.join("app/tools/python/Lib/site-packages/nxrecomp/__init__.py"),
         b"# nxrecomp\n",
     )
     .unwrap();
-    let lift = launcher_core::setup::native_build::native_lift_in(root, &root.join("app")).unwrap();
+    let lift = launcher_core::setup::native_artifacts::lift_inputs_hash(
+        &root.join("app"),
+        &layout.exefs,
+        &sites,
+    );
+    let lift_root = root.join("build").join("lift");
+    for module in profile.modules {
+        let dir = lift_root.join(module);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("module_{module}.cpp")), b"// lifted\n").unwrap();
+    }
     fs::create_dir_all(&layout.build_dir).unwrap();
     fs::write(
         root.join("build").join("install-manifest.json"),
-        serde_json::json!({"version": 1, "lift": lift}).to_string(),
+        serde_json::json!({"version": 1, "lift": lift, "link": "3".repeat(64)}).to_string(),
     )
     .unwrap();
 
     let executable_bytes = minimal_pe(0x8664, 3, 0, false);
     fs::write(&layout.executable, &executable_bytes).unwrap();
     let dll_bytes = minimal_pe(0x8664, 2, 0, true);
-    fs::write(root.join("xc2_rt.dll"), &dll_bytes).unwrap();
-    fs::write(root.join("xc2_rt.lib"), b"import-library").unwrap();
+    fs::write(root.join(format!("{prefix}_rt.dll")), &dll_bytes).unwrap();
+    let lib_bytes = b"import-library";
     let map_bytes = b"sanitized map";
-    fs::write(root.join("xc2_rt.map"), map_bytes).unwrap();
+    fs::create_dir_all(root.join("runtime")).unwrap();
+    fs::write(root.join(format!("runtime/{prefix}_rt.lib")), lib_bytes).unwrap();
+    fs::write(root.join(format!("runtime/{prefix}_rt.map")), map_bytes).unwrap();
 
     let mut modules = BTreeMap::new();
-    for (module, hash) in &lift.modules {
-        modules.insert(module.clone(), hash.clone());
+    for module in profile.modules {
+        modules.insert(
+            (*module).to_string(),
+            lift.modules.get(*module).cloned().unwrap_or_default(),
+        );
     }
     let manifest = WindowsInstallManifest {
         version: 1,
         target: "native-windows".into(),
-        game: "xb2".into(),
+        game: manifest_game_name(game).into(),
         lift: launcher_core::platform::manifests::LiftSection {
             tool: lift.tool.clone(),
             modules,
@@ -756,7 +812,7 @@ fn ready_windows_install(root: &Path) -> (NativeWindowsLayout, WindowsInstallMan
         closure: "9".repeat(64),
         runtime: launcher_core::platform::manifests::RuntimeSection {
             dll: launcher_core::platform::manifests::RuntimeDll {
-                path: "xc2_rt.dll".into(),
+                path: format!("{prefix}_rt.dll"),
                 size: dll_bytes.len() as u64,
                 sha256: sha256_bytes(&dll_bytes),
                 machine: "0x8664".into(),
@@ -765,24 +821,24 @@ fn ready_windows_install(root: &Path) -> (NativeWindowsLayout, WindowsInstallMan
                 build_stamp: Some("test-stamp".into()),
             },
             import_lib: launcher_core::platform::manifests::RuntimeImportLib {
-                path: "xc2_rt.lib".into(),
-                sha256: sha256_bytes(b"import-library"),
+                path: format!("runtime/{prefix}_rt.lib"),
+                sha256: sha256_bytes(lib_bytes),
             },
             map: Some(launcher_core::platform::manifests::RuntimeMap {
-                path: "xc2_rt.map".into(),
+                path: format!("runtime/{prefix}_rt.map"),
                 sha256: sha256_bytes(map_bytes),
                 sanitized: true,
             }),
             abi_version: 3,
-            runtime_dlls: vec!["xc2_rt.dll".into()],
+            runtime_dlls: vec![format!("{prefix}_rt.dll")],
             exports: vec![
-                "xc2_rt_set_modules".into(),
-                "xc2_rt_main".into(),
-                "xc2_rt_build_stamp".into(),
+                format!("{prefix}_rt_set_modules"),
+                format!("{prefix}_rt_main"),
+                format!("{prefix}_rt_build_stamp"),
             ],
         },
         artifact: launcher_core::platform::manifests::ArtifactSection {
-            path: "xc2_boot.exe".into(),
+            path: format!("{}.exe", profile.executable),
             format: "PE32+".into(),
             machine: "0x8664".into(),
             subsystem: "console".into(),
@@ -791,8 +847,39 @@ fn ready_windows_install(root: &Path) -> (NativeWindowsLayout, WindowsInstallMan
             sha256: sha256_bytes(&executable_bytes),
         },
         lift_reused_from: Some("build/install-manifest.json".into()),
+        executable_link: None,
+        package: None,
     };
     (layout, manifest)
+}
+
+fn write_verified_harness(directory: &Path, executable_bytes: &[u8]) -> PathBuf {
+    fs::create_dir_all(directory).unwrap();
+    fs::write(directory.join("spirv_harness.exe"), executable_bytes).unwrap();
+    let manifest = HarnessManifestView {
+        schema: 1,
+        contract: 1,
+        version: HARNESS_VERSION.into(),
+        source_digest: "c".repeat(64),
+        sdk: None,
+        build_profile: None,
+        framework: Some("net10.0".into()),
+        runtime_identifier: "win-x64".into(),
+        ryubing_commit: None,
+        executable: "spirv_harness.exe".into(),
+        executable_sha256: sha256_bytes(executable_bytes),
+        files: vec![HarnessFileEntry {
+            path: "spirv_harness.exe".into(),
+            size: executable_bytes.len() as u64,
+            sha256: sha256_bytes(executable_bytes),
+        }],
+    };
+    fs::write(
+        directory.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    directory.join("spirv_harness.exe")
 }
 
 #[test]
@@ -843,11 +930,21 @@ fn native_windows_planner_validates_and_plans_without_proton_leakage() {
     assert_eq!(plan.args[5], "window");
     assert_eq!(plan.args[6], "--log");
     assert_eq!(plan.env["NXRT_FS_SAVE_DIR"], path_text(&layout.save));
-    assert_eq!(plan.env["NXRT_FS_ROMFS"], path_text(&root.join("romfs")));
+    // The native Windows plan serves `<install>/romfs`, the same content root Setup ingest,
+    // nxrt.ini and shader preparation use; the Proton `game/romfs-301` mount is not used.
+    assert_eq!(plan.env["NXRT_FS_ROMFS"], path_text(&layout.romfs));
+    assert_ne!(plan.env["NXRT_FS_ROMFS"], path_text(&layout.romfs_mount));
     assert_eq!(plan.env["NXRT_FS_MODS"], path_text(&root.join("mods")));
+    assert!(!plan.env.contains_key("NXRT_AOC_DIR"));
+    assert!(!plan.env.contains_key("NXRT_NVN_SHADER_HARNESS"));
+    // No POSIX loader variable reaches a Windows process, even when a shared launch.env or the
+    // caller's extra environment carries one.
+    assert!(!plan.env.contains_key("LD_LIBRARY_PATH"));
+    assert!(!plan.env.contains_key("LD_PRELOAD"));
     assert!(!plan.env.contains_key("WINEPREFIX"));
     assert!(!plan.env.contains_key("PROTONPATH"));
     assert!(!plan.env.contains_key("XC2_SHADER_HARNESS"));
+    assert!(plan.env_remove.iter().any(|key| key == "LD_LIBRARY_PATH"));
 
     let mut safe = request;
     safe.safe_mode = true;
@@ -859,6 +956,313 @@ fn native_windows_planner_validates_and_plans_without_proton_leakage() {
     let rejected = backend.capability(&target);
     assert!(!rejected.available);
     assert!(rejected.reason.unwrap().contains("PE"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn windows_plan_serves_install_romfs_for_every_title() {
+    let backend = NativeWindowsBackend::new();
+    for game in GameKind::ALL {
+        let root = temp_dir(&format!("title-{game}"));
+        let (layout, manifest) = ready_windows_install_for(&root, game);
+        persist_windows_install_manifest(&SystemHostFs, &root, &manifest).unwrap();
+        let target = layout.launch_target();
+        assert_eq!(target.romfs, layout.romfs, "{game}");
+        let capability = backend.capability(&target);
+        assert!(capability.available, "{game}: {:?}", capability.reason);
+        let plan = backend
+            .plan(
+                &target,
+                &LaunchRequest {
+                    session_stamp: Some(7),
+                    ..LaunchRequest::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("{game}: {error}"));
+        assert_eq!(
+            plan.env.get("NXRT_FS_ROMFS").map(String::as_str),
+            Some(path_text(&layout.romfs).as_str()),
+            "{game}"
+        );
+        assert_ne!(
+            plan.env.get("NXRT_FS_ROMFS").map(String::as_str),
+            Some(path_text(&layout.romfs_mount).as_str()),
+            "{game}"
+        );
+        assert_eq!(
+            plan.args[1],
+            path_text(&layout.exefs),
+            "{game}: original ExeFS is passed"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn windows_plan_rejects_missing_or_mismatched_content_before_launch() {
+    let backend = NativeWindowsBackend::new();
+    let request = LaunchRequest {
+        session_stamp: Some(11),
+        ..LaunchRequest::default()
+    };
+
+    // Missing RomFS folder.
+    let root = temp_dir("content-romfs-missing");
+    let (layout, manifest) = ready_windows_install(&root);
+    persist_windows_install_manifest(&SystemHostFs, &root, &manifest).unwrap();
+    fs::remove_dir_all(&layout.romfs).unwrap();
+    let capability = backend.capability(&layout.launch_target());
+    assert!(!capability.available);
+    let reason = capability.reason.unwrap();
+    assert!(reason.contains(&path_text(&layout.romfs)), "{reason}");
+    assert!(reason.contains("Setup ingest"), "{reason}");
+    let error = backend
+        .plan(&layout.launch_target(), &request)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains(&path_text(&layout.romfs)), "{error}");
+    let _ = fs::remove_dir_all(root);
+
+    // RomFS directory without the required profile archive.
+    let root = temp_dir("content-archive-missing");
+    let (layout, manifest) = ready_windows_install(&root);
+    persist_windows_install_manifest(&SystemHostFs, &root, &manifest).unwrap();
+    let archive = root.join("romfs/bf2.ard");
+    fs::remove_file(&archive).unwrap();
+    let reason = backend
+        .capability(&layout.launch_target())
+        .reason
+        .expect("missing archive must be unavailable");
+    assert!(reason.contains(&path_text(&archive)), "{reason}");
+    assert!(reason.contains("Setup ingest"), "{reason}");
+    let plan_error = backend
+        .plan(&layout.launch_target(), &request)
+        .unwrap_err()
+        .to_string();
+    assert!(plan_error.contains(&path_text(&archive)), "{plan_error}");
+    let _ = fs::remove_dir_all(root);
+
+    // XB1 has no archive; an empty RomFS folder is refused.
+    let root = temp_dir("content-xb1-empty");
+    let (layout, manifest) = ready_windows_install_for(&root, GameKind::Xc1);
+    persist_windows_install_manifest(&SystemHostFs, &root, &manifest).unwrap();
+    fs::remove_dir_all(&layout.romfs).unwrap();
+    fs::create_dir_all(&layout.romfs).unwrap();
+    let reason = backend
+        .capability(&layout.launch_target())
+        .reason
+        .expect("empty XB1 RomFS must be unavailable");
+    assert!(reason.contains(&path_text(&layout.romfs)), "{reason}");
+    assert!(reason.contains("empty"), "{reason}");
+    let _ = fs::remove_dir_all(root);
+
+    // Missing ExeFS module names the module and the ingest step.
+    let root = temp_dir("content-exefs-module");
+    let (layout, manifest) = ready_windows_install(&root);
+    persist_windows_install_manifest(&SystemHostFs, &root, &manifest).unwrap();
+    fs::remove_file(layout.exefs.join("sdk")).unwrap();
+    let reason = backend
+        .capability(&layout.launch_target())
+        .reason
+        .expect("missing ExeFS module must be unavailable");
+    assert!(reason.contains("sdk"), "{reason}");
+    assert!(reason.contains("Setup ingest"), "{reason}");
+    let plan_error = backend
+        .plan(&layout.launch_target(), &request)
+        .unwrap_err()
+        .to_string();
+    assert!(plan_error.contains("sdk"), "{plan_error}");
+    let _ = fs::remove_dir_all(root);
+
+    // An active staged patch whose module is missing is an error, never a fallback to vanilla.
+    let root = temp_dir("content-patch-active");
+    let (layout, manifest) = ready_windows_install(&root);
+    persist_windows_install_manifest(&SystemHostFs, &root, &manifest).unwrap();
+    let patched = root.join("build/exefs-patched");
+    fs::create_dir_all(&patched).unwrap();
+    for module in GameKind::Xc2.profile().modules {
+        if *module != "sdk" {
+            fs::write(patched.join(module), format!("patched-{module}")).unwrap();
+        }
+    }
+    fs::write(patched.join("m3_state.json"), br#"{"active":true}"#).unwrap();
+    let reason = backend
+        .capability(&layout.launch_target())
+        .reason
+        .expect("incomplete active staged ExeFS must be unavailable");
+    assert!(reason.contains("refusing to fall back"), "{reason}");
+    assert!(reason.contains("sdk"), "{reason}");
+    // Once the staged copy is complete and the lift/link records match it, the plan passes that
+    // same patched directory.
+    fs::write(patched.join("sdk"), b"patched-sdk").unwrap();
+    let app = root.join("app");
+    let sites = app.join("xc2/sites");
+    let patched_lift =
+        launcher_core::setup::native_artifacts::lift_inputs_hash(&app, &patched, &sites);
+    fs::write(
+        root.join("build/install-manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "lift": patched_lift,
+            "link": "3".repeat(64),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut relifted = manifest.clone();
+    let mut modules = BTreeMap::new();
+    for module in GameKind::Xc2.profile().modules {
+        modules.insert(
+            (*module).to_string(),
+            patched_lift
+                .modules
+                .get(*module)
+                .cloned()
+                .unwrap_or_default(),
+        );
+    }
+    relifted.lift = launcher_core::platform::manifests::LiftSection {
+        tool: patched_lift.tool.clone(),
+        modules,
+    };
+    persist_windows_install_manifest(&SystemHostFs, &root, &relifted).unwrap();
+    let capability = backend.capability(&layout.launch_target());
+    assert!(capability.available, "{:?}", capability.reason);
+    let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+    assert_eq!(plan.args[1], path_text(&patched));
+    let _ = fs::remove_dir_all(root);
+
+    // Manifest game and executable must agree.
+    let root = temp_dir("content-game-mismatch");
+    let (layout, manifest) = ready_windows_install(&root);
+    let mut wrong = manifest.clone();
+    wrong.artifact.path = "xc3_boot.exe".into();
+    persist_windows_install_manifest(&SystemHostFs, &root, &wrong).unwrap();
+    let reason = backend
+        .capability(&layout.launch_target())
+        .reason
+        .expect("manifest/executable mismatch must be unavailable");
+    assert!(reason.contains("do not match"), "{reason}");
+    assert!(reason.contains("xc3_boot.exe"), "{reason}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn windows_plan_resolves_title_aoc_and_excludes_the_ns2_pack() {
+    let backend = NativeWindowsBackend::new();
+    let request = LaunchRequest {
+        session_stamp: Some(13),
+        ..LaunchRequest::default()
+    };
+
+    // XB2: only the NS2 upgrade pack is present -> no DLC is exposed.
+    let root = temp_dir("aoc-xb2-ns2");
+    let (layout, manifest) = ready_windows_install(&root);
+    persist_windows_install_manifest(&SystemHostFs, &root, &manifest).unwrap();
+    let ns2 = root.join("nup_dump/dlc/0100E95004039062/romfs");
+    fs::create_dir_all(&ns2).unwrap();
+    fs::write(ns2.join("bf2.ard"), b"upgrade").unwrap();
+    assert_eq!(
+        launcher_core::platform::native_windows::windows_aoc_dir(&root, GameKind::Xc2),
+        None
+    );
+    let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+    assert!(!plan.env.contains_key("NXRT_AOC_DIR"));
+
+    // A raw DLC folder with a direct add-on is exposed; after linking it into game/dlc-301 the
+    // normalized view wins.
+    let addon = root.join("dlc/0100e95004038000/romfs");
+    fs::create_dir_all(&addon).unwrap();
+    fs::write(addon.join("bf2.ard"), b"dlc").unwrap();
+    let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+    assert_eq!(
+        plan.env.get("NXRT_AOC_DIR").map(String::as_str),
+        Some(path_text(&root.join("dlc")).as_str())
+    );
+    let normalized = root.join("game/dlc-301/0100e95004038000/romfs");
+    fs::create_dir_all(normalized.parent().unwrap()).unwrap();
+    SystemHostFs.link_dir(&addon, &normalized).unwrap();
+    assert_eq!(
+        launcher_core::platform::native_windows::windows_aoc_dir(&root, GameKind::Xc2),
+        Some(root.join("game/dlc-301"))
+    );
+    let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+    assert_eq!(
+        plan.env.get("NXRT_AOC_DIR").map(String::as_str),
+        Some(path_text(&root.join("game/dlc-301")).as_str())
+    );
+    let _ = fs::remove_dir_all(root);
+
+    // XB3, XB1 DE and XBX use the same title helpers as Native Linux.
+    for (game, game_dir) in [
+        (GameKind::Xc3, "xc3"),
+        (GameKind::Xc1, "xc1"),
+        (GameKind::Xcx, "xcx"),
+    ] {
+        let root = temp_dir(&format!("aoc-{game_dir}"));
+        let (layout, manifest) = ready_windows_install_for(&root, game);
+        persist_windows_install_manifest(&SystemHostFs, &root, &manifest).unwrap();
+        let dlc = root.join("nup_dump/dlc");
+        fs::create_dir_all(dlc.join("0100000000000001/romfs")).unwrap();
+        assert_eq!(
+            launcher_core::platform::native_windows::windows_aoc_dir(&root, game),
+            Some(dlc.clone()),
+            "{game}"
+        );
+        let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+        assert_eq!(
+            plan.env.get("NXRT_AOC_DIR").map(String::as_str),
+            Some(path_text(&dlc).as_str()),
+            "{game}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn windows_plan_uses_only_a_verified_shader_harness() {
+    let backend = NativeWindowsBackend::new();
+    let root = temp_dir("play-harness");
+    let (layout, manifest) = ready_windows_install(&root);
+    persist_windows_install_manifest(&SystemHostFs, &root, &manifest).unwrap();
+    let request = LaunchRequest {
+        session_stamp: Some(17),
+        ..LaunchRequest::default()
+    };
+    let harness_dir = root.join("work/native-windows/harness");
+    let exe_bytes = minimal_pe(0x8664, 3, 0, false);
+    let exe = write_verified_harness(&harness_dir, &exe_bytes);
+    let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+    assert_eq!(
+        plan.env.get("NXRT_NVN_SHADER_HARNESS").map(String::as_str),
+        Some(path_text(&exe).as_str())
+    );
+
+    // A tampered executable (wrong hash) is ignored.
+    fs::write(&exe, b"MZtampered").unwrap();
+    let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+    assert!(!plan.env.contains_key("NXRT_NVN_SHADER_HARNESS"));
+
+    // A missing file is ignored.
+    let _ = fs::remove_file(&exe);
+    let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+    assert!(!plan.env.contains_key("NXRT_NVN_SHADER_HARNESS"));
+
+    // A manifest-consistent ELF is still not a Windows harness.
+    let elf = b"\x7fELF\x02\x01\x01\x00rest";
+    write_verified_harness(&harness_dir, elf);
+    let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+    assert!(!plan.env.contains_key("NXRT_NVN_SHADER_HARNESS"));
+
+    // The launcher bundle beside the launcher directory is a verified fallback.
+    fs::remove_dir_all(&harness_dir).unwrap();
+    let bundle_dir = root.join("share/shader-harness");
+    let bundle_exe = write_verified_harness(&bundle_dir, &exe_bytes);
+    let plan = backend.plan(&layout.launch_target(), &request).unwrap();
+    assert_eq!(
+        plan.env.get("NXRT_NVN_SHADER_HARNESS").map(String::as_str),
+        Some(path_text(&bundle_exe).as_str())
+    );
     let _ = fs::remove_dir_all(root);
 }
 

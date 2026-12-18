@@ -347,6 +347,16 @@ impl ExecutionBackend for NativeLinuxBackend {
                 target.run_dir.join("mods").to_string_lossy().into_owned(),
             );
         }
+        // The runtime resolves `tools/pbr` for the optional workbench from `APPDIR`, the installed
+        // share tree, a source checkout or `XC2_RUNTIME_NATIVE_DIR`. Pass the resolved source root
+        // so an AppImage mount or source-tree build always finds the bundled scripts. `launch.env`
+        // and explicit overrides below still win.
+        if let Some(root) = crate::setup::native_build::resolve_runtime_native_root() {
+            env.insert(
+                "XC2_RUNTIME_NATIVE_DIR".into(),
+                root.to_string_lossy().into_owned(),
+            );
+        }
         // Keep the measured retail switch set even on a fresh install whose `launch.env` has not
         // been written yet. A later `launch.env`/override entry still replaces the default.
         for (key, value) in NATIVE_BASE_ENV {
@@ -660,6 +670,70 @@ mod tests {
             root.join("work").join("native").join("mods")
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    struct EnvRestore {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        fn set(key: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn plan_exports_the_resolved_runtime_native_source_root() {
+        let source = temp("runtime-source");
+        let runtime_native = source.join("runtime-native");
+        let script = runtime_native
+            .join("targets")
+            .join("xc2ns2")
+            .join("native")
+            .join("build_native_boot.sh");
+        fs::create_dir_all(script.parent().unwrap()).unwrap();
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        let pbr = runtime_native.join("tools").join("pbr");
+        fs::create_dir_all(&pbr).unwrap();
+        fs::write(pbr.join("workbench_server.py"), b"print('ok')\n").unwrap();
+
+        let root = temp("runtime-source-plan");
+        let t = elf(&root);
+        let _restore = EnvRestore::set("XC2_NATIVE_BUILD_SCRIPT", &script);
+        let backend = NativeLinuxBackend::new();
+        let plan = backend.plan(&t, &request()).unwrap();
+        let expected = runtime_native.to_string_lossy().into_owned();
+        assert_eq!(
+            plan.env.get("XC2_RUNTIME_NATIVE_DIR").map(String::as_str),
+            Some(expected.as_str())
+        );
+        assert!(pbr.join("workbench_server.py").is_file());
+
+        // launch.env remains the explicit override.
+        fs::write(
+            t.launch_env.as_ref().unwrap(),
+            "XC2_RUNTIME_NATIVE_DIR=/custom/runtime-native\n",
+        )
+        .unwrap();
+        let plan = backend.plan(&t, &request()).unwrap();
+        assert_eq!(
+            plan.env.get("XC2_RUNTIME_NATIVE_DIR").map(String::as_str),
+            Some("/custom/runtime-native")
+        );
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(source);
     }
 
     #[test]

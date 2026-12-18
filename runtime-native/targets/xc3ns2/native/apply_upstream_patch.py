@@ -3,10 +3,11 @@
 """Apply a maintained unified-diff patch to a copy of the immutable upstream source.
 
 The upstream source is a byte-identical reference and is never edited. Production builds
-compile a generated copy: this script reads the upstream file, applies the patch in
-targets/<id>/native/patches/ exactly (no fuzz, no offset guessing), and writes the result. A
-snapshot that no longer matches the patch is a hard error, so an upstream update cannot silently
-lose the runtime UI-language correction.
+compile a generated copy: this script reads the upstream file, applies the maintained patch in
+targets/<id>/native/patches/, and writes the result. Every old hunk line must match at its
+declared line; there is no fuzz or offset search. A source with CRLF line endings is rejected,
+and a mismatched hunk stops the script before the generated source is written. The script reports
+the source, patch and output SHA-256 hashes.
 
 Only the standard library is used, so the same deterministic step runs on Linux, Windows and in
 the CMake test build. Writes exactly one file: --output.

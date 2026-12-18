@@ -87,7 +87,7 @@ fn the_native_dispatch_names_the_xcx_executable() {
 }
 
 #[test]
-fn the_unburger_view_records_the_audited_switch2_release() {
+fn the_unburger_view_records_the_reference_switch2_release() {
     let facts = unburger_game_view(GameKind::Xcx);
     assert_eq!(
         facts.repo_url,

@@ -14,8 +14,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 NXTEST_GROUP(log_config)
@@ -492,6 +494,88 @@ NXTEST(config_load_file_roundtrip_and_missing) {
     std::remove(p.c_str());
     CHECK(!config_load_file(p.c_str()));  // missing file: false, and the config is left empty
     CHECK(config_get_int("file", "val", 0) == 0);
+    config_clear();
+}
+
+// A write that cannot replace the ini leaves the file and the loaded config unchanged; once the
+// path is writable again every key is written, and a reload reads them back.
+NXTEST(config_write_keys_all_or_nothing) {
+    const std::string p = temp_path("cfgw");
+    REQUIRE(!p.empty());
+    clear_env();
+    const std::string original = "; mine\n[pbr]\ngrass_distance = 1.00\n";
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    REQUIRE(f != nullptr);
+    std::fputs(original.c_str(), f);
+    std::fclose(f);
+    REQUIRE(config_load_file(p.c_str()));
+    const std::vector<std::pair<std::string, std::string>> kv = {
+        {"grass_distance", "2.00"}, {"shadow_distance", "1.50"}, {"shadow_quality", "3.00"}};
+
+    const std::string tmp = p + ".tmp";
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+#ifdef _WIN32
+    HANDLE lock = CreateFileA(p.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    REQUIRE(lock != INVALID_HANDLE_VALUE);
+#else
+    // The win_compat handles are advisory, so obstruct the temp path instead of holding a Windows share lock.
+    ec.clear();
+    std::filesystem::create_directory(tmp, ec);
+    REQUIRE(!ec);
+#endif
+    std::string err;
+    CHECK(!config_write_keys("pbr", kv, &err));
+    CHECK(!err.empty());
+#ifdef _WIN32
+    CloseHandle(lock);
+#else
+    ec.clear();
+    std::filesystem::remove(tmp, ec);
+    REQUIRE(!ec);
+#endif
+    CHECK(read_file(p) == original);
+    CHECK(config_get_double("pbr", "grass_distance", 0) == 1.0);
+    CHECK(config_get_double("pbr", "shadow_quality", 0) == 0.0);
+
+    err.clear();
+    CHECK(config_write_keys("pbr", kv, &err));
+    CHECK(err.empty());
+    CHECK(read_file(p).rfind("; mine", 0) == 0);
+    config_clear();
+    CHECK(config_load_file(p.c_str()));
+    CHECK(config_get_double("pbr", "grass_distance", 0) == 2.0);
+    CHECK(config_get_double("pbr", "shadow_distance", 0) == 1.5);
+    CHECK(config_get_double("pbr", "shadow_quality", 0) == 3.0);
+    std::remove(p.c_str());
+    std::remove(tmp.c_str());
+    config_clear();
+}
+
+// Values that parse_line would cut are quoted, and every key of one section lands in the same write.
+NXTEST(config_write_keys_quotes_and_merges) {
+    const std::string p = temp_path("cfgq");
+    REQUIRE(!p.empty());
+    clear_env();
+    std::FILE* f = std::fopen(p.c_str(), "wb");
+    REQUIRE(f != nullptr);
+    std::fputs("[s]\nkeep = yes\n", f);
+    std::fclose(f);
+    REQUIRE(config_load_file(p.c_str()));
+    const std::vector<std::pair<std::string, std::string>> kv = {
+        {"note", "left ; right"}, {"hash", "x # y"}, {"spaced", " keep "}, {"plain", "value"}};
+    std::string err;
+    CHECK(config_write_keys("s", kv, &err));
+    CHECK(err.empty());
+    config_clear();
+    CHECK(config_load_file(p.c_str()));
+    CHECK(config_get_str("s", "keep", "") == "yes");
+    CHECK(config_get_str("s", "note", "") == "left ; right");
+    CHECK(config_get_str("s", "hash", "") == "x # y");
+    CHECK(config_get_str("s", "spaced", "") == " keep ");
+    CHECK(config_get_str("s", "plain", "") == "value");
+    std::remove(p.c_str());
+    std::remove((p + ".tmp").c_str());
     config_clear();
 }
 

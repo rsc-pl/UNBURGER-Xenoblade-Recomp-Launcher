@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Safe staging: `.tar.gz` extraction, path/symlink validation, permissions and disk space.
+//! Safe staging: `.tar.gz` extraction, path and link validation, permissions and disk space.
 //!
-//! The extractor intentionally supports only the subset a GE-Proton archive needs: regular files,
-//! directories, GNU long names and PAX `path` records. Symlinks, hard links and device/FIFO
-//! entries are rejected instead of being "validated": a Proton runner has no need for them, and
-//! refusing them removes a whole class of escape bugs.
+//! The extractor supports regular files, directories, GNU long names, PAX path/link records and
+//! validated internal links. Absolute or escaping paths, unsupported entry types and unsafe links
+//! are rejected. Before installation, the extracted tree is checked for dangling or out-of-root
+//! symlink targets.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -680,12 +680,12 @@ fn is_payload(path: &Path) -> bool {
     path.join("proton").is_file() && path.join("version").is_file()
 }
 
-/// Verify every link in the extracted tree stays inside `root`.
+/// Validate the extracted tree before activating a runner. Each symlink must be relative and
+/// resolve to an existing target inside the canonical extraction root.
 ///
-/// Extraction already refuses escapes as it goes; this walk is the independent post-check the
-/// task requires. Each symlink is read with `symlink_metadata`, its target must be relative, and
-/// the canonicalized target must still be under the canonicalized root. A dangling or chained-out
-/// link is rejected instead of being followed later by `proton`/`mark_executable`.
+/// Extraction already refuses escapes as it goes; this walk is the independent post-check. A
+/// dangling or chained-out link is rejected instead of being followed later by
+/// `proton`/`mark_executable`.
 fn validate_tree_links(root: &Path) -> Result<(), ArchiveError> {
     let canonical_root = fs::canonicalize(root).map_err(io_error(format!(
         "could not canonicalize {}",

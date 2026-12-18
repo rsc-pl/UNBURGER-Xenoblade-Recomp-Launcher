@@ -69,11 +69,13 @@ impl CommandOpener {
 impl Opener for CommandOpener {
     fn open(&self, path: &Path) -> Result<(), String> {
         use std::process::{Command, Stdio};
-        let child = Command::new(&self.program)
+        let mut command = Command::new(&self.program);
+        command
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        let child = crate::platform::process::quiet_command(&mut command)
             .spawn()
             .map_err(|error| {
                 format!(

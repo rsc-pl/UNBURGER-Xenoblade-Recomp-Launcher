@@ -121,8 +121,8 @@ void profile_reload();                   // tests: re-read the config
 const char* language_code(Language l);   // "en-US", "ja", ... (the 8-byte LanguageCode string)
 uint64_t language_code_u64(Language l);  // the same string as the little-endian u64 the settings services return
 // The host's display language as the closest Switch language (Linux: LC_ALL / LC_MESSAGES / LANG; Windows: the UI language).
-// This is the operating system's language, not the title's [system] language slot: the runtime's own interface language
-// falls back to it only when the player has not picked one (nxrt::ui::language(), independent of profile().language).
+// This is the operating system's language, not the title's [system] language slot. nxrt::ui::language() does not use it;
+// the runtime interface language defaults to American English when controls.ini [fps] menu_lang is absent or unrecognized.
 Language host_language();
 
 // The host folder game data is served from ([fs] romfs, default "game/romfs" relative to the working directory, resolved at first

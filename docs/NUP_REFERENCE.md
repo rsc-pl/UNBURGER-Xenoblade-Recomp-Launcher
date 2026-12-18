@@ -1,83 +1,96 @@
 # NUP reference: add-on titles and zstd frames
 
-This document describes the `.nup` container that the launcher accepts and the extractor in
-`launcher/crates/launcher-core/src/setup/dump.rs`. The launcher parses the container itself; it
-does not ship or execute the Python tool that was used as the format reference.
+This document describes the `.nup` container that the launcher accepts and the Rust reader and
+extractor in `launcher/crates/launcher-core/src/setup/dump.rs`. The launcher parses the container
+itself; it does not ship or execute the Python tool that was used as the format reference.
 
 ## Container layout (NUP v1)
 
-Little-endian throughout.
+Little-endian throughout. The header is `0x80` bytes; the table of contents starts at the declared
+offset and every TOC offset below is measured from that offset.
+
+### Header
 
 | Offset | Field | Notes |
 |---|---|---|
 | `0x00` | magic `NUP\x01` | 4 bytes |
-| `0x80` | TOC header, magic `TOC\x01` | 4 bytes |
-| `0x84` | `title_count` (`u32`) | |
-| `0x88` | `dir_count` (`u64`) | |
-| `0x90` | `file_count` (`u64`) | |
-| `0x98` | `strings_offset` (`u64`) | relative to `0x80` |
-| `0xA0` | `strings_size` (`u64`) | |
+| `0x08` | `toc_offset` (`u64`) | file offset of the table of contents |
+| `0x10` | `toc_size` (`u64`) | must fit in the file; rejected above 1 GiB |
+| `0x40` | `file_size` (`u64`) | must equal the actual file length |
+| `0x4C` | `feature_bits` (`u32`) | must be zero; any other value is rejected |
+| `0x50` | UUID | 16 bytes |
 
-Metadata lives in `0x80 + strings_offset + strings_size` bytes and is indexed as follows.
+### Table of contents
 
-| Table | Start | Stride | Entry |
-|---|---:|---:|---|
-| Titles | `0xB0` | `0x40` | `id:u64, root:u32, exefs:u32, romfs:u32, version:u32` |
-| Directories | `0xB0 + 0x40*title_count` | 24 | `name_off:u32, name_len:u32, first_child:u32, child_count:u32` |
-| Files | after directories | 80 | `name_off:u32, name_len:u32, size:u64, offset:u64, stored:u64`; codec byte at `+64` |
-| Child indices | after files | 4 each | `u32`; `< dir_count` is a directory, otherwise `index - dir_count` is a file |
-| Strings | `0x80 + strings_offset` | none | UTF-8 names |
+| Offset from TOC | Field | Notes |
+|---|---|---|
+| `0x00` | magic `TOC\x01` | 4 bytes |
+| `0x04` | `package_count` (`u32`) | number of package records |
+| `0x08` | `dir_count` (`u64`) | number of directory records |
+| `0x10` | `file_count` (`u64`) | number of file records |
+| `0x18` | `pool_offset` (`u64`) | start of the string pool, TOC-relative |
+| `0x20` | `pool_size` (`u64`) | string pool length |
+| `0x30` | package records | `package_count` records, stride `0x40` |
+| after packages | directory records | `dir_count` records, stride `0x18` |
+| after directories | file records | `file_count` records, stride `0x50` |
+| after files | child indices | `u32` each, until `pool_offset` |
+| `pool_offset` | string pool | UTF-8 names |
 
-`0xFFFFFFFF` in `exefs` or `romfs` means the title has no such section. `root` is not used by the
-walk; it starts at the title's `exefs` or `romfs` directory index. Names are joined with `/`.
-Extraction rejects `..`, absolute paths and empty components.
+A package record holds `title_id` (`u64`, `+0x00`), `root_dir` (`u32`, `+0x08`), `exefs_dir`
+(`u32`, `+0x0C`), `romfs_dir` (`u32`, `+0x10`), `version` (`u32`, `+0x14`) and `kind` (`u8`,
+`+0x18`: `0` base, `1` update, `2` add-on). A directory record holds `name_off` (`u32`),
+`name_len` (`u32`), `first_child` (`u32`) and `child_count` (`u32`). A file record holds
+`name_off` (`u32`), `name_len` (`u32`), `size` (`u64`, uncompressed), `extent_offset` (`u64`),
+`extent_size` (`u64`) and `codec` (`u8` at `+0x40`). Names are decoded with
+`String::from_utf8_lossy`; `safe_name` rejects an empty name, `.`, `..`, `/`, `\`, `:` and NUL.
+`0xFFFFFFFF` in `exefs_dir` or `romfs_dir` means the package has no such section. A directory's
+`first_child` and `child_count` index the child array: an index below `dir_count` names a
+directory, otherwise `index - dir_count` names a file. Names are joined with `/`; the directory
+walk is capped at depth 64.
 
-## Compression and zstd frames
+## Compression and completion
 
-A file is compressed when its codec byte is `1`, or when its stored bytes begin with the zstd magic
-`28 B5 2F FD` and the frame's declared content size equals the file's uncompressed `size`. For a
-name ending in `.zs`, rule 2 applies only when the decompressed first four bytes are themselves
-zstd magic, so the game's own `.zs` container is not treated as another layer.
+Each nonempty file is read from its declared extent (`extent_offset`, `extent_size`), after the
+extent is checked to lie inside the archive. Codec `0` is copied unchanged and codec `1` is
+decoded with the bundled zstd decoder. Any other codec value, a read or decoding error, or a
+mismatch between decoded and declared size fails the extraction.
 
-Frame content-size parsing:
+The extractor writes into a sibling staging directory and records a `.nup_done` marker containing
+the archive UUID, declared file size, whether an add-on package is present and the layout tag. A
+finished extraction with a matching marker reuses the existing tree. After the marker is written,
+the staged tree is published in place: the previous tree is moved aside first and restored if
+publication fails. The marker is an identity hint, not a cryptographic authentication and not a
+pre-write bound on decoded output.
 
-- `FHD = head[4]`; single-segment flag `(FHD >> 5) & 1`; dictionary-id flag `FHD & 3`;
-  content-size flag `FHD >> 6`.
-- content-size field starts at `5 + (single ? 0 : 1) + (0, 1, 2, 4)[dict_id_flag]`.
-- field width is `(single ? 1 : 0, 2, 4, 8)[content_size_flag]`.
-- a 2-byte content size is biased by `+256`.
+`read_file_prefix(file, node, want)` is a separate identification reader. It reads at most the
+requested prefix, decompresses codec-1 files or a stored zstd frame (`28 B5 2F FD` magic) with a
+bounded read, and does not extract files.
 
-Decompression contract:
+## Layout selection
 
-- The Rust engine uses its bundled zstd decoder. It does not require a system `zstd` binary.
-- Bound the compressed read: use `stored` bytes when the codec byte is `1` **and** `stored != 0`;
-  otherwise the bound is `size + 64 KiB`. Never read into the next file's bytes.
-- Stop at exactly the declared uncompressed `size`, truncate trailing bytes, and fail on a short
-  result. A zstd error after the expected size has been produced is tolerated.
-- Write to `<name>.part`, then rename atomically. An existing file of the same final size is
-  skipped.
+`extract_nup_for_game` selects the layout from the selected game profile and passes the profile's
+recorded title ids:
 
-## Base title, data title and add-ons
+1. `BaseDir` (Xenoblade 2): packages are written by `kind`: base to `base/`, update to
+   `updates/<version>/` and add-on to `dlc/<title-id>/`.
+2. `Switch2Dlc` (Xenoblade 3): the highest-version package with an ExeFS becomes `exefs/`; the
+   largest RomFS-only package is the game RomFS and goes to `dlc/<title-id>/romfs` with a `romfs`
+   link to it (relative symlink on Unix, absolute junction on Windows, copy fallback); remaining
+   add-ons go to `dlc/<title-id>/romfs`.
+3. `Switch2ProgramZero` (Xenoblade 1 Definitive Edition): the package whose title id matches the
+   profile's program title id supplies `exefs/`; the package whose title id matches the recorded
+   program-zero title id supplies `romfs/`; remaining add-ons go to `dlc/<title-id>/romfs`. The
+   program title's own RomFS placeholder is ignored.
+4. `Switch2Program` (Xenoblade X Definitive Edition): the profile's Switch 2 program title
+   supplies the whole `exefs/`; every ExeFS-bearing title with RomFS is extracted over `romfs/`
+   in ascending version order so update files replace base files; add-ons go to
+   `dlc/<title-id>/romfs`.
 
-Selection is structural and comes from the title table, never from a hard-coded title id:
-
-1. `games` are the titles with `exefs != 0xFFFFFFFF`; if none, all titles.
-2. The base title is `--title N` when given, otherwise the game with the highest `version`. The
-   launcher's Switch 2 program layout instead selects the profile's recorded program title id, so
-   a Switch 1 base title with a higher version cannot displace the Switch 2 executable set.
-3. `addons` are the other titles with `exefs == 0xFFFFFFFF` and `romfs != 0xFFFFFFFF`.
-4. If `--title` was given, the base title has its own RomFS, or `--only exefs` was requested, the
-   add-ons are extracted only with `--dlc`.
-5. For the Switch 2 Edition shape (base ExeFS and no RomFS), the largest add-on by total
-   uncompressed size becomes the game RomFS. With `--dlc` it is extracted to
-   `<out>/dlc/<id>/romfs` and `<out>/romfs` is a relative symlink, with a copy fallback when the
-   filesystem refuses symlinks. Remaining add-ons go to `<out>/dlc/<id>/romfs` when `--dlc` is
-   set.
-6. Without `--dlc`, the largest data title is extracted directly to `<out>/romfs` and the other
-   add-ons are not extracted.
-
-The XC3 title id and the XC2 add-on ids are read from the title table. They are not constants in
-the launcher.
+`extract_nup_with_layout` takes a layout directly without a profile; `extract_nup` uses `BaseDir`.
+The extractor has no `--title`, `--only` or `--dlc` options; layout and title selection come from
+the profile and the package records. A package without a usable base, program title or RomFS is
+refused rather than guessed. The program title ids are profile facts recorded in the launcher;
+add-on titles are selected from the package table by kind, size or version rules above.
 
 ## Rust integration contract
 
@@ -86,15 +99,14 @@ the launcher.
   profile. The GUI calls it before extraction, so a wrong-game package is not unpacked.
 - `extract_nup_with_layout(path, out, layout, cancelled, progress)` is the explicit layout entry
   point: `BaseDir` for Xenoblade 2, `Switch2Dlc` for Xenoblade 3, `Switch2ProgramZero` for
-  Xenoblade 1 Definitive Edition and `Switch2Program` for Xenoblade X Definitive
-  Edition.
+  Xenoblade 1 Definitive Edition and `Switch2Program` for Xenoblade X Definitive Edition.
 - The Xenoblade 1 Definitive Edition shape extracts the program title's ExeFS to `exefs/` and the
   program index 0 title's RomFS to `romfs/`. The Switch 2 program's own RomFS is a five-byte
   placeholder and is never used as game data. Remaining add-ons go to `dlc/<id>/romfs`. The
   completeness check is a non-empty `romfs/` root, because no XB1 RomFS archive file name is
   verified.
-- The Xenoblade X Definitive Edition shape extracts only the title recorded as the
-  Switch 2 program into `exefs/`. The Switch 1 base title also carries an ExeFS, so the program is
+- The Xenoblade X Definitive Edition shape extracts only the title recorded as the Switch 2
+  program into `exefs/`. The Switch 1 base title also carries an ExeFS, so the program is
   selected by title id, never by version alone and never by merging the two module sets. Every
   ExeFS-bearing title with a RomFS is extracted over `romfs/` in ascending version order, so the
   update's files replace the base's files while base-only files remain. Add-ons go to

@@ -154,7 +154,22 @@ bool should_save_pipeline_cache(const std::string& mode, uint32_t vendor_id);
 // Pipeline cache on disk ([nvn] pipeline_cache): written by a background thread while new pipelines appear and at shutdown.
 bool pipeline_cache_dirty();
 void pipeline_cache_save();
+bool pipeline_cache_save_periodic();   // non-blocking save for the background saver; false when pipeline creation held the cache
 void pipeline_cache_flush();
+
+// Test helper: holds one pipeline cache lock for the guard's lifetime.
+class PipelineCacheTestLock {
+public:
+    enum class Cache { Persisted, Library };
+    PipelineCacheTestLock(Cache cache, bool exclusive);
+    ~PipelineCacheTestLock();
+    PipelineCacheTestLock(const PipelineCacheTestLock&) = delete;
+    PipelineCacheTestLock& operator=(const PipelineCacheTestLock&) = delete;
+    bool held() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 // ---- prewarm (nvn_prewarm.cpp) ----------------------------------------------------------------------------------------------
 // Every pipeline that had to be created at a draw is recorded in a key file ([nvn] pipeline_keys). The next run compiles the recorded

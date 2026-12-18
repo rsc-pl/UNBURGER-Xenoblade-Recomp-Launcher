@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Live XB3 UNBURGER provider run against the pinned v0.5.0 archive.
+//! Live XB3 UNBURGER provider run against the v0.5.0 reference archive.
 //!
-//! `#[ignore]`d because it reads the multi-megabyte official archive and the real ExeFS from an
-//! install tree. It never opens a socket, never touches a game directory, and writes only
-//! inside the install root named by `XB3_LIVE_INSTALL`.
+//! `#[ignore]`d because it reads the multi-megabyte official archive and a copy of the input
+//! ExeFS from a disposable test install. The provider installs the mod and writes configuration
+//! and patched ExeFS under the supplied test root. Do not point this test at a normal game
+//! installation. It never opens a socket and writes only under the install root named by
+//! `XB3_LIVE_INSTALL`.
 //!
 //! Required environment:
-//!   XB3_LIVE_INSTALL  install root with `exefs/main` (the read-only XB3 nup_dump ExeFS copy)
+//!   XB3_LIVE_INSTALL  disposable test install root containing `exefs/main` (a copy of the input
+//!                     ExeFS; the test writes under this root)
 //!   XB3_LIVE_ZIP      `Xenoblade-3-Unburger-Switch2-0.5.0.zip`
 //!   XB3_LIVE_PAYLOAD  launcher payload root that carries `tools/mods/exefs_patch.py`
 //! Optional: XB3_LIVE_PYTHON (default `python3`).

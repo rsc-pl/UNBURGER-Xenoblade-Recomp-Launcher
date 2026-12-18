@@ -23,6 +23,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -145,13 +146,38 @@ def import_root(package: Path) -> Path:
         raise SystemExit("lift: could not locate the install root above %s" % package)
     root = install / "work" / "xc3-lift-import"
     root.mkdir(parents=True, exist_ok=True)
-    for name, target in (("nxrecomp", package), ("games", package.parent / "games")):
+    sources = {
+        "nxrecomp": str(package.resolve()),
+        "games": str((package.parent / "games").resolve()),
+    }
+    marker = root / ".sources.json"
+    try:
+        reusable = json.loads(marker.read_text(encoding="utf-8")) == sources
+    except (OSError, ValueError):
+        reusable = False
+    for name, target in (
+        ("nxrecomp", package.resolve()),
+        ("games", (package.parent / "games").resolve()),
+    ):
         link = root / name
-        if link.is_symlink() or link.exists():
-            if link.resolve() == target.resolve():
+        if link.is_symlink():
+            if link.resolve() == target:
                 continue
             link.unlink()
-        link.symlink_to(target.resolve(), target_is_directory=True)
+        elif link.exists():
+            if reusable:
+                continue
+            if link.is_dir():
+                shutil.rmtree(link)
+            else:
+                link.unlink()
+        try:
+            link.symlink_to(target, target_is_directory=True)
+        except OSError:
+            # A Windows process without the symlink privilege cannot create a directory link.
+            # A copy exposes the same import shape and the payload is hash-verified first.
+            shutil.copytree(target, link)
+    marker.write_text(json.dumps(sources, indent=2) + "\n", encoding="utf-8")
     return root
 
 

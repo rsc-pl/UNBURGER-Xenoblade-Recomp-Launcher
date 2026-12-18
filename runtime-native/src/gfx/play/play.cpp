@@ -41,10 +41,12 @@
 #include "nxrt/cheats.h"
 #include "nxrt/ftrace.h"
 #include "nxrt/game.h"
+#include "extras/pbr_overlay.h"
 #include "play_display.h"
 #include "nxrt/kernel.h"
 #include "nxrt/svc.h"
 #include "nxrt/config.h"
+#include "nxrt/display_plan.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/gauge.h"
 #include "nxrt/jc2_mouse.h"
@@ -451,14 +453,14 @@ bool resolve_target_output_dims(const std::string& out_res, int* out_w, int* out
 // The F1 render quality: the upscaler's input as a share of the output height (table in nxrt/render_quality.h).
 }  // namespace
 
-// The output height the quality is a share of: [am] resolution (the console mode the game renders for, the window's size), else 1080.
+// The output height the quality is a share of: [am] resolution's height, else the docked console height 1080.
+// An empty or unparsable [am] resolution is the title's default display resolution, not the window size; the
+// NVN quality state and the XB3 scene pin use the same 1080 fallback.
 int render_output_height() {
     const std::string am = config_get_str("am", "resolution", "");
     const size_t x = am.find_first_of("xX");
     const int h = x == std::string::npos ? 0 : std::atoi(am.c_str() + x + 1);
     if (h >= 720 && h <= 4320) return h;
-    int ow = 0, oh = 0;
-    if (resolve_target_output_dims("", &ow, &oh)) return oh;
     return 1080;
 }
 
@@ -498,17 +500,15 @@ void resolve_preview_output_size(const std::string& out_res, const std::string& 
         ow = oh * 16 / 9;
     }
     const double asp = static_cast<double>(ow) / static_cast<double>(oh);
-    const bool is_non_16_9 = (asp > 1.85 || asp < 1.72);
+    const bool is_non_16_9 = nxrt::display_plan::non_16_9_aspect(ow, oh);
     if (is_non_16_9 && ultrawide != "off") {
-        double tw = static_cast<double>(ow);
-        double th = static_cast<double>(oh);
-        if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
-        if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
-        ow = std::clamp<int>((static_cast<int>(std::llround(tw)) + 8) & ~15, 640, 3840);
-        oh = std::clamp<int>((static_cast<int>(std::llround(th)) + 4) & ~7, 360, 2160);
+        const nxrt::display_plan::Size base = nxrt::display_plan::ultrawide_base_size(ow, oh);
+        ow = base.width;
+        oh = base.height;
     } else {
         int h16 = oh;
-        if (asp < 1.72) h16 = static_cast<int>(std::llround(static_cast<double>(ow) * 9.0 / 16.0));
+        if (asp < nxrt::display_plan::kAspectTallThreshold)
+            h16 = static_cast<int>(std::llround(static_cast<double>(ow) * 9.0 / 16.0));
         h16 = std::clamp(h16, 720, 2160);
         ow = h16 * 16 / 9;
         oh = h16;
@@ -946,6 +946,7 @@ void toggle_fps_counter();       // defined after the settings page host
 
 // Tells the overlay how the frame rate counter should look (the overlay draws it; nothing happens while it is off).
 void apply_fps_counter(const FpsSettings& f) {
+    extras::pbr_overlay_set_lang_zh(f.menu_lang != "en");   // the Graphics Tuner follows the menu language
     G& st = g();
     if (!st.overlay) return;
     gfx::Overlay::CounterConfig c;
@@ -2016,6 +2017,11 @@ void stop() {
 bool overlay_blocks_game() {
     const G& st = g();
     return st.started && st.overlay && st.overlay->blocks_game();
+}
+
+bool overlay_wants_cursor() {
+    const G& st = g();
+    return st.started && st.overlay && st.overlay->wants_cursor();
 }
 
 void set_hud_callback(std::function<void(const gfx::HudCanvas&)> fn) {

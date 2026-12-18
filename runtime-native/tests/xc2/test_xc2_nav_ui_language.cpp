@@ -6,7 +6,7 @@
 //
 // This compiles the generated production copy of the upstream file, so a patch that no longer applies, no longer
 // routes through nxrt::ui::language(), or re-caches the table fails here instead of silently regressing in game.
-// Three CTest entries run the group in fresh processes: F1 zh, F1 en, and an unset key with an English host locale.
+// Four CTest entries run the group in fresh processes: F1 zh, F1 en, unburger, and an unset key (English default).
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -57,7 +57,7 @@ bool has_wrong_language_for(const std::string& want, const nxrt::gfx::PickerStri
     return false;
 }
 
-// Writes a fresh controls.ini; `menu_lang` is omitted when empty (the host-locale case).
+// Writes a fresh controls.ini; `menu_lang` is omitted when empty (the absent-key default case).
 void write_controls(const fs::path& controls, const std::string& menu_lang) {
     std::ofstream out(controls, std::ios::trunc);
     REQUIRE(out.good());
@@ -87,24 +87,23 @@ void set_japanese_game_slot() {
 }  // namespace
 
 NXTEST(chrome_follows_f1_not_game_slot) {
-    // Three CTest entries set this (zh / en / host); a bare `nxrt_xc2_nav_tests --all` has no single language to pin,
-    // so the case skips there instead of failing (the other two cases in this group still run).
+    // Four CTest entries set this (zh / en / host / unburger); a bare `nxrt_xc2_nav_tests --all` has no single
+    // language to pin, so the case skips there instead of failing (the other two cases in this group still run).
     const char* want_env = std::getenv("NXRT_NAV_TEST_LANG");
     if (!want_env || !*want_env) {
-        nxtest::skip("NXRT_NAV_TEST_LANG is set by the three CTest entries (xc2_nav_ui_language_zh/en/host)");
+        nxtest::skip("NXRT_NAV_TEST_LANG is set by the CTest entries (xc2_nav_ui_language_zh/en/host/unburger)");
         return;
     }
     const std::string want = want_env;
     REQUIRE(want == "zh" || want == "en" || want == "host" || want == "unburger");
-#ifdef _WIN32
+    const bool unburger = want == "unburger";
+#ifndef _WIN32
     if (want == "host") {
-        // GetUserDefaultUILanguage is the real Windows UI language there; the Linux shim reads LC_ALL, which the CTest
-        // environment can pin. The zh/en cases are deterministic on both.
-        nxtest::skip("the host UI language is the Windows display language");
-        return;
+        // A Chinese host locale must not select the overlay language: the absent key uses the English default.
+        setenv("LC_ALL", "zh_CN.UTF-8", 1);
+        setenv("LANG", "zh_CN.UTF-8", 1);
     }
 #endif
-    const bool unburger = want == "unburger";
 
     TempDir tmp;
     tmp.path = fs::temp_directory_path() /
@@ -136,7 +135,7 @@ NXTEST(chrome_follows_f1_not_game_slot) {
         CHECK_EQ(nxrt::ui::language(), Language::AmericanEnglish);
     } else {
         CHECK_EQ(nxrt::ui::configured_code(), std::string(""));
-        CHECK_EQ(nxrt::ui::language(), Language::AmericanEnglish);   // LC_ALL=en_US.UTF-8
+        CHECK_EQ(nxrt::ui::language(), Language::AmericanEnglish);   // absent key: English on both platforms
     }
 
     // The live consumer: make_picker_callbacks() copies nav_strings() into the F4 picker strings.

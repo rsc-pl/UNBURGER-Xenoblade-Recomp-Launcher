@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The XB1 (Xenoblade 1 Definitive Edition - Nintendo Switch 2 Edition) UNBURGER provider.
 //!
-//! Xenoblade 1 Definitive Edition uses the same Switch 2 archive shape as XB2: a loose
-//! `romfs/ub/*.bdat` override plus one `exefs/<build-id>.ips`. The provider therefore reuses the
-//! audited archive safety limits, the IPS framing parser, the `[mods]` / `[system] language`
-//! editor and the shared transaction helpers. Only the repository, release and Build ID facts
-//! differ:
+//! The Xenoblade 1 Definitive Edition provider accepts a Switch 2 archive containing
+//! `romfs/ub/*.bdat` and an IPS for the installed main Build ID. The archive uses the same layout
+//! as Xenoblade 2, so the provider reuses the shared archive safety limits, the IPS framing
+//! parser, the `[mods]` / `[system] language` editor and the transaction helpers. The repository,
+//! release and Build ID facts are:
 //!
 //! ```text
-//! rsc-pl/Xenoblade-DE-Unburger  V0.2.0
-//! Xenoblade-1-DE-Unburger-SW2-0-2.zip
+//! Reference release: rsc-pl/Xenoblade-DE-Unburger  V0.2.0
+//! Asset: Xenoblade-1-DE-Unburger-SW2-0-2.zip
 //!   Xenoblade DE Unburger SW2/
 //!     romfs/ub/*.bdat              60 BDAT files (RomFS override)
 //!     exefs/BB7B...DCD7.ips        751-byte IPS32, 55 records, EEOF
 //!     manifest.json                upstream record (informational only)
 //! ```
 //!
-//! The Switch 1 archive uses `romfs/bdat/gb/*` and has no IPS; it is rejected, never converted.
-//! Nothing here runs the game, a lifter or a patcher. An install only stages the validated RomFS
-//! and IPS under `<install>/mods/UNBURGER`, records the official archive digest and switches the
-//! Japanese language slot. The native Setup applies the IPS before it lifts and links the game.
+//! The Switch 1 archive uses `romfs/bdat/gb/*` and has no IPS; it is rejected. The provider stages
+//! the validated RomFS and IPS under `<install>/mods/UNBURGER`, records the archive digest and
+//! switches the Japanese language slot. The native Setup applies the IPS before it lifts and links
+//! the game.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -44,7 +44,7 @@ pub const REPO_URL: &str = "https://github.com/rsc-pl/Xenoblade-DE-Unburger";
 pub const RELEASES_API: &str =
     "https://api.github.com/repos/rsc-pl/Xenoblade-DE-Unburger/releases?per_page=100";
 
-/// Switch 2 Edition version this provider is audited against.
+/// Switch 2 Edition game version this provider targets.
 pub const TARGET_GAME_VERSION: &str = "2.0.0";
 /// The `main` Build ID the official Switch 2 IPS targets (40 hex, uppercase like upstream).
 pub const TARGET_BUILD_ID_40: &str = "BB7B2F62784F5FAA1282AA5F5C61EF168763DCD7";
@@ -53,27 +53,28 @@ pub const TARGET_BUILD_ID_40: &str = "BB7B2F62784F5FAA1282AA5F5C61EF168763DCD7";
 pub const REQUIRED_LANGUAGE: &str = "Japanese";
 pub const MOD_DIR_NAME: &str = "UNBURGER";
 
-/// The audited V0.2.0 Switch 2 release. A matching digest is reported as pinned evidence; a
-/// different archive is still validated structurally and by Build ID, because a future release
-/// may legitimately change bytes.
+/// The V0.2.0 Switch 2 reference release. Its SHA-256 and byte count identify the recorded
+/// archive; a different archive is still validated structurally and by Build ID, because a newer
+/// release may change the bytes.
 pub const RELEASE_020_TAG: &str = "V0.2.0";
 pub const RELEASE_020_VERSION: &str = "0.2.0";
 pub const RELEASE_020_ASSET: &str = "Xenoblade-1-DE-Unburger-SW2-0-2.zip";
 pub const RELEASE_020_SHA256: &str =
     "18abd804d7e05fd629a9f0b8209476999adeea29a76e15769eaf94eebc1016ab";
 pub const RELEASE_020_BYTES: u64 = 1_562_465;
-/// The audited archive's BDAT count. Reported in the manifest; not a hard install gate.
+/// BDAT file count of the V0.2.0 reference archive. Reported in the manifest; not an install
+/// requirement.
 pub const RELEASE_020_BDAT_FILES: usize = 60;
 
 /// Xenoblade 1 Definitive Edition asset stems. The shared classifier accepts the long and short
-/// edition markers; the Switch 1 archive is still never offered as the Switch 2 translation.
+/// edition markers; the Switch 1 archive is not offered as the Switch 2 translation.
 pub const ASSET_STEMS: RepositoryAssetStems = RepositoryAssetStems {
     translation: "xenoblade-1-de-unburger",
     voice: None,
 };
 
 /// Classify an XB1 DE asset by its real name. The Switch 1 archive is `Other`-compatible only as
-/// a distinct edition; it is never offered as the Switch 2 translation.
+/// a distinct edition; it is not offered as the Switch 2 translation.
 pub fn classify_asset(name: &str) -> AssetKind {
     crate::profile::classify_repository_asset(name, ASSET_STEMS)
 }
@@ -86,7 +87,8 @@ pub fn is_switch2_translation(name: &str) -> bool {
 }
 
 /// The result of inspecting one XB1 archive. `pinned_release_verified` records whether the bytes
-/// are the audited V0.2.0 asset; it never makes an otherwise incompatible archive installable.
+/// match the V0.2.0 reference release archive; a matching digest does not make an incompatible
+/// archive installable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Xb1ValidatedPackage {
     pub archive_sha256: String,
@@ -142,7 +144,7 @@ pub fn inspect_archive(
     };
     let reason = if !validated.structure.is_switch2_layout() {
         Some(if validated.structure.romfs_bdat_jp_files > 0 {
-            "Switch 1 layout (romfs/bdat) or missing Switch 2 IPS; never install this into the Switch 2 recomp".into()
+            "Switch 1 layout (romfs/bdat) or missing Switch 2 IPS; not installable into the Switch 2 recomp".into()
         } else {
             "missing the Switch 2 romfs/ub BDAT folder or exefs/<build-id>.ips".into()
         })
@@ -304,8 +306,8 @@ fn copy_tree(source: &Path, dest: &Path) -> Result<(), String> {
 
 /// Install a validated Switch 2 archive into the XB1 install root. The archive's RomFS override
 /// and IPS are staged under `mods/UNBURGER`, the mod is enabled in `nxrt.ini`, the Japanese slot
-/// is selected and the provider manifest records the exact digest. No patcher runs; the IPS is
-/// staged for the runtime, which does not exist in this build.
+/// is selected and the provider manifest records the exact digest. The native Setup lift step
+/// applies the IPS to the staging ExeFS before linking `xc1_boot`.
 ///
 /// `release_tag` is the official tag the asset came from, or an empty string for a local archive.
 /// `enable = false` stages the files without enabling the mod or changing the game language.
@@ -333,7 +335,7 @@ pub fn install_archive(
     let mut warnings = Vec::new();
     if !validated.pinned_release_verified {
         warnings.push(
-            "the archive is not the audited V0.2.0 asset; it was accepted by structure and Build ID"
+            "the archive differs from the V0.2.0 reference release digest; it was accepted by structure and Build ID"
                 .to_string(),
         );
     }
@@ -764,9 +766,9 @@ pub struct Xb1SelectedPackage {
 }
 
 /// Discovery, download and install for the official repository. Only
-/// `https://github.com/rsc-pl/Xenoblade-DE-Unburger` is contacted; a Switch 1 asset is never a
-/// candidate and never a fallback. The provider stages the RomFS override and the IPS under
-/// `mods/UNBURGER`; it never runs a patcher or the game.
+/// `https://github.com/rsc-pl/Xenoblade-DE-Unburger` is contacted; a Switch 1 asset is not a
+/// candidate or fallback. The provider stages the RomFS override and the IPS under
+/// `mods/UNBURGER`; Setup applies the IPS during the native lift.
 pub struct Xb1Provider {
     paths: Xb1Paths,
     http: Box<dyn HttpClient>,
@@ -1069,8 +1071,8 @@ impl Xb1CandidateProbe for DownloadProbe<'_> {
         );
         let validated = inspect_archive(&destination, self.expected_build_id)
             .map_err(|error| error.to_string())?;
-        // The audited release must match its published digest; a future release is accepted by
-        // structure and Build ID alone.
+        // The V0.2.0 reference release must match its recorded digest; another release is
+        // accepted by structure and Build ID alone.
         let pinned = release.tag_name != RELEASE_020_TAG || validated.pinned_release_verified;
         let reason = if !pinned {
             Some(format!(

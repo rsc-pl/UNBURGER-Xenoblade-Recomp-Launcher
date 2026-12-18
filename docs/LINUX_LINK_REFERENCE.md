@@ -11,8 +11,8 @@ the executable contract.
 | ExeFS modules | the resolved input: `<install>/build/exefs-patched` while an ExeFS code patch is active, otherwise the original `<install>/exefs` |
 | Lifted C++ | `<install>/build/lift/<module>/module_<module>.cpp` |
 | Shared runtime archives | the managed runtime build directory (`NXRT_GFX_BUILD`, default `$XDG_CACHE_HOME/xenoblade-launcher/runtime-build`) |
-| Upstream boot sources | `runtime-native/vendor/xc2/src` (XB2), the pinned payload tree (XB3) or `runtime-native/vendor/xc3` (XB1 and XBX) |
-| Managed Python | verified upstream payload interpreter, bundled launcher `python-payload/tools/python/bin/python3`, or `<install>/work/python-venv/bin/python` |
+| Upstream boot sources | `runtime-native/vendor/xc2/src` (XB2); `runtime-native/vendor/xc3/src` (XB3 by default, override `XC3_UPSTREAM`; XB1; XBX by default, override `XCX_UPSTREAM`) |
+| Managed Python | `<install>/work/python-venv/bin/python` by default; each build script accepts its title-specific interpreter override (`XC2_PYTHON`, `XC3_PYTHON`, `XC1_PYTHON`, `XCX_PYTHON`) |
 
 | Output | Meaning |
 |---|---|
@@ -72,10 +72,11 @@ patch is active, otherwise the original dump. Setup resolves it from the patch s
 to the script and to `write_native_manifest.py`, so the lift, link and manifest cannot disagree
 about which modules they describe.
 
-The XC2 script also accepts `--check-runtime-inputs` and `--check-boot-inputs`, read-only
-freshness verdicts for the shared runtime archives and for the boot/adapter objects. Exit codes are
-`0` fresh/success, `1` stale and `2` missing input or usage error. The XC3 script accepts the same
-options plus `--check-lift-inputs` and `--check-codegen-signature`.
+The XC2 script also accepts `--check-boot-inputs`, `--check-runtime-inputs` and
+`--check-codegen-signature`; XC3 accepts those plus `--check-lift-inputs`; XB1 and XBX accept
+`--check-boot-inputs` and `--check-codegen-signature`. The checks are read-only freshness verdicts
+for the shared runtime archives, boot/adapter objects, lift state or code-generation signature.
+Exit codes are `0` fresh/success, `1` stale and `2` missing input or usage error.
 
 All four scripts take the shared compile flags from one definition. The generated-code flags are
 `-std=c++20 -O1 -w -fno-exceptions -fno-rtti -fno-stack-protector -fno-strict-aliasing
@@ -87,11 +88,14 @@ All four scripts take the shared compile flags from one definition. The generate
 The XC2 adapter compiles the unchanged vendored `xc2_boot.cpp` and its overlay/voice sources, the
 `xc2ns2` game module, and `boot_compat.cpp` against a small Windows shim. It applies one maintained
 patch to a generated copy of `xc2_nav_overlay.cpp` (nav-overlay chrome language); the vendored copy
-stays byte-identical. Each boot object records its header closure in a `-MMD -MP` dependency file
-under `work/native/obj/boot`; the build rebuilds an object when its source, a recorded header, or the
-script is newer, and a missing dependency file makes the object stale. The boot opens ExeFS members
-with the literal Windows path `exefs\<module>`, so the script creates one symlink per module under
-`work/native` and the backend runs the boot with `--exefs exefs` from that directory. An absolute
+stays byte-identical. Each boot object has a recorded compile-action identity under
+`work/native/obj/boot`: compiler, target, ordered flags, defines, include paths, the object's
+`-MMD -MP` dependency closure with file digests, and a per-object identity marker. The build
+reuses an object only when that recorded identity, the dependency closure and the marker match
+the current inputs; a changed source, header or flag or a missing dependency file marks it stale.
+The boot opens ExeFS members with the literal Windows path `exefs\<module>`, so the script creates
+one symlink per module under `work/native` and the backend runs the boot with `--exefs exefs` from
+that directory. An absolute
 POSIX `--exefs` would make the boot look for a single file and exit before the first frame. Each
 symlink points at `XC2_EXEFS`, the same tree the lift and the manifest fingerprint read.
 
@@ -112,9 +116,12 @@ archives are listed before the system libraries. The link consumes exactly the n
 The XC3 adapter is also the lifter: `lift_native.py` reads the patched ExeFS and the installed
 site lists, re-lifts a module only when the lifter or its inputs changed, and writes
 `build/lift`. The script installs the XB3 site lists and `games/xc3ns2/config.py` beside the
-payload, applies the maintained `nxrecomp` corrections, then compiles the boot from a patched copy
-of `xc3_boot.cpp` (binding engine and mouse camera) and the same flags. A source that does not
-match the patch byte for byte is a hard error; there is no fuzz and no line offset.
+payload, applies the maintained `nxrecomp` corrections, then compiles the boot from a generated
+copy of `xc3_boot.cpp` with two maintained patches applied in order:
+`xc3_boot-shared-screenshot.diff` then `xc3_boot-binding-engine-mouse.diff` (binding engine and
+mouse camera), using the same flags. Each old hunk must match at its declared line; there is no
+fuzz or offset search. The applier rejects CRLF input and reports the input, patch and output
+SHA-256 hashes.
 
 The XC3 link runs from the install root and takes an absolute `--exefs` path because the XB3
 build does not create the literal `exefs\<module>` shims. The path is the resolved input
@@ -127,8 +134,9 @@ The XB1 adapter also lifts inside its build script: `lift_native.py` reads the s
 `build/exefs-patched`, stages the XB1 site lists and `games/xc1de/config.py` beside the payload,
 and re-lifts a module only when the lifter or its inputs changed. The boot is
 `runtime-native/targets/xc1de/native/xc1_boot.cpp`, compiled with the shared flags and the
-XB2-sdk audio and Opus shims from `vendor/xc3`. The launcher writes the native manifest
-(`setup::xb1`) after recomputing the lift from the staged ExeFS and the site lists.
+XB2-sdk audio and Opus shims from `vendor/xc3`. The build script writes the native manifest
+through its `write_native_manifest.py` wrapper; the launcher re-verifies the per-module lift
+records and writes the same document through `setup::xb1`.
 
 ### Xenoblade X Definitive Edition
 
@@ -136,8 +144,9 @@ The XBX adapter applies one maintained discovery correction to the installed `nx
 before lifting (`patch_nxrecomp.py`, pinned source, patch and result hashes), stages its own site
 lists and game config beside the payload, and `lift_native.py` lifts the four modules. The boot is
 `runtime-native/targets/xcxns2/native/xcx_boot.cpp`, linked into one monolithic `xcx_boot` from the
-lifted archives, the shared runtime and the `vendor/xc3` audio and Opus shims. The launcher writes
-the native manifest (`setup::xcx`) after verifying the per-module lift record.
+lifted archives, the shared runtime and the `vendor/xc3` audio and Opus shims. The build script
+writes the native manifest through its `write_native_manifest.py` wrapper; the launcher
+re-verifies the per-module lift records and writes the same document through `setup::xcx`.
 
 ## Runtime archives and freshness
 
@@ -160,17 +169,24 @@ lock serialises the check/link/manifest section across installs.
 
 ## Manifest and evidence
 
-`write_native_manifest.py` (XB2 and XB3) recomputes lift fingerprints from the resolved ExeFS
-input and refuses to write unless they equal the Windows manifest's `lift` entry. The launcher
-passes the same tree through `XC2_EXEFS`/`XC3_EXEFS`, so a staging copy left by an earlier install
-is never hashed while the patch state says Original. It then writes
-`build/native/install-manifest.json` with a string `link`, the native ABI signature
-(`NXRECOMP_ABI_VERSION` plus the `nxrecomp` headers), the stub hash and the ELF identity. The XB1
-and XBX manifests are written by the launcher from the same evidence: the per-module lift record
-the lift driver wrote, the ABI, the stub and closure identities, and the ELF identity. No writer
-reads a PE export table or fabricates a `runtime_dlls` key. The native manifest is separate
-from the Windows `build/install-manifest.json`: a Windows link never satisfies the native capability
-check, and a native link never overwrites the Windows evidence.
+All four title build scripts invoke their own thin `write_native_manifest.py` wrapper around the
+canonical `runtime-native/targets/shared/native_manifest_lib.py` writer. The writer recomputes the
+lift fingerprints from the resolved ExeFS input and the title's lift records (the shared lift
+entry or per-module records) and refuses to write when they do not match. The launcher passes the
+same tree through `XC2_EXEFS`/`XC3_EXEFS`, so a staging copy left by an earlier install is never
+hashed while the patch state says Original. It then writes
+`<install>/build/native/install-manifest.json` with the link identity, the native ABI signature
+(`NXRECOMP_ABI_VERSION` plus the `nxrecomp` headers), the stub hash, the runtime closure, the
+compiler identity and the ELF artifact identity. The Rust writers in `launcher-core::setup`
+(`native_build`, `xb1`, `xb3` and `xcx`) compute and write the same native ELF document, and the
+launcher re-verifies the lift before publishing it.
+
+The shared legacy `build/install-manifest.json` remains the upstream/Proton lift and link record;
+native Linux writes `build/native/install-manifest.json` and native Windows writes
+`build/native-windows/install-manifest.json`. The Linux ELF manifest writer does not read a PE export table or write a `runtime_dlls` key. Link reuse compares the recorded artifact and the current source,
+closure, compiler and lift identities; a mismatch reruns the link instead of trusting status
+files. A Windows link never satisfies the native capability check, and a native link never
+overwrites the Windows manifest.
 
 A successful link is not a boot claim. Readiness additionally requires the ELF, the manifest `link`
 and a workflow with no missing mandatory artifact.

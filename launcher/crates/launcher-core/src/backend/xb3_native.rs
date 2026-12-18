@@ -8,8 +8,10 @@
 //! * the measured boot takes an **absolute** `--exefs build/exefs-patched` and runs from the
 //!   install root, because the XB3 build script does not create the literal
 //!   `work/native/exefs\<module>` links the XB2 boot opens;
-//! * the retail launch set (`XC2_301_BOOTPARAM`/`XC2_301_VAMM`), the Japanese language slot and
-//!   `NXRT_AOC_DIR` are required (without them the guest aborts before any IPC);
+//! * the retail launch set (`XC2_301_BOOTPARAM`, `XC2_301_VAMM`, `NXRT_NVN_FRONT_FACE_MODE=2`)
+//!   and the Japanese language slot are required; without `XC2_301_BOOTPARAM` and
+//!   `XC2_301_VAMM` the guest aborts before any IPC, and `NXRT_AOC_DIR` is set when the add-on
+//!   root exists;
 //! * RomFS comes from the player's own `romfs_source()` (a `nup_dump/romfs` folder or a
 //!   `<dump>/dlc/<title>/romfs` symlink), not the XB2 `game/romfs-301` junction.
 //!

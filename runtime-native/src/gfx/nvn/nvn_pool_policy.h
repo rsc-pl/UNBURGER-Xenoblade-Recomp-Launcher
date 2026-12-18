@@ -1,14 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Pure pool import/destruction policy helpers shared between nvn_gpu_pool.cpp and unit tests.
+// Pure pool import/destruction and renderer-default policy helpers shared between the NVN back end and unit tests.
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
+#include "nvn_mirror_cap.h"
+
 namespace nxrt::nvn::be::gpu {
 
 constexpr uint32_t kVendorNvidia = 0x10DE;
+
+// [nvn] mirror_capture = auto: the capture serves a whole mirrored pool from one copy, so the copies' budget must hold one
+// (kCaptureMinBudget). The four titles ship this value on NVIDIA: a 6 GiB or larger card reaches the minimum, while a 4 GiB
+// card keeps the capture off instead of running out of video memory. [nvn] pool_mirror = off has no pool copy to capture into,
+// so it wins over the budget; mirror_capture_on() applies the same gate to an explicit on.
+inline bool capture_auto_on(bool pool_mirror_on, uint64_t budget_bytes) {
+    return pool_mirror_on && budget_bytes >= nxrt::nvn::kCaptureMinBudget;
+}
+
+// [nvn] present_ahead = auto: lead the guest by one frame only while the capture owns the submission's bytes. A title that sets
+// game::Info::present_ahead_auto_nvidia_only (Xenoblade 3) gets the lead only on NVIDIA; Xenoblade 3's dynamic storage range can
+// exceed the capture's 64 MiB bind cap and is read live, so other drivers wait for each present as before.
+inline int present_ahead_auto(bool capture_on, uint32_t vendor_id, bool nvidia_only) {
+    if (!capture_on) return 0;
+    if (nvidia_only && vendor_id != kVendorNvidia) return 0;
+    return 1;
+}
 
 // Auto decision for unviewed (VAMM / MapPhysicalMemory) chunking when [nvn] pool_chunk_unviewed is unset.
 // NVIDIA always chunks; non-NVIDIA (AMD/Intel) chunks under mirror_capture using disjoint 32 MiB host slices. Combined

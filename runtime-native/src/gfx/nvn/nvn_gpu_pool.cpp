@@ -1236,23 +1236,32 @@ VkBuffer mirror_src(Mirror& m, uint64_t page, uint64_t* base) {
 //   the bytes of such write-backs still in flight (the copy has the newer bytes there).
 bool mirror_capture_on() {
     static const bool on = [] {
-        // auto (XC2 NS2's default, xc2_boot.cpp): on when the copies' budget can hold whole-pool copies (kCaptureMinBudget), else off
+        // [nvn] pool_mirror = off: there is no pool copy to capture into. The gate is before every value, including an explicit on,
+        // so present_ahead, acquire_wait and snapshot_instances stay on their safe side instead of taking the capture path while the
+        // replay reads live guest memory. The device budget is not queried in this case.
+        const bool pool_mirror_on = mirror_enabled();
+        // auto (all four titles): on when the copies' budget can hold whole-pool copies (kCaptureMinBudget), else off. NVIDIA is
+        // the shipped default; the budget gate keeps a small or integrated card from running out of memory.
         const std::string s = config_get_str("nvn", "mirror_capture", "0");
         const bool is_auto = s == "auto";
-        const uint64_t budget = is_auto ? mirror_cap_bytes() : 0;
-        const bool v = is_auto ? budget >= kCaptureMinBudget : config_get_bool("nvn", "mirror_capture", false);
+        const uint64_t budget = (is_auto && pool_mirror_on) ? mirror_cap_bytes() : 0;
+        const bool v = is_auto ? capture_auto_on(pool_mirror_on, budget)
+                               : (pool_mirror_on && config_get_bool("nvn", "mirror_capture", false));
         if (v) mem::ww::set_capture_owns_vamm(true);
-        if (is_auto)
-            NXLOG_I(kTag, "mirror_capture: %s (auto: the copies may take %llu MiB, %llu needed)", v ? "on" : "off",
-                    static_cast<unsigned long long>(budget >> 20), static_cast<unsigned long long>(kCaptureMinBudget >> 20));
-        // Lowering kCaptureMinBudget to 1536 MiB lets 8 GB NVIDIA cards (~1989 MiB quarter-VRAM budget) enable capture by default;
-        // 4060 Laptop testing (2026-11-22) passed all cutscenes with capture on and no OOM.
-        if (is_auto && !v)
+        if (!pool_mirror_on)
+            NXLOG_I(kTag, "mirror_capture: off ([nvn] pool_mirror = off: there is no pool copy to capture into)");
+        else if (is_auto && !v) {
+            // Lowering kCaptureMinBudget to 1536 MiB lets 8 GB NVIDIA cards (~1989 MiB quarter-VRAM budget) enable capture by
+            // default; 4060 Laptop testing (2026-11-22) passed all cutscenes with capture on and no OOM.
             NXLOG_W(kTag, "mirror_capture: off - this device offers %llu MiB and the copies need %llu, so the flicker fix is not active;"
                           " [nvn] mirror_capture = 1 forces it (it may then run out of memory)",
                     static_cast<unsigned long long>(budget >> 20), static_cast<unsigned long long>(kCaptureMinBudget >> 20));
+        } else if (is_auto)
+            NXLOG_I(kTag, "mirror_capture: %s (auto: the copies may take %llu MiB, %llu needed)", v ? "on" : "off",
+                    static_cast<unsigned long long>(budget >> 20), static_cast<unsigned long long>(kCaptureMinBudget >> 20));
         else
-            NXLOG_I(kTag, "mirror_capture: %s", v ? "on (every GPU access to a mirrored pool goes through its copy)" : "off");
+            NXLOG_I(kTag, "mirror_capture: %s (%s)", v ? "on (every GPU access to a mirrored pool goes through its copy)" : "off",
+                    config_source("nvn", "mirror_capture"));
         return v;
     }();
     return on;
@@ -1525,7 +1534,19 @@ BufRef mirror_capture_bind(uint64_t gpu_address, uint64_t size, bool write, bool
             case BindEscape::NoPool: g_cap_esc[kEscNoPool]++; break;
             case BindEscape::NoMirror: g_cap_esc[kEscNoMirror]++; break;
             case BindEscape::NoChunk: g_cap_esc[kEscNoChunk]++; break;
-            case BindEscape::TooBig: g_cap_esc[kEscBig]++; break;
+            case BindEscape::TooBig: {
+                g_cap_esc[kEscBig]++;
+                // Log the first few so a steady escape can be traced to its caller.
+                static uint32_t s_big_logged = 0;
+                if (s_big_logged < 12) {
+                    ++s_big_logged;
+                    NXLOG_I(kTag, "mirror_capture: LIVE read past the bind cap: addr 0x%llx requested %llu -> %llu bytes (pool offset 0x%llx of %llu, %s%s)",
+                            static_cast<unsigned long long>(gpu_address), static_cast<unsigned long long>(req_size),
+                            static_cast<unsigned long long>(plan.size), static_cast<unsigned long long>(poff),
+                            static_cast<unsigned long long>(m ? m->pool_bytes : 0), write ? "write" : "read", is_vertex ? ", vertex" : "");
+                }
+                break;
+            }
             case BindEscape::None: break;
         }
         return resolve_in_pool(gpu_address, req_size, nullptr, nullptr, nullptr, true);

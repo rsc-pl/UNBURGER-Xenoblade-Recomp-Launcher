@@ -49,11 +49,15 @@ pub struct RepositoryAssetStems {
     pub voice: Option<&'static str>,
 }
 
+fn strip_separator(value: &str) -> Option<&str> {
+    value.strip_prefix('-').or_else(|| value.strip_prefix('_'))
+}
+
 /// The edition marker that follows `stem` in `name`. Both the long `Switch1`/`Switch2` and the
 /// short `SW1`/`SW2` forms are accepted. The marker must end at a separator so an arbitrary name
 /// cannot match by accident.
 fn edition_after_stem(name: &str, stem: &str) -> Option<Edition> {
-    let rest = name.strip_prefix(stem)?.strip_prefix('-')?;
+    let rest = strip_separator(name.strip_prefix(stem)?)?;
     for (marker, edition) in [
         ("switch2", Edition::Switch2),
         ("sw2", Edition::Switch2),
@@ -62,7 +66,8 @@ fn edition_after_stem(name: &str, stem: &str) -> Option<Edition> {
     ] {
         if rest
             .strip_prefix(marker)
-            .is_some_and(|suffix| suffix.starts_with('-'))
+            .and_then(strip_separator)
+            .is_some()
         {
             return Some(edition);
         }

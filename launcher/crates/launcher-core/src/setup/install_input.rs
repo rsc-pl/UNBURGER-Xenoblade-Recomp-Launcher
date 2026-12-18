@@ -85,6 +85,16 @@ fn dump_candidate(root: &Path, game: GameKind) -> Option<PathBuf> {
 
 /// Read-only restore of the input a validated install already carries.
 pub fn restore(game: GameKind, install_root: &Path) -> InstallInputState {
+    restore_for_target(game, install_root, crate::runtime::BuildTarget::LinuxGnu)
+}
+
+/// Read-only restore for an explicit target. A Windows-native installation proves its derived
+/// input with the Windows executable and its own manifest, never with the ELF predicates.
+pub fn restore_for_target(
+    game: GameKind,
+    install_root: &Path,
+    build_target: crate::runtime::BuildTarget,
+) -> InstallInputState {
     if super::orchestrator::ingest_complete(install_root, game) {
         return InstallInputState::ValidImported(exefs_romfs(install_root));
     }
@@ -97,27 +107,36 @@ pub fn restore(game: GameKind, install_root: &Path) -> InstallInputState {
     // Derived-only: the ingest step is already evidenced and a later maintenance action can run
     // without the original source folder. The ExeFS/RomFS paths are passed so an unexpected ingest
     // re-check fails with the missing input instead of treating the derived state as complete.
-    let derived = match game {
-        GameKind::Xc3 => {
-            super::xb3::xb3_native_ready(install_root)
-                || super::xb3::xb3_lift_complete(install_root)
+    let derived = match build_target {
+        crate::runtime::BuildTarget::WindowsNative => {
+            super::target_ready::link_ready(install_root, game, build_target)
+                || super::target_ready::lift_ready(install_root, game, build_target)
+                || install_root
+                    .join(format!("{}.exe", game.profile().executable))
+                    .is_file()
         }
-        GameKind::Xc2 => {
-            super::native_build::native_ready(install_root)
-                || super::cache::lift_is_reusable(install_root)
-        }
-        // The native XB1 link records its artifact beside the install, so a later maintenance
-        // action can run after the original source folder is gone.
-        GameKind::Xc1 => {
-            super::xb1::xb1_native_ready(install_root)
-                || super::xb1::xb1_patched_exefs_complete(install_root)
-        }
-        // The native XBX link records its artifact beside the install, so a later maintenance
-        // action can run after the original source folder is gone.
-        GameKind::Xcx => {
-            super::xcx::xcx_native_ready(install_root)
-                || super::xcx::xcx_patched_exefs_complete(install_root)
-        }
+        _ => match game {
+            GameKind::Xc3 => {
+                super::xb3::xb3_native_ready(install_root)
+                    || super::xb3::xb3_lift_complete(install_root)
+            }
+            GameKind::Xc2 => {
+                super::native_build::native_ready(install_root)
+                    || super::cache::lift_is_reusable(install_root)
+            }
+            // The native XB1 link records its artifact beside the install, so a later maintenance
+            // action can run after the original source folder is gone.
+            GameKind::Xc1 => {
+                super::xb1::xb1_native_ready(install_root)
+                    || super::xb1::xb1_patched_exefs_complete(install_root)
+            }
+            // The native XBX link records its artifact beside the install, so a later maintenance
+            // action can run after the original source folder is gone.
+            GameKind::Xcx => {
+                super::xcx::xcx_native_ready(install_root)
+                    || super::xcx::xcx_patched_exefs_complete(install_root)
+            }
+        },
     };
     if derived {
         return InstallInputState::DerivedOnly(exefs_romfs(install_root));

@@ -22,7 +22,8 @@ libc = "0.2"
 # Integration tests that install and run a real shader-harness release bundle. They need a
 # supplied archive identity and are not part of the hermetic `cargo test` run.
 external-harness = []
-# Integration tests that need the pinned upstream v0.3.6 package or a prepared upstream install.
+# Integration tests that need the pinned upstream package or a prepared upstream install; fixtures
+# pin upstream v0.4.0 and retained v0.3.6 adapter fixtures are unit-tested.
 external-upstream = []
 
 [lib]

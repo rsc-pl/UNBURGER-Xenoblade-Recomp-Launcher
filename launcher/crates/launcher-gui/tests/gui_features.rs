@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use launcher_gui::app::{update, App};
 use launcher_gui::message::Message;
-use launcher_gui::model::page_actions;
+use launcher_gui::model::{in_game_feature_setting_ids, page_actions, GameKind};
 use launcher_gui::nav::Tab;
 use launcher_gui::services::GuiServices;
 
@@ -130,7 +130,7 @@ fn graphics_settings_include_background_preparation_mode() {
         launcher_gui::model::selected_option_value(
             "settings.prep_mode",
             &options,
-            "Balanced (existing behavior, default)"
+            "Balanced (default)"
         ),
         "balanced"
     );
@@ -138,7 +138,7 @@ fn graphics_settings_include_background_preparation_mode() {
         launcher_gui::model::selected_option_value(
             "settings.prep_mode",
             &options,
-            "Smooth (gameplay responsiveness over speculative prep)"
+            "Smooth (prioritize upcoming draws)"
         ),
         "smooth"
     );
@@ -146,6 +146,170 @@ fn graphics_settings_include_background_preparation_mode() {
         launcher_gui::model::selected_option_value("settings.fps", &["60".to_string()], "60"),
         "60"
     );
+}
+
+#[test]
+fn graphics_settings_include_the_renderer_controls() {
+    let ids = launcher_gui::model::graphics_setting_ids();
+    for id in ["settings.mirror_capture", "settings.present_ahead"] {
+        assert!(ids.contains(&id), "Graphics is missing {id}");
+        let def = launcher_gui::model::setting_def(id).unwrap();
+        assert_eq!(def.section, "nvn");
+        assert_eq!(def.default, "auto");
+        assert!(def.restart_required);
+        assert_eq!(def.restart_scope, Some("game"));
+    }
+
+    let capture = launcher_gui::model::setting_def("settings.mirror_capture").unwrap();
+    assert_eq!(capture.key, "mirror_capture");
+    assert!(capture.options() == ["auto", "on", "off"]);
+    let ahead = launcher_gui::model::setting_def("settings.present_ahead").unwrap();
+    assert_eq!(ahead.key, "present_ahead");
+    assert!(ahead.options() == ["auto", "0", "1", "2", "3"]);
+}
+
+#[test]
+fn xc2_in_game_features_include_world_texture_and_workbench_rows_only_for_xc2() {
+    let new_rows = [
+        "settings.pbr_world",
+        "settings.pbr_grass_distance",
+        "settings.pbr_shadow_distance",
+        "settings.pbr_shadow_quality",
+        "settings.xc2_lod_dist_mult",
+        "settings.xc2_lod_smart_cap",
+        "settings.xc2_lod_affect_shadow",
+        "settings.xc2_npc_dist_mult",
+        "settings.xc2_npc_pool_guard",
+        "settings.pbr_tex_override",
+        "settings.pbr_tex_override_dir",
+        "settings.pbr_workbench",
+    ];
+    let xc2 = in_game_feature_setting_ids(GameKind::Xc2);
+    for id in new_rows {
+        assert!(xc2.contains(&id), "XB2 is missing {id}");
+        let def = launcher_gui::model::setting_def(id).unwrap();
+        assert!(
+            (def.section == "pbr" || def.section == "xc2") && !def.key.is_empty(),
+            "{id} has the wrong section/key"
+        );
+    }
+    for game in [GameKind::Xc3, GameKind::Xc1, GameKind::Xcx] {
+        let ids = in_game_feature_setting_ids(game);
+        for id in new_rows {
+            assert!(
+                !ids.contains(&id),
+                "{} must not expose Xenoblade 2 setting {id}",
+                game.label()
+            );
+        }
+    }
+    assert_eq!(
+        launcher_gui::model::setting_def("settings.pbr_tex_override")
+            .unwrap()
+            .default,
+        "0"
+    );
+    assert_eq!(
+        launcher_gui::model::setting_def("settings.pbr_workbench")
+            .unwrap()
+            .default,
+        "0"
+    );
+}
+
+#[test]
+fn texture_packs_do_not_scan_at_startup_and_scan_when_the_mods_page_opens() {
+    let root = temp("texture-packs-page");
+    std::fs::create_dir_all(root.join("tex_override/PackA")).unwrap();
+    std::fs::create_dir_all(root.join("tex_override/PackB")).unwrap();
+    std::fs::write(root.join("tex_override/PackA/0123456789abcdef.dds"), b"a").unwrap();
+    std::fs::write(root.join("tex_override/PackB/1111111111111111.dds"), b"b").unwrap();
+    std::fs::write(root.join("nxrt.ini"), "[pbr]\ntex_override = true\n").unwrap();
+
+    let mut app = app(&root);
+    assert!(app.texture_packs.enabled);
+    assert!(
+        !app.texture_packs.loaded,
+        "startup must not scan the folder"
+    );
+    assert!(app.texture_packs.snapshot.is_none());
+
+    let _ = update(&mut app, Message::TabSelected(Tab::Mods));
+    assert!(app.texture_packs.loaded);
+    let snapshot = app.texture_packs.snapshot.as_ref().unwrap();
+    assert_eq!(snapshot.packs.len(), 2);
+    // Equal priority with no order: PackB sorts after PackA and wins by default.
+    assert_eq!(snapshot.packs[0].folder, "PackB");
+    assert_eq!(snapshot.packs[1].folder, "PackA");
+
+    let _ = update(&mut app, Message::TexturePackMove("PackA".into(), true));
+    let order: Vec<_> = app
+        .texture_packs
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .packs
+        .iter()
+        .filter(|pack| pack.enabled)
+        .map(|pack| pack.folder.clone())
+        .collect();
+    assert_eq!(order, ["PackA", "PackB"]);
+
+    let _ = update(&mut app, Message::TexturePackToggle("PackB".into(), false));
+    assert!(!app.texture_packs.pack("PackB").unwrap().enabled);
+    let value: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("tex_override/_order.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(value["order"], serde_json::json!(["PackA"]));
+    assert_eq!(value["disabled"], serde_json::json!(["PackB"]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saving_texture_settings_updates_the_texture_packs_page_without_scanning() {
+    let root = temp("texture-packs-save");
+    std::fs::create_dir_all(root.join("tex_override/PackA")).unwrap();
+    std::fs::write(root.join("tex_override/PackA/0123456789abcdef.dds"), b"a").unwrap();
+    let mut app = app(&root);
+    let _ = update(
+        &mut app,
+        Message::SettingChanged("settings.pbr_tex_override".into(), "1".into()),
+    );
+    let _ = update(
+        &mut app,
+        Message::SettingChanged(
+            "settings.pbr_tex_override_dir".into(),
+            "custom_packs".into(),
+        ),
+    );
+    let _ = update(&mut app, Message::SettingsSave);
+    assert!(app.settings.error.is_none(), "{:?}", app.settings.error);
+    assert!(app.texture_packs.enabled);
+    assert_eq!(app.texture_packs.dir, root.join("custom_packs"));
+    assert!(!app.texture_packs.loaded);
+    let text = std::fs::read_to_string(root.join("nxrt.ini")).unwrap();
+    assert!(text.contains("tex_override = 1"), "{text}");
+    assert!(text.contains("tex_override_dir = custom_packs"), "{text}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn texture_packs_stay_unscanned_while_disabled_until_rescan() {
+    let root = temp("texture-packs-disabled");
+    std::fs::create_dir_all(root.join("tex_override/PackA")).unwrap();
+    std::fs::write(root.join("tex_override/PackA/0123456789abcdef.dds"), b"a").unwrap();
+    let mut app = app(&root);
+    assert!(!app.texture_packs.enabled);
+    let _ = update(&mut app, Message::TabSelected(Tab::Mods));
+    assert!(
+        !app.texture_packs.loaded,
+        "disabled texture replacement must not scan the folder on page use"
+    );
+    let _ = update(&mut app, Message::TexturePacksRescan);
+    assert!(app.texture_packs.loaded);
+    assert_eq!(app.texture_packs.snapshot.as_ref().unwrap().packs.len(), 1);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -220,6 +384,9 @@ fn mutating_actions_refuse_without_an_explicit_install_root() {
     let _ = update(&mut app, Message::PerformAction("play.record_report"));
     let status = app.status.as_ref().expect("refusal must be visible");
     assert_eq!(status.level, launcher_gui::model::StatusLevel::Error);
+    assert!(status
+        .text
+        .contains("Choose an installation folder before recording a report"));
     assert!(status.text.contains("explicitly chosen install root"));
     assert!(!root.join("work/reports").exists());
 

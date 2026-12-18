@@ -1,8 +1,10 @@
 # INI reference: Xenoblade recomp runtime (`nxrt.ini`)
 
 **Source of truth:** the upstream `config/keys.tsv` table in the pinned v0.4.0 tree, plus the
-keys the bundled native runtime reads that the table does not list.
-**Template:** the upstream `config/nxrt.ini.in`.
+keys read by the bundled native runtime, including the world and texture-override keys
+implemented from upstream v0.4.1 and keys the upstream table does not list. These upstream paths
+name files in the upstream project, not shipped files in this repository.
+**Template:** the upstream `config/nxrt.ini.in` template rendered by the setup engine.
 
 This page documents the configuration keys for Xenoblade 1 Definitive Edition, Xenoblade 2,
 Xenoblade 3, Xenoblade X Definitive Edition and the shared runtime. Every entry below is
@@ -37,7 +39,10 @@ relative to this repository.
 environment nor `nxrt.ini` sets the key; a player's setting and the launcher's environment always
 win. Titles may also set defaults in their boot code. The start-up log names the title and
 says the value came from the table, for example
-`config: [nvn] present_ahead = 0 (default for xc3ns2: the ini and the environment do not set it)`.
+`config: [nvn] present_ahead = auto (default for xc3ns2: the ini and the environment do not set it)`.
+Some defaults are `auto`: the runtime resolves them against `pool_mirror`, the capture budget and,
+in Xenoblade 3's case, the GPU vendor for the presentation lead, so the logged value is not the
+final capture state or lead.
 The effective-config dump just before the renderer names the same value `(title-default)`, so a
 default an operator sees at start-up is not mistaken for a line in their own `nxrt.ini`; an
 explicit file entry still prints `(ini)` (the environment prints `(env)`), and a value read
@@ -47,13 +52,13 @@ Xenoblade 3 (`runtime-native/games/xc3ns2/xc3ns2_core.cpp`, `kIniDefaults`) regi
 
 | Section/key | Value | Why |
 |---|---|---|
-| `[nvn] present_ahead` | `0` | Conservative title default: wait for each present replay. Xenoblade 3 can bind dynamic storage ranges larger than the pool mirror can serve; allowing the game to run ahead can expose changing guest memory to the renderer. The player may explicitly select `1` with `mirror_capture = on` for potentially better throughput and frame pacing, but visual correctness and stability must be checked on the actual hardware. |
+| `[nvn] present_ahead` | `auto` | At the first present, `auto` resolves to `1` on NVIDIA when mirror capture is on (under `auto`, when pool mirroring is on and the capture budget meets the 1536 MiB minimum) and `0` otherwise, including AMD and Intel. With this lead, Xenoblade 3's dynamic storage ranges larger than the capture's 64 MiB bind cap still read live guest memory while the guest runs a frame ahead. An explicit value from `0` to `3` in `nxrt.ini` or the environment still wins. |
 | `[nvn] earlyz_fs` | `auto` | The early-z rebuild gate accepts every fragment writer; the format test inside the replay (an `R32G32_UINT` colour target with an `R32_UINT` mask) is the real filter. |
-| `[nvn] mirror_capture` | `auto` | On when the whole-pool copies fit the card's capture budget (a quarter of the video memory on a discrete GPU; 2048 MiB on a ≥16 GiB integrated one through `pool_mirror_igpu_mb`), 1536 MiB minimum. The copies are what let a GPU read see last submission's bytes while the guest CPU runs half a frame ahead. A card below the minimum keeps the compiled default (`off`). |
+| `[nvn] mirror_capture` | `auto` | On when `pool_mirror` is not `off` and the whole-pool copies fit the card's capture budget (a quarter of the video memory on a discrete GPU; 2048 MiB on a ≥16 GiB integrated one through `pool_mirror_igpu_mb`), 1536 MiB minimum. The copies are what let a GPU read see last submission's bytes while the guest CPU runs half a frame ahead. A card below the minimum, or `pool_mirror = off`, resolves off. |
 | `[nvn] snapshot_instances` | `auto` | Off while `mirror_capture` is on (the instanced vertex streams already read the captured copy); on otherwise, where a per-draw snapshot is what keeps an instanced stream from changing under the GPU. `auto` avoids copying the same bytes a second time every frame. |
-| `[nvn] mirror_gfx_storage_writeback` | `0` | Keep what a graphics stage writes into a storage buffer in the capture copy instead of writing it back into the pool (and leaving those pages out of the next capture). XC3's particle/effect ranges are also written by the CPU; the write-back overwrote the CPU's next-frame words (the reference's waterfall-mist blink). |
+| `[nvn] mirror_gfx_storage_writeback` | `0` | Keep what a graphics stage writes into a storage buffer in the capture copy instead of writing it back into the pool (and leaving those pages out of the next capture). XC3 particle and effect ranges are also written by the CPU; writing the graphics copy back into the pool overwrote the CPU's next-frame words. |
 | `[media] video_decoder_threads` | `2` | XC3's 4K VP9 cutscene decoding runs beside 3D; two workers decode them without taking more of the CPU from the 3D frame (the runtime default is `min(8, max(4, cores/2))`). |
-| `[upscale] render_quality` | `native` | Native resolution unless the player picks another value (already the runtime's unset default; kept explicit). |
+| `[upscale] render_quality` | `native` | Native resolution unless the player selects another value. |
 | `[nvn] pipeline_cache_save` | `true` (non-Windows) | Save the pipeline cache between runs. On Windows the runtime retains its platform-specific automatic policy unless the player overrides it. |
 
 The companion one-shot field `Info::pool_mirror_igpu_mb` is used only on an integrated GPU whose
@@ -89,13 +94,12 @@ Xenoblade X Definitive Edition (`runtime-native/games/xcxns2/xcxns2_data.cpp`,
 
 ## Baseline template (`config/nxrt.ini.in`)
 
-The setup engine renders these values into a new install:
+The setup engine creates a new `nxrt.ini` from the upstream v0.4.0 template (`config/nxrt.ini.in`,
+installed as `engine/nxrt.ini.in` in the payload). It replaces the placeholders with paths
+relative to the install and writes the file only when it does not already exist. The upstream
+template sets these baseline values (comments omitted):
 
 ```ini
-; nxrt.ini - settings of the XC2 NS2 recompilation runtime.
-; Rendered by the setup from config/nxrt.ini.in; the launcher edits values and leaves every other line alone.
-; Every key below is listed in config/keys.tsv, and tools/ci/config_table.py --check fails if one is not.
-
 [fs]
 exefs = {exefs}
 romfs = {romfs}
@@ -110,19 +114,13 @@ shader_cache = {shader_cache}
 bc7_cache = {bc7_cache}
 
 [log]
-; The path is deliberately not set. A [log] path here outranks the launcher's --log (log.cpp: NXRT_LOG > [log] path
-; > --log), so pinning it made every Play session overwrite one nxrt.log and work\logs\play-<stamp>.log was never
-; written - the folder tools/report.py reads. Unset, the runtime falls back to nxrt.log by itself.
+; path is left unset
 
 [am]
 operation_mode = docked
 resolution = 1920x1080
 
 [gfx]
-; The window size belongs to controls.ini ([display] width/height), which is what the F1 page edits. A value here
-; overrides it, and the player's choice then never survives a restart. Uncomment only to pin a size.
-; window_width = 1920
-; window_height = 1080
 present_mode = fifo
 
 [dlss]
@@ -134,8 +132,7 @@ render_quality = native
 lock_render_size = 1
 
 [hdr]
-; HDR belongs to controls.ini ([hdr] mode), which is what the F1 page edits. A [hdr] mode here overrides that page
-; on every launch, so the mode the player picked never stuck. Set it only to pin one regardless of F1.
+; mode is left unset
 
 [xc2]
 fps = 60
@@ -149,8 +146,15 @@ movie_timer_poke = 1
 movie_pts_wallclock = 0
 ```
 
-`[log] path` is intentionally absent. Upstream notes that a value there outranks the
-launcher's `--log`, so pinning it made every session overwrite one `nxrt.log`.
+`[log] path` is intentionally left unset. The runtime resolves the log path in the order
+`NXRT_LOG`, then `NXRT_LOG_PATH` or `[log] path`, then the launch plan's `--log` argument; when no
+path is supplied it writes `nxrt.log` in the working directory. Leaving `[log] path` unset lets the
+launch plan choose a per-session log file.
+
+`[gfx] window_width` and `window_height` are left commented out, and `[hdr] mode` is left unset.
+The F1 page edits the window size in `controls.ini` (`[display] width` and `height`) and HDR mode
+in `controls.ini` (`[hdr] mode`); setting these keys in `nxrt.ini` or the environment overrides
+those page choices.
 
 ## Keys by section
 
@@ -207,23 +211,17 @@ launcher's `--log`, so pinning it made every session overwrite one `nxrt.log`.
 | `nav_debug` | `false` | `NXRT_XC2_NAV_DEBUG` | `xc2/src/xc2_nav_overlay.cpp` | Show a compact top-left navigation telemetry strip (current map ID, player coordinates, primary target coordinates, and locator/landmark counts). |
 | `voice_subtitles` | `true` | `NXRT_XC2_VOICE_SUBTITLES` | `xc2/src/voice/xc2_voice_overlay.cpp` | Enable the native-style real-time party voice visualization overlay (bottom subtitle bar during exploration/post-battle banter and top-left tactical strip during combat). Press `F5` in-game to toggle live. |
 | `voice_density` | `full` | `NXRT_XC2_VOICE_DENSITY` | `xc2/src/voice/xc2_voice_overlay.cpp` | Voice subtitle filtering density: `minimal` (story & banter P0 only), `balanced` (P0 + tactical callouts P1), or `full` (P0 + P1 + ambient combat P2, default). |
-| `voice_lang` | `zh_hans` | `NXRT_XC2_VOICE_LANG` | `xc2/src/voice/xc2_voice_overlay.cpp` | Language code for external voice subtitle packs, loaded from `voice_subtitles/<lang>.json`. The value is used verbatim as the file stem, so any code works (`fr`, `de`, `ko`, `ar`, a custom tag,...); `zh_cn` and `zh_tw` are accepted as aliases for `zh_hans` and `zh_hant`. Only `en`, `ja` and the `zh` codes change the overlay's own label language - every other code uses the Latin labels. Default `zh_hans`. |
+| `voice_lang` | `zh_hans` | `NXRT_XC2_VOICE_LANG` | `xc2/src/voice/xc2_voice_overlay.cpp` | Language code for external voice subtitle packs, loaded from `voice_subtitles/<lang>.json`. The runtime uses the configured value as the file stem; `zh_hans`/`zh_cn` and `zh_hant`/`zh_tw` are interchangeable file-stem pairs. The launcher normalizes known aliases and imports filenames lowercase; custom codes contain 1-32 ASCII lowercase letters, digits, underscores or hyphens. Only `en`, `ja` and `zh` codes change the overlay's own label language; other codes use the Latin labels. Default `zh_hans`. |
 | `voice_debug` | `false` | `NXRT_XC2_VOICE_DEBUG` | `xc2/src/voice/xc2_voice_overlay.cpp` | Log unmapped voice cue events (`[MissingCue]`) to aid building subtitle packs. |
 | `voice_max_lines` | `3` | `NXRT_XC2_VOICE_MAX_LINES` | `xc2/src/voice/xc2_voice_overlay.cpp` | Word-wrap budget per subtitle card and bottom dialogue bar (`1..6`, default `3`). Text is wrapped by display width (CJK breaks between characters, Latin at spaces) and the plate grows with the line count; a line that still does not fit is cut with `...`. Raise it to keep longer dialogue instead of shortening the pack text. |
 | `frame_boundary` | `true` | `NXRT_XC2_FRAME_BOUNDARY` | `xc2/src/xc2_boot.cpp` | Drive play-mode frame pacing and low-latency markers from retail 3.0.1 `ml::DevGraphNx::renderSyncSys` (`main+0xb8eaa0`) via `play::frame_boundary_tick()`. Default `true`; set `false` to fall back to pacing in the present call. |
 | `ultrawide` | `auto` | `NXRT_XC2_ULTRAWIDE` | `xc2/src/xc2_boot.cpp` | Adaptive non-16:9 support (`21:9`, `24:10`, `32:9`, `16:10`): `auto` (default) enables native aspect base/render targets (proportionally capped at `3840x2160`), 3D Hor+ camera aspect (`ScnObjCam`), and 16:9 centered 2D UI whenever the window/display aspect is `> 1.85` or `< 1.72` (16:9 stays unchanged); `off` disables non-16:9 overrides. Toggling this key applies live under a fixed upscaler tier, with a short render-target rebuild. The output size follows the window live while it is `auto`; a fixed output size leaves the window alone and the picture is only scaled to it. `console` dynamic resolution and an explicit `[xc2] native_res` or `[gfx]` scale override need a restart. |
-| `draw_distance` | `false` | `NXRT_XC2_DRAW_DISTANCE` | `xc2/src/xc2_gfx_enhance.cpp` | Master toggle for world-object LOD distances (model, prop and `ScnObjMap`), procedural grass radii (`grass_dist_mult`) and NPC/entity spawn distances. Shadow and cascaded-shadow distances are not part of it; they live under `[pbr] world`. Default off (stock distances); F1 > Gameplay toggles it live. |
-| `lod_dist_mult` | `3.0` | `NXRT_XC2_LOD_DIST_MULT` | `xc2/src/xc2_gfx_enhance.cpp` | Model, prop and `ScnObjMap` LOD distance multiplier while `[xc2] draw_distance` is enabled (`1.0..5.0`). |
-| `lod_smart_cap` | `true` | `NXRT_XC2_LOD_SMART_CAP` | `xc2/src/xc2_gfx_enhance.cpp` | Caps scaled far-horizon (`> 360 m`) `ScnObjMap` LOD thresholds so the horizon geometry does not overload. |
-| `lod_affect_shadow` | `false` | `NXRT_XC2_LOD_AFFECT_SHADOW` | `xc2/src/xc2_gfx_enhance.cpp` | Also applies `lod_dist_mult` to the `ScnObjMap` shadow-cascade pass; heavy GPU and CPU cost in towns. |
-| `grass_dist_mult` | `2.0` | `NXRT_XC2_GRASS_DIST_MULT` | `xc2/src/xc2_gfx_enhance.cpp` | Procedural grass and foliage radius multiplier (`1.0..3.5`). It is capped to `2.0` when toggled live without the boot heap expansion. |
-| `grass_heap_extra_mb` | `8` | `NXRT_XC2_GRASS_HEAP_EXTRA_MB` | `xc2/src/xc2_gfx_enhance.cpp` | Extra MiB (`0..16`) added to the procedural grass heap at boot when `[xc2] draw_distance` is on, so the extended multi-ring grass avoids an out-of-memory stop. |
-| `npc_dist_mult` | `2.0` | `NXRT_XC2_NPC_DIST_MULT` | `xc2/src/xc2_gfx_enhance.cpp` | NPC, crowd and `GfObjPop*` spawn and despawn distance multiplier while `[xc2] draw_distance` is enabled (`1.0..4.0`). |
-| `npc_pool_guard` | `true` | `NXRT_XC2_NPC_POOL_GUARD` | `xc2/src/xc2_gfx_enhance.cpp` | Caps background crowd (`1.6x`) and minor field entity (`2.0x`) multipliers while quest and named NPCs keep the full `npc_dist_mult`, so towns never starve nearby NPC actor slots. |
-| `shadow_enhance` | `false` | `NXRT_XC2_SHADOW_ENHANCE` | `xc2/src/xc2_gfx_enhance.cpp` | Master toggle for cascaded environment shadows (up to 4K when enabled at boot), the dedicated character shadow (up to 4K live) and the full-resolution screen-space shadow enhancements. Default off. |
-| `shadow_res_mode` | `2` | `NXRT_XC2_SHADOW_RES_MODE` | `xc2/src/xc2_gfx_enhance.cpp` | Environment cascaded-shadow resolution preset when `[xc2] shadow_enhance` was enabled at boot: `0` vanilla, `1` 2048/2048/2048, `2` 4096/2048/2048, `3` 4096/4096/4096. |
-| `char_shadow_mode` | `2` | `NXRT_XC2_CHAR_SHADOW_MODE` | `xc2/src/xc2_gfx_enhance.cpp` | Dedicated character shadow map (`CharShadowMgr`) preset: `0` vanilla, `1` all 2048, `2` player 4096 and others 2048, `3` all 4096. Rebuilds live without a restart. |
-| `shadow_full_res` | `true` | `NXRT_XC2_SHADOW_FULL_RES` | `xc2/src/xc2_gfx_enhance.cpp` | Clears the half-resolution screen-space shadow flag when `[xc2] shadow_enhance` is active. |
+| `draw_distance` | `false` | `NXRT_XC2_DRAW_DISTANCE` | `xc2/src/xc2_gfx_enhance.cpp` | Legacy fallback alias for `[pbr] world`. The runtime reads it only when `[pbr] world` is absent (not set in `nxrt.ini` or the environment); when `[pbr] world` is set, that key decides. Off by default (stock distances). F1 > Graphics and the launcher control `[pbr] world` instead. |
+| `lod_dist_mult` | `3.0` | `NXRT_XC2_LOD_DIST_MULT` | `xc2/src/xc2_gfx_enhance.cpp` | Model, prop and `ScnObjMap` LOD distance multiplier while `[pbr] world` is on, or while the legacy `[xc2] draw_distance` fallback is active (`1.0..5.0`). F1 > Graphics offers 1.0x, 1.5x, 2.0x, 3.0x, 4.0x and 5.0x. |
+| `lod_smart_cap` | `true` | `NXRT_XC2_LOD_SMART_CAP` | `xc2/src/xc2_gfx_enhance.cpp` | While `[pbr] world` (or the legacy fallback) is on, caps scaled far-horizon (`> 360 m`) `ScnObjMap` LOD thresholds; chunks that were already farther than 360 m keep their stock distance. |
+| `lod_affect_shadow` | `false` | `NXRT_XC2_LOD_AFFECT_SHADOW` | `xc2/src/xc2_gfx_enhance.cpp` | Also applies `lod_dist_mult` to the `ScnObjMap` shadow-cascade pass while `[pbr] world` (or the legacy fallback) is on; heavy GPU and CPU cost in towns. |
+| `npc_dist_mult` | `1.0` | `NXRT_XC2_NPC_DIST_MULT` | `xc2/src/xc2_gfx_enhance.cpp` | NPC, crowd and `GfObjPop*` spawn and despawn distance multiplier while `[pbr] world` is on, or while the legacy `[xc2] draw_distance` fallback is active (`1.0..4.0`). The default is `1.0` (stock) because scaling field-entity spawn and despawn radii can exhaust the fixed actor pool and keep quest NPCs, Unique Monsters, or quest enemy waves from spawning. |
+| `npc_pool_guard` | `true` | `NXRT_XC2_NPC_POOL_GUARD` | `xc2/src/xc2_gfx_enhance.cpp` | When `[xc2] npc_dist_mult` is above `1.0`, keeps field entities at `1.0x`, caps background crowd NPCs at `1.25x`, and lets named NPCs use the full multiplier, so the actor pool is not exhausted. |
 
 #### F1 page rows
 
@@ -237,7 +235,22 @@ a change applies while the game runs. The launcher's In-Game Features page edits
 | `voice_subs` | `voice_subtitles` | `F5` toggles the subtitles, `Ctrl+F5` opens the history and `Shift+F5` cycles the density. |
 | `party_sw` | `party_switch` | Hold `LB` with a face button; the keyboard binds are on the Controls tab. |
 | `wardrobe` | `wardrobe` | The outfit rows appear below the toggle. |
-| `draw_dist` | `draw_distance` | The toggle is the only control. |
+
+The Graphics tab has the `pbr_light` toggle for `[pbr] lighting` and the `pbr_world` toggle for
+`[pbr] world`, shown as World LOD, grass and shadows (experimental). While `pbr_world` is on, the
+tab shows the grass, shadow, LOD and NPC rows:
+
+| F1 row | Key | In-game control |
+|---|---|---|
+| `pbr_world` | `[pbr] world` | Master toggle for the world LOD, grass, shadow and NPC overrides. |
+| `pbr_grass` | `[pbr] grass_distance` | Grass distance slider, `0.5` to `4.0`; the full distance arrives with the next area load after the switch is turned on. |
+| `pbr_shadow_dist` | `[pbr] shadow_distance` | Shadow distance slider, `0.5` to `2.5`. |
+| `pbr_shadow_res` | `[pbr] shadow_quality` | Shadow quality choices `1x`, `2x` and `4x` (`1024`, `2048` and `4096`); a value set in between in the Graphics Tuner is shown as is. |
+| `draw_lod_mult` | `[xc2] lod_dist_mult` | Model and map LOD multiplier, `1.0x` to `5.0x`. |
+| `draw_lod_cap` | `[xc2] lod_smart_cap` | 360 m far-horizon cap, on or off. |
+| `draw_lod_shw` | `[xc2] lod_affect_shadow` | Scale shadow-pass geometry LOD, on or off. |
+| `draw_npc_mult` | `[xc2] npc_dist_mult` | NPC, crowd and field-entity spawn distance, `1.0x` to `4.0x`. |
+| `draw_npc_guard` | `[xc2] npc_pool_guard` | Actor pool guard, on or off. |
 
 ### `[account]`
 
@@ -363,6 +376,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `corner` | `top_left` | `none (controls.ini only)` | `src/gfx/overlay.cpp` | `top_left`, `top_right`, `bottom_left` or `bottom_right`. |
 | `detail` | `1` | `none (controls.ini only)` | `src/gfx/overlay.cpp` | `0` shows the frame rate only, `1` adds the frame time, and `2` also shows the 1% low (the frame rate of the slowest 1% of frames in the last 5 seconds) and the worst frame time in the last half second. The numbers refresh four times a second. |
 | `in_screenshots` | `0` | `none (controls.ini only)` | `src/gfx/overlay.cpp` | `0`: a frame being captured (the test tooling's `@shot`, `[nvn] shot_frames`, or the boot screenshots) is drawn without the counter. `1`: the counter appears in the picture. The self-test step `set:fps_in_shots=1` switches it. |
+| `menu_lang` | `en` | `none (controls.ini only)` | `src/gfx/play/play_config.cpp`, `src/core/ui_language.cpp` | Language of the in-game overlay menu: `en` (English) or `zh` (Simplified Chinese). The F1 settings page, the Xenoblade 2 navigation chrome, the Graphics Tuner and the detailed counter follow it. When the key is absent the overlay menu uses English. An explicit selection is preserved, including `zh`; loading does not rewrite the file. On save, `zh-hans`, `chinese` and `simplifiedchinese` normalize to canonical `zh`, `en` and `english` normalize to `en`, and an unsupported value uses English. The host display language, `[system] language` and the standalone launcher interface language (including its `[gfx] ui_language` mirror) do not select the overlay menu language. |
 
 ### `[screenshot]`
 
@@ -480,8 +494,15 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
-| `path` | `nxrt.log` | `NXRT_LOG_PATH` | `src/diag/log.cpp` | Log file. An empty value writes no file. |
+| `path` | `nxrt.log` | `NXRT_LOG`, `NXRT_LOG_PATH` | `src/diag/log.cpp` | Log file. An empty value writes no file. The runtime checks `NXRT_LOG` first, then `NXRT_LOG_PATH` or `[log] path`, then the launch plan's `--log` argument; when none is set it uses `nxrt.log` in the working directory. |
 | `level` | `info` | `NXRT_LOG_LEVEL` | `src/diag/log.cpp` | Lowest level written: `error`, `warn`, `info`, `debug`, `trace`, or `0` to `4`. An unrecognised value keeps the level set in code. |
+
+The runtime writes the first occurrence of each tracked severity, tag and formatted message, then
+counts matching repetitions. It emits a cumulative count after 4,096 additional repeats, when an
+entry is evicted, or on an explicit flush or shutdown. Up to 1,024 recently seen messages are
+tracked. Messages are compared after the normal formatting and 2,000-byte length limit; distinct
+messages that differ only past that boundary share a key. This does not impose a total log-size
+limit, and the first occurrence keeps its normal line format.
 
 ### `[media]`
 
@@ -494,7 +515,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `movie_lookahead` | `true` | `NXRT_MEDIA_MOVIE_LOOKAHEAD` | `src/media/movie_mf.cpp` | When every selected track reaches its end, the reader is positioned at the start and the first samples are decoded ahead, so `SeekTo(0)` of a looping movie swaps them in at once. |
 | `movie_async_close` | `true` | `NXRT_MEDIA_MOVIE_ASYNC_CLOSE` | `src/media/movie_mf.cpp` | The extractor destructor returns at once; a short-lived thread joins the reader thread and releases the Media Foundation objects instead of blocking the caller. |
 | `video_decoder` | `library` | `NXRT_MEDIA_VIDEO_DECODER` | `src/media/video_codec.cpp` | `library` decodes VP9/VP8/AV1 on the host, `guest` leaves it to the game's own code, `hle`/`host` replace the library's `movie::VideoDecoder` with the CPU-frame one (experimental: the player must consume CPU frames, which XC2's does not), `off` disables video. |
-| `video_decoder_threads` | `0` | `NXRT_MEDIA_VIDEO_DECODER_THREADS` | `src/media/video_codec.cpp` | Decoder threads, clamped to 1..16; 0 means half the cores. |
+| `video_decoder_threads` | `0` | `NXRT_MEDIA_VIDEO_DECODER_THREADS` | `src/media/video_codec.cpp` | Decoder worker count (1-16). A nonpositive value selects half the reported hardware threads, with a minimum of four and a maximum of eight. Title defaults may override the generic default. |
 | `movie_timer_poke` | `1` | `NXRT_MEDIA_MOVIE_TIMER_POKE` | `src/media/movie_trace.cpp` | Keep the player's timer alive while a movie runs; without it the picture freezes for seconds. |
 | `movie_pts_shift_ms` | `0` | `NXRT_MEDIA_MOVIE_PTS_SHIFT_MS` | `src/media/video_codec.cpp` | Audio/video offset handed to the player, in milliseconds. `0`: no offset. Raise it when a device runs far enough behind that the picture leads the sound. |
 | `movie_audio` | `1` | `NXRT_MEDIA_MOVIE_AUDIO` | `src/media/movie_adec.cpp` | Decode the film's own audio track on the host. Requires a runtime built with libvorbis (`NXRT_HAVE_VORBIS=1`). |
@@ -540,7 +561,7 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `accept_unlinked` | `true` | `NXRT_NVN_ACCEPT_UNLINKED` | `src/gfx/nvn/api_program.cpp` | `nvnProgramSetShaders` returns success for a program whose shader block is missing from the shader cache (the program stays unlinked, its draws are skipped). `false` returns failure, which makes the game rebuild that shader on every bind. Read once. |
 | `cmdmem_callback` | `true` | `NXRT_NVN_CMDMEM_CALLBACK` | `src/gfx/nvn/api_cmdbuf.cpp` | A recording that runs out of the command or control memory the game added (the console usage is modelled per record) calls the game's command buffer memory callback, on the recording thread after the NVN call, so the game adds memory itself. `false` never calls it: such lists go in the buffer's overflow ring. Read once. |
 | `pool_view` | `true` | `NXRT_NVN_POOL_VIEW` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Import a memory pool for the GPU through a small private view of the heap section instead of the pool's own address in the multi-gigabyte primary view. `false` for before/after runs. Read once. |
-| `pool_mirror` | `on` | `NXRT_NVN_POOL_MIRROR` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Also the launcher's and the F1 page's "Faster GPU memory" (`[display] fast_gpu_memory` in controls.ini), which applies when this key is not set. `on` (default): a memory pool that draws read vertices, indices or uniform blocks from gets a device-local copy, so draws stop reading host memory over PCIe. Pages are copied at the start of a submission after a draw wanted them; the CPU's writes are seen by page protection (`src/mem/write_watch.cpp`) and the GPU's by the replay, and a page that changed is read from the pool until it is copied again. A pool whose writes cannot be tracked (outside the heap's primary view, or `pool_view = false`) gets no copy. `off`: draws read the pools in host memory. Read once. |
+| `pool_mirror` | `on` | `NXRT_NVN_POOL_MIRROR` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Also the F1 page's "Faster GPU memory" (`[display] fast_gpu_memory` in controls.ini), which applies when this key is not set. The launcher does not expose `pool_mirror`; its Graphics page exposes `mirror_capture` and `present_ahead` instead. `on` (default): a memory pool that draws read vertices, indices or uniform blocks from gets a device-local copy, so draws stop reading host memory over PCIe. Pages are copied at the start of a submission after a draw wanted them; the CPU's writes are seen by page protection (`src/mem/write_watch.cpp`) and the GPU's by the replay, and a page that changed is read from the pool until it is copied again. A pool whose writes cannot be tracked (outside the heap's primary view, or `pool_view = false`) gets no copy. `off`: draws read the pools in host memory, and `mirror_capture` is off even when set to `on` or `auto`. Read once. |
 | `compute_out_lazy` | `true` | `NXRT_NVN_COMPUTE_OUT_LAZY` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Compute results written into the pool copy stay there after their submission, their pages guarded (no access for the CPU): draws read the copy, other GPU readers get them copied back first, and the CPU's first touch (or nvnMemoryPool/BufferInvalidateMappedRange) copies them back on demand; pages the CPU read once go back at the end of every submission. `false`: every result goes back at the end of its submission and before any non-dispatch command. Stats: the `compute out` line every 10 s. |
 | `tex_write_watch` | `true` | `NXRT_NVN_TEX_WRITE_WATCH` | `src/gfx/nvn/nvn_gpu_texture.cpp` | A texture in a CPU_UNCACHED memory pool is written by the game without FlushMappedRange (the console's CPU writes are coherent). After its upload its storage pages are made read-only (`src/mem/write_watch.cpp`); at the start of each submission the pages the CPU wrote since count as flushed, and the textures there are uploaded again before their next use. ACNH's glyph cache needs it (new characters drew as nothing). `false`: off. Read once. |
 | `pool_mirror_mb` | `from the card` | `NXRT_NVN_POOL_MIRROR_MB` | `src/gfx/nvn/nvn_gpu_pool.cpp`, `nvn_mirror_cap.h` | Most video memory the pool copies may take in all; a pool that would go over it stays in host memory. Not set: a quarter of the largest device-local heap, at most 8192 MiB, and no copies at all under 4 GiB of video memory. A value set here wins (0: no copies). The chosen cap is logged (`nvn.pool: pool copies: cap...`). Read once. |
@@ -554,11 +575,12 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `pass_barriers` | `tracked` | `NXRT_NVN_PASS_BARRIERS` | `src/gfx/nvn/nvn_replay.cpp`, `nvn_gpu.cpp` | Also the launcher's and the F1 page's "Fewer GPU pipeline waits" (`[display] fewer_gpu_waits` in controls.ini), which applies when this key is not set. `tracked` (default): a render pass that only wrote its attachments ends without a full barrier (the following pass that uses those images gets the barrier it needs), and image layout changes wait only for the stages of the old layout instead of all commands. `full`: a barrier on all commands and all memory after every pass. Read once. |
 | `gpuperf_ab` | `0` | `NXRT_NVN_GPUPERF_AB` | `src/gfx/nvn/nvn_replay.cpp` | Measurement only. N > 0: `pool_mirror` and `pass_barriers` are off in even windows of N presents and as set in odd ones, so one run compares both (trace marks `gpuperf.on` / `gpuperf.off`). Read once. |
 | `tex_prep` | `true` | `NXRT_NVN_TEX_PREP` | `src/gfx/nvn/nvn_texprep.cpp` | Prepare the upload data of block-compressed textures (hash, BC7 cache read, untile) on worker threads as soon as the game initializes the texture, instead of on the render thread at its first use. A result is used only if no CPU write was reported since and the storage still hashes the same. `false` for before/after runs. Read once. |
-| `tex_prep_threads` | `0` | `NXRT_NVN_TEX_PREP_THREADS` | `src/gfx/nvn/nvn_texprep.cpp` | Worker threads for `tex_prep`; 0 is a third of the hardware threads, 2 to 8. |
+| `tex_prep_threads` | `0` | `NXRT_NVN_TEX_PREP_THREADS` | `src/gfx/nvn/nvn_texprep.cpp` | Worker threads for `tex_prep`; 0 selects one worker per six logical hardware threads, clamped to a minimum of two and a maximum of four. |
 | `tex_prep_mb` | `512` | `NXRT_NVN_TEX_PREP_MB` | `src/gfx/nvn/nvn_texprep.cpp` | Most data, in MB, that finished or queued background results hold at once. Over it, the oldest unused results are dropped and the render thread prepares those textures itself. |
 | `test_throw_every` | `0` | `NXRT_NVN_TEST_THROW_EVERY` | `src/gfx/nvn/nvn_gpu.cpp` | Tests only: every Nth recorded submission and every Nth present throws `std::bad_alloc` on the render thread, to check that a failed render job costs one frame (an empty submission still signals its serial; the present counter is released) and nothing hangs. `0` = off. |
 | `tex_prep_min_kb` | `8` | `NXRT_NVN_TEX_PREP_MIN_KB` | `src/gfx/nvn/nvn_texprep.cpp` | Textures with less storage than this are prepared on the render thread (the hand-over costs more than the work). |
 | `tex_prep_early_kb` | `64` | `NXRT_NVN_TEX_PREP_EARLY_KB` | `src/gfx/nvn/nvn_texprep.cpp` | Textures with at least this much storage are prepared as soon as they are registered in a texture pool (and, if sparse, after every batch of tile writes); smaller ones only when a command list binds their handle. Default 64 KiB: mid-sized textures are prepared ahead of the frame that first binds them, which spreads a scene-entry or film-return upload burst. |
+| `tex_prep_stage_kb` | `1024` | `NXRT_NVN_TEX_PREP_STAGE_KB` | `src/gfx/nvn/nvn_texprep.cpp` | Results of at least this size, in KiB, are copied into an upload buffer by the preparation worker; this serialises host-visible buffer allocation instead of leaving it to the render thread during scene streaming. `0` disables staging (results are never copied by the job). `tex_prep_verify` bypasses staging. Read at start. |
 | `tex_prep_log` | `false` | `NXRT_NVN_TEX_PREP_LOG` | `src/gfx/nvn/nvn_gpu_texture.cpp` | One log line per texture upload: format, size, and whether the data came from a background job or was prepared on the render thread, with the time spent. |
 | `tex_prep_verify` | `false` | `NXRT_NVN_TEX_PREP_VERIFY` | `src/gfx/nvn/nvn_texprep.cpp` | Test aid: every background result is compared with a fresh preparation on the render thread; a difference is logged as an error and the fresh data is used. |
 | `log_first_calls` | `3` | `NXRT_NVN_LOG_FIRST_CALLS` | `src/gfx/nvn/nvn_loader.cpp` | Calls of each unimplemented NVN entry point logged at Info; later calls are counted and logged at Trace. |
@@ -630,12 +652,12 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 | `trace_snap_cs` | `empty` | `NXRT_NVN_TRACE_SNAP_CS` | `src/gfx/nvn/nvn_replay.cpp` | Comma list of compute-shader hash prefixes. After every dispatch of the traced frame with one of them, the textures and images it binds are copied to `snap_c<dispatch>_<hash>_t<id>_<format>.png` (float formats also as `.png.bin`, the texel bytes). |
 | `trace_tex_events` | `0` | `NXRT_NVN_TRACE_TEX_EVENTS` | `src/gfx/nvn/nvn_texture_registry.cpp` | `1`: logs the life of the 128 x 128 textures with six layers and eight levels at Info under `nvn.tev`: creation, CPU writes, uploads and copies. |
 | `async_submit` | `true` | `NXRT_NVN_ASYNC_SUBMIT` | `src/gfx/nvn/nvn_gpu.cpp` | Queue command lists for ordered recording and submission on the render thread without waiting for replay. `false` waits for the queued work to be processed. Read at start. |
-| `present_ahead` | `1` (title overrides apply) | `NXRT_NVN_PRESENT_AHEAD` | `src/gfx/nvn/nvn_gpu.cpp` | Maximum queued presents before applying back pressure (0–3). `0` waits for each present replay; `auto` selects `1` when mirror capture is enabled and `0` otherwise. Read at start. |
-| `mirror_capture` | `false (supported titles: auto)` | `NXRT_NVN_MIRROR_CAPTURE` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Capture CPU writes to mirrored pool pages in submission order so the renderer can use the captured bytes while the game proceeds. `auto` enables capture if the mirror budget meets the minimum. `on` forces capture and can increase memory use. Ranges that cannot be served by the mirror fall back to the ordinary pool path; not every resource access is isolated from later guest writes. Read at start. |
+| `present_ahead` | `auto` (all four titles; compiled fallback `1`) | `NXRT_NVN_PRESENT_AHEAD` | `src/gfx/nvn/nvn_gpu.cpp` | Maximum queued presents before applying back pressure, from `0` to `3`. `auto` selects `1` when mirror capture is enabled and `0` otherwise; Xenoblade 3 restricts the `auto` lead to NVIDIA, so AMD and Intel keep `0` even when capture is on. An explicit integer is clamped to `0`-`3` and wins. Read at the first present. The launcher's Graphics page exposes this as `settings.present_ahead` (`Auto`, `0`-`3`); the control is restart-required and applies at the next game start. |
+| `mirror_capture` | `auto` (all four titles; compiled fallback `off`) | `NXRT_NVN_MIRROR_CAPTURE` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Capture CPU writes to mirrored pool pages in submission order so the renderer can use the captured bytes while the game proceeds. `auto` resolves on only when `[nvn] pool_mirror` is not `off` and the capture budget meets the 1536 MiB minimum (a quarter of video memory on a discrete GPU, at most 8192 MiB, with Xenoblade 3's 2048 MiB integrated override on a ≥16 GiB shared-memory GPU); otherwise off. On NVIDIA cards that meet the budget the shipped defaults therefore resolve to capture on and, where `present_ahead` is `auto`, a lead of `1`; AMD and Intel keep the same budget-based auto (Xenoblade 3's `present_ahead = auto` remains `0` there). An explicit `on` forces capture and can increase memory use, but `pool_mirror = off` still turns it off. Ranges that cannot be served by the mirror fall back to the ordinary pool path; a binding larger than the 64 MiB cap (or crossing a chunk tail) reads live guest memory, so not every resource access is isolated from later guest writes. Read at start. The launcher's Graphics page exposes this as `settings.mirror_capture` (`Auto`, `On`, `Off`); the control is restart-required and applies at the next game start. `pool_mirror` itself is not exposed there. |
 | `acquire_wait` | `auto` | `NXRT_NVN_ACQUIRE_WAIT` | `src/gfx/nvn/api_device.cpp` | Whether acquiring a window texture waits for the GPU to finish the frame that last used it: `on`, `off`, or `auto` (off while `[nvn] mirror_capture` is on: each submission then reads the CPU's bytes as they were at its submit call, and the wait only took the game's frame lead away). |
 | `mirror_capture_at` | `submit` | `NXRT_NVN_MIRROR_CAPTURE_AT` | `src/gfx/nvn/nvn_gpu_pool.cpp` | With `mirror_capture`: where the CPU's writes are captured. `submit`: on the game thread at the submit call; `replay`: when the render thread replays the submission (cheaper for the game thread, but the GPU can see newer bytes). Read at start. |
-| `mirror_gfx_storage_writeback` | `true (XC2 NS2, XC3 NS2, XC1 DE: false)` | `NXRT_NVN_MIRROR_GFX_STORAGE_WRITEBACK` | `src/gfx/nvn/nvn_replay.cpp` | With `mirror_capture`: `true` copies a graphics-stage storage write back into the pool at the end of its submission and leaves those pages out of the next capture. `false` keeps the write in the capture copy: nothing is written back, the CPU's pages are not excluded from the next capture, and the copy is the only place the written bytes live. XC2 NS2, XC3 NS2 and XC1 DE turn it off because their particle and effect ranges are also written by the CPU; the write-back put the old range over the CPU's next-frame words (the waterfall-mist blink). Read at start. |
-| `mirror_gfx_subpage` | `true` | `NXRT_NVN_MIRROR_GFX_SUBPAGE` | `src/gfx/nvn/nvn_gpu_pool.cpp` | When `mirror_gfx_storage_writeback` is off, write back (via normal `cap_note_write` + in-flight exclusion) only the unaligned `< 4 KiB` head/tail boundary sub-pages of graphics-written SSBOs that overlap a live per-vertex vertex buffer (`kReadVertex`, `divisor == 0`) and have no actively CPU-written interior full pages, such as XC2's facial morph VBs. Neighbouring CPU UBO writes on the same 4 KiB page then copy fresh morphed vertices instead of stale rest-pose host memory, while leaving instanced/CPU+GPU particle SSBOs (`4b4ac1c47435416a`) and non-VB gates (such as the 16 B movie draw-once gate `1c5c6103b8077dba`) untouched. Read at start. |
+| `mirror_gfx_storage_writeback` | `true (XC2 NS2, XC3 NS2, XC1 DE: false)` | `NXRT_NVN_MIRROR_GFX_STORAGE_WRITEBACK` | `src/gfx/nvn/nvn_replay.cpp` | With `mirror_capture`: `true` copies a graphics-stage storage write back into the pool at the end of its submission and leaves those pages out of the next capture. `false` keeps the write in the capture copy: nothing is written back, the CPU's pages are not excluded from the next capture, and the copy is the only place the written bytes live. XC2 NS2, XC3 NS2 and XC1 DE turn it off because their particle and effect ranges are also written by the CPU; the write-back put the old range over the CPU's next-frame words. Read at start. |
+| `mirror_gfx_subpage` | `true` | `NXRT_NVN_MIRROR_GFX_SUBPAGE` | `src/gfx/nvn/nvn_gpu_pool.cpp` | When `mirror_gfx_storage_writeback` is off, write back (through the normal capture note and in-flight exclusion) only the unaligned sub-4 KiB head/tail boundary parts of 4 KiB pages of graphics-written storage buffers that overlap a live per-vertex vertex buffer (`kReadVertex`, `divisor == 0`) and have no actively CPU-written interior full page. Neighbouring CPU UBO writes on the same 4 KiB page then copy fresh vertex data instead of stale host memory. Fully CPU-written pages, instanced streams and other buffers are left alone. Read at start. |
 | `mirror_cpu_snapshot` | `true` | `NXRT_NVN_MIRROR_CPU_SNAPSHOT` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Pages a mirror copies, and pool reads that have no copy, are snapshotted from game memory at replay into upload memory instead of read by the GPU live. Read at start. |
 | `pool_chunk_unviewed` | `false` | `NXRT_NVN_POOL_CHUNK_UNVIEWED` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Big pools without a private view are imported in chunks too: on by default for NVIDIA, and on AMD/Intel when mirror_capture is active (disjoint 32 MiB chunks). Set to false to force whole-pool imports. Read at start. |
 | `pool_mirror_shader_code` | `true` | `NXRT_NVN_POOL_MIRROR_SHADER_CODE` | `src/gfx/nvn/nvn_gpu_pool.cpp` | Pools flagged SHADER_CODE get a device-local copy (XC2 NS2 keeps its mesh data in 500-640 MiB SHADER_CODE pools). Read at start. |
@@ -668,7 +690,36 @@ embedded FidelityFX shaders and needs no DLL. When NGX was not built in, `dlss` 
 |---|---|---|---|---|
 | `force_enable` | `false` | `NXRT_PBR_FORCE_ENABLE` | `src/gfx/extras/extras_state.cpp` | Legacy alias that forces the experimental PBR lighting pipeline on at startup and locks the F1 > Graphics switch for the run. Prefer `[pbr] lighting`; the environment variable does the same. |
 | `lighting` | `false` | `NXRT_PBR_FORCE_ENABLE` | `src/gfx/extras/extras_state.cpp` | Master switch for the experimental PBR lighting pipeline (SSGI, SSR, XeGTAO, contact shadows and temporal denoise). Off by default, so the frame follows the stock render path with no PBR pass; every hook is gated on this switch. F1 > Graphics toggles it live and writes this key; the detail sliders, debug views, A/B split and presets stay on the End panel. `NXRT_PBR_FORCE_ENABLE=1` forces it on for a scripted run. |
-| `world` | `false` | `NXRT_CSM_FORCE_ENABLE` | `src/gfx/extras/extras_state.cpp` | Master switch for the world-side overrides that pair with the PBR composite: model and prop LOD distance, procedural grass streaming, cascaded shadow maps, D32 shadow depth, the SunShadowMask soft filter and cloud-shadow shaping. Off by default, so the stock world path is used. F1 > Graphics toggles it live and writes this key, independently of `[pbr] lighting`. `NXRT_CSM_FORCE_ENABLE=1` forces it on for a scripted run. |
+| `world` | `false` | `NXRT_CSM_FORCE_ENABLE` | `src/gfx/extras/extras_state.cpp` | Master switch for the world-side overrides: model, prop and `ScnObjMap` LOD distance (`[xc2] lod_dist_mult`), optional NPC, crowd and field-entity spawn distance (`[xc2] npc_dist_mult`), multi-ring procedural grass streaming and distance (`[pbr] grass_distance`), cascaded shadow maps with shadow distance and quality (`[pbr] shadow_distance`, `[pbr] shadow_quality`), D32 shadow depth, the SunShadowMask soft filter, PCSS contact-hardening shadows, true sun angle and cloud-shadow shaping. Off by default, so the stock world path is used. F1 > Graphics toggles it live and writes this key, independently of `[pbr] lighting`; the legacy `[xc2] draw_distance` key is read only when this key is absent. `NXRT_CSM_FORCE_ENABLE=1` forces the shadow side on at startup and locks the switch for a scripted run. |
+| `grass_distance` | `1.6` | `NXRT_PBR_GRASS_DISTANCE` | `src/gfx/extras/extras_state.cpp`, `xc2/src/xc2_boot.cpp` | Grass and plant draw distance while `[pbr] world` is on (`0.5..4.0`; stock `1.0`). F1 > Graphics shows it under the World switch, and the Graphics Tuner (End panel) edits the same value. Right after the World switch is turned on, the full distance arrives with the next area load. |
+| `shadow_distance` | `1.5` | `NXRT_PBR_SHADOW_DISTANCE` | `src/gfx/extras/extras_state.cpp` | Shadow draw distance while `[pbr] world` is on (`0.5..2.5`; stock `1.0`): moves the cascade splits and the shadow cache range together. Farther costs more GPU time. F1 > Graphics and the Graphics Tuner (End panel) edit it. |
+| `shadow_quality` | `2` | `NXRT_PBR_SHADOW_QUALITY` | `src/gfx/extras/extras_state.cpp` | Shadow map resolution multiplier while `[pbr] world` is on (`1..4`; `1` is the stock 1024 map, `2` is 2048 and `4` is 4096). F1 > Graphics offers `1x`, `2x` and `4x`; an intermediate value set in the Graphics Tuner is read as is. `NXRT_CSM_FORCE_RES` overrides it at startup. |
+| `tex_override` | `false` | `NXRT_PBR_TEX_OVERRIDE` | `src/gfx/extras/extras_state.cpp`, `src/gfx/nvn/nvn_replay.cpp` | Optional texture replacement (T3), off by default. When on, the runtime indexes matching `.dds` and `.png` overrides by 16-hex texture hash and uses them when a matching texture is sampled; enabling it triggers a scan. The End panel's T3 checkbox toggles it live and writes this key, and the Hot Reload button rescans. While off, the runtime scans nothing and applies no overrides. Read once at startup; later changes from the End panel are kept in memory and written back to this key. |
+| `tex_override_dir` | `empty` (`<install>/tex_override`) | `NXRT_PBR_TEX_OVERRIDE_DIR` | `src/gfx/nvn/nvn_replay.cpp`, `src/gfx/extras/pbr_overlay.cpp` | Folder searched for texture overrides. Empty uses `<install>/tex_override`: the runtime checks a `tex_override` directory in its working directory first, then the parent of `[fs] save_dir` when that path has one. The legacy `NXRT_TEX_OVERRIDE_DIR` environment variable is still honored when this key and its environment override are empty. A relative path resolves against the runtime working directory. Applies at the next scan or start. |
+| `workbench` | `false` | `NXRT_PBR_WORKBENCH` | `src/gfx/extras/extras_state.cpp`, `src/gfx/extras/pbr_overlay.cpp`, `src/gfx/nvn/nvn_replay.cpp` | Enables PBR Workbench discovery and launch from the End panel and the `scene_scan/workbench_cmd.json` command bridge. Off by default; when off the runtime polls no command file and shows no Workbench button. The Workbench launches with the verified managed Python payload, which bundles Pillow and numpy; no user Python installation is required. Read once at start. |
+
+#### Texture override packs
+
+The runtime reads overrides from `[pbr] tex_override_dir` when set, from the legacy
+`NXRT_TEX_OVERRIDE_DIR` environment variable when that key and its environment override are empty,
+or from the default `<install>/tex_override` folder. A texture override is a loose file or a file
+in a pack folder named `<16-hex-hash>*.dds` or `<16-hex-hash>*.png`, where the leading 16 hex
+digits are the texture content hash. The runtime reads the root folder and its pack subfolders:
+
+- Root loose files always win over packs.
+- `_order.json` optionally lists pack folder names in `order` (the first entry wins conflicts)
+  and in `disabled`.
+- `pack.json` in a pack folder optionally supplies `name`, `priority` and `enabled` metadata.
+  Packs not listed in `_order.json` load in ascending `(priority, folder name)` order, and an
+  `enabled = false` pack is skipped unless `_order.json` lists it in `order`.
+- At the same layer, a DDS file beats a PNG file.
+- Folders whose names start with `.` or end in `_disabled` or `.disabled` are ignored.
+
+DDS files support uncompressed RGBA8 and BGRA8 and the BC1, BC2, BC3, BC4, BC5 and BC7 block
+formats, from DX10 headers or the legacy FourCC and 32-bit channel masks. The runtime inherits
+sRGB or UNORM from the source texture. PNG files are uploaded as RGBA8 with a full mip chain.
+Cubemaps, volume textures, arrays and truncated level-0 data are rejected. With `[pbr] tex_override`
+off, the folder is not scanned and no override is applied.
 
 ### `[picture]`
 
@@ -865,6 +916,17 @@ The launcher (upstream `settings.rs`) writes a baseline and owns these paths:
 - `[xc2] fps`, `[xc2] nav_overlay`, `[xc2] nav_picker`, `[xc2] nav_color`, `[xc2] voice_subtitles`,
   `[xc2] voice_lang`, `[xc2] voice_max_lines`, `[xc2] voice_debug`
 - `[system] language`, `[media] video_decoder`, `[media] movie_timer_poke`, `[media] movie_pts_wallclock`
+
+The Graphics page also edits `[nvn] mirror_capture` (`settings.mirror_capture`, `auto`/`on`/`off`)
+and `[nvn] present_ahead` (`settings.present_ahead`, `auto`/`0`-`3`). The writer adds a key only
+when the player changes it, and both controls are restart-required and apply at the next game
+start.
+
+The In-Game Features page also edits the Xenoblade 2 world and texture settings: `[pbr] world`,
+`grass_distance`, `shadow_distance`, `shadow_quality`, `tex_override`, `tex_override_dir`,
+`workbench`, and `[xc2] lod_dist_mult`, `lod_smart_cap`, `lod_affect_shadow`, `npc_dist_mult`,
+`npc_pool_guard`. These controls are restart-required and apply at the next game start. The
+legacy `[xc2] draw_distance` fallback is not exposed.
 
 The Character Customization page also writes `[xcx] body_avatar_bust` and `[xcx] body_<pc_id>_bust`
 through `character_prefs::write_bust_prefs`, which changes only the edited keys and preserves every

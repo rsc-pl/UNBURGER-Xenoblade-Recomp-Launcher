@@ -6,7 +6,8 @@
 # chrome language with nxrt::ui::language() (controls.ini [fps] menu_lang) instead of the title's
 # [system] language slot. build_native_boot.sh applies the same patch to the production copy; this
 # file applies it to a build-tree copy and runs the real consumer (make_picker_callbacks ->
-# nav_strings) under three fresh processes: F1 zh, F1 en, and an unset key (host locale).
+# nav_strings) under four fresh processes: F1 zh, F1 en, the UNBURGER terminology contract, and an
+# unset key whose host-locale case proves the absent key defaults to English regardless of process locale.
 #
 # The test is deliberately not restricted to the accessor: it calls the patched upstream consumer,
 # so an upstream update that breaks the patch fails the gate instead of silently losing the fix.
@@ -58,8 +59,9 @@ if(NXRT_BUILD_TESTS AND NXRT_XC2_NAV_TEST)
 
     # Four CTest entries, four processes: the overlay resolves its table per call, but the runtime
     # terminology cache and the explicit contract are process-wide, so each variant starts clean.
-    # The game slot stays Japanese in every case; only [fps] menu_lang (and, for "host", the
-    # process locale) and the explicit terminology contract change.
+    # The game slot stays Japanese in every case; only [fps] menu_lang and the explicit terminology
+    # contract change. The "host" case runs with a Chinese process locale and an unset key to prove
+    # absence defaults to English regardless of process locale.
     foreach(_case zh en host unburger)
         add_test(NAME "xc2_nav_ui_language_${_case}"
                  COMMAND nxrt_xc2_nav_tests xc2_nav_ui_language)

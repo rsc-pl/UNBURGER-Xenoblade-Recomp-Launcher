@@ -745,7 +745,7 @@ fn setting_json_value(def: &SettingDef, value: &str) -> serde_json::Value {
     }
 }
 
-fn baseline_game_ini_text() -> String {
+pub(crate) fn baseline_game_ini_text() -> String {
     let mut ini = Ini::parse(
         "; nxrt.ini: settings of the XC2 NS2 recomp runtime. The launcher writes the [fs] and [aoc] paths and the keys the settings page owns; every other line is left as it is.\n",
     );
@@ -765,24 +765,16 @@ fn baseline_game_ini_text() -> String {
 }
 
 fn write_atomic(path: &Path, text: &str) -> Result<(), SettingsError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| SettingsError::Io {
-            path: parent.to_path_buf(),
-            message: error.to_string(),
-        })?;
-    }
-    let temp = PathBuf::from(format!("{}.tmp", path.display()));
-    fs::write(&temp, text).map_err(|error| SettingsError::Io {
-        path: temp.clone(),
-        message: error.to_string(),
-    })?;
-    fs::rename(&temp, path).map_err(|error| {
-        let _ = fs::remove_file(&temp);
-        SettingsError::Io {
+    // Use a unique temporary file to avoid collisions between launcher and Setup processes.
+    // Replace the destination atomically, with bounded retries on Windows.
+    use crate::platform::fs::{HostFs, SystemHostFs};
+
+    SystemHostFs
+        .atomic_write(path, text.as_bytes())
+        .map_err(|error| SettingsError::Io {
             path: path.to_path_buf(),
             message: error.to_string(),
-        }
-    })
+        })
 }
 
 /// Read a `launch.env` body into a map. Comments and lines without `=` are ignored; a repeated
@@ -975,6 +967,64 @@ mod tests {
     }
 
     #[test]
+    fn renderer_controls_round_trip_and_leave_explicit_values_alone() {
+        let root = temp_root("renderer-controls");
+        fs::create_dir_all(&root).unwrap();
+        let paths = SettingsPaths::from_install_root(&root);
+        // Missing keys show the runtime's vendor-aware default.
+        assert_eq!(
+            read_settings(&paths).value("settings.mirror_capture"),
+            Some("auto")
+        );
+        assert_eq!(
+            read_settings(&paths).value("settings.present_ahead"),
+            Some("auto")
+        );
+
+        // A value the player wrote is read back and survives a change to the other key.
+        fs::write(
+            &paths.nxrt_ini,
+            "[nvn]\nmirror_capture = off\npresent_ahead = 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_settings(&paths).value("settings.mirror_capture"),
+            Some("off")
+        );
+        assert_eq!(
+            read_settings(&paths).value("settings.present_ahead"),
+            Some("0")
+        );
+        let report = write_settings(
+            &paths,
+            &[SettingEdit::new("settings.mirror_capture", "auto")],
+        )
+        .unwrap();
+        assert_eq!(report.changed, vec!["settings.mirror_capture".to_string()]);
+        let ini = Ini::parse(&fs::read_to_string(&paths.nxrt_ini).unwrap());
+        assert_eq!(ini.get("nvn", "mirror_capture").as_deref(), Some("auto"));
+        assert_eq!(ini.get("nvn", "present_ahead").as_deref(), Some("0"));
+        let _ = fs::remove_dir_all(&root);
+
+        // A new file gets the two keys in [nvn]; neither is written as a literal default.
+        let root = temp_root("renderer-controls-fresh");
+        fs::create_dir_all(&root).unwrap();
+        let paths = SettingsPaths::from_install_root(&root);
+        write_settings(
+            &paths,
+            &[
+                SettingEdit::new("settings.mirror_capture", "auto"),
+                SettingEdit::new("settings.present_ahead", "1"),
+            ],
+        )
+        .unwrap();
+        let ini = Ini::parse(&fs::read_to_string(&paths.nxrt_ini).unwrap());
+        assert_eq!(ini.get("nvn", "mirror_capture").as_deref(), Some("auto"));
+        assert_eq!(ini.get("nvn", "present_ahead").as_deref(), Some("1"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn prep_mode_is_stored_per_install_root() {
         let first = temp_root("prep-mode-first");
         let second = temp_root("prep-mode-second");
@@ -1060,6 +1110,80 @@ mod tests {
     }
 
     #[test]
+    fn world_texture_and_workbench_settings_round_trip_through_pbr_and_xc2() {
+        let root = temp_root("pbr-world-texture");
+        fs::create_dir_all(&root).unwrap();
+        let paths = SettingsPaths::from_install_root(&root);
+        fs::write(
+            &paths.nxrt_ini,
+            "[xc2]\nfps = 60\n[pbr]\ntex_override = false\n",
+        )
+        .unwrap();
+        write_settings(
+            &paths,
+            &[
+                SettingEdit::new("settings.pbr_world", "true"),
+                SettingEdit::new("settings.pbr_grass_distance", "2.0"),
+                SettingEdit::new("settings.pbr_shadow_distance", "1.5"),
+                SettingEdit::new("settings.pbr_shadow_quality", "2"),
+                SettingEdit::new("settings.xc2_lod_dist_mult", "3.0"),
+                SettingEdit::new("settings.xc2_lod_smart_cap", "1"),
+                SettingEdit::new("settings.xc2_lod_affect_shadow", "0"),
+                SettingEdit::new("settings.xc2_npc_dist_mult", "1.5"),
+                SettingEdit::new("settings.xc2_npc_pool_guard", "true"),
+                SettingEdit::new("settings.pbr_tex_override", "1"),
+                SettingEdit::new("settings.pbr_workbench", "true"),
+                SettingEdit::new("settings.pbr_tex_override_dir", r"C:\packs\override"),
+            ],
+        )
+        .unwrap();
+        let ini = Ini::parse(&fs::read_to_string(&paths.nxrt_ini).unwrap());
+        assert_eq!(ini.get("pbr", "world").as_deref(), Some("1"));
+        assert_eq!(ini.get("pbr", "grass_distance").as_deref(), Some("2.0"));
+        assert_eq!(ini.get("pbr", "shadow_distance").as_deref(), Some("1.5"));
+        assert_eq!(ini.get("pbr", "shadow_quality").as_deref(), Some("2"));
+        assert_eq!(ini.get("pbr", "tex_override").as_deref(), Some("1"));
+        assert_eq!(ini.get("pbr", "workbench").as_deref(), Some("1"));
+        assert_eq!(
+            ini.get("pbr", "tex_override_dir").as_deref(),
+            Some("C:/packs/override")
+        );
+        assert_eq!(ini.get("xc2", "lod_dist_mult").as_deref(), Some("3.0"));
+        assert_eq!(ini.get("xc2", "lod_smart_cap").as_deref(), Some("1"));
+        assert_eq!(ini.get("xc2", "lod_affect_shadow").as_deref(), Some("0"));
+        assert_eq!(ini.get("xc2", "npc_dist_mult").as_deref(), Some("1.5"));
+        assert_eq!(ini.get("xc2", "npc_pool_guard").as_deref(), Some("1"));
+        assert_eq!(ini.get("xc2", "fps").as_deref(), Some("60"));
+        let snapshot = read_settings(&paths);
+        assert_eq!(snapshot.value("settings.pbr_world"), Some("1"));
+        assert_eq!(snapshot.value("settings.pbr_grass_distance"), Some("2.0"));
+        assert_eq!(
+            snapshot.value("settings.pbr_tex_override_dir"),
+            Some("C:/packs/override")
+        );
+        assert_eq!(snapshot.value("settings.pbr_workbench"), Some("1"));
+        // Removed legacy keys are never written by the new controls.
+        for removed in [
+            "grass_dist_mult",
+            "grass_heap_extra_mb",
+            "shadow_enhance",
+            "shadow_res_mode",
+            "char_shadow_mode",
+            "shadow_full_res",
+        ] {
+            assert_eq!(ini.get("xc2", removed), None, "{removed}");
+        }
+        // Out-of-range values are refused before touching the file.
+        let error = write_settings(
+            &paths,
+            &[SettingEdit::new("settings.pbr_grass_distance", "9.0")],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("maximum 4.0"), "{error}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn resolution_special_case_sizes_the_window_and_auto_uses_display_size() {
         let root = temp_root("resolution");
         let paths = SettingsPaths::from_install_root(&root);
@@ -1079,6 +1203,51 @@ mod tests {
         assert_eq!(ini.get("gfx", "window_height").as_deref(), Some("0"));
         assert_eq!(window_size_for_resolution("auto"), (0, 0));
         assert_eq!(window_size_for_resolution("100x100"), (0, 0));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_resolution_presets_write_the_console_resolution_and_window_size() {
+        let root = temp_root("resolution-presets");
+        let paths = SettingsPaths::from_install_root(&root);
+        let cases = [
+            ("", 0, 0),
+            ("1280x720", 1280, 720),
+            ("1920x1080", 1920, 1080),
+            ("2560x1440", 2560, 1440),
+            ("3840x2160", 3840, 2160),
+            ("1920x1200", 1920, 1200),
+            ("2560x1600", 2560, 1600),
+            ("2560x1080", 2560, 1080),
+            ("3440x1440", 3440, 1440),
+            ("3840x1600", 3840, 1600),
+            ("5120x1440", 5120, 1440),
+        ];
+        for (resolution, width, height) in cases {
+            write_settings(
+                &paths,
+                &[SettingEdit::new("settings.resolution", resolution)],
+            )
+            .unwrap();
+            let ini = Ini::parse(&fs::read_to_string(&paths.nxrt_ini).unwrap());
+            let width_text = width.to_string();
+            let height_text = height.to_string();
+            assert_eq!(ini.get("am", "resolution").as_deref(), Some(resolution));
+            assert_eq!(
+                ini.get("gfx", "window_width").as_deref(),
+                Some(width_text.as_str())
+            );
+            assert_eq!(
+                ini.get("gfx", "window_height").as_deref(),
+                Some(height_text.as_str())
+            );
+        }
+        write_settings(&paths, &[SettingEdit::new("settings.ultrawide", "off")]).unwrap();
+        let ini = Ini::parse(&fs::read_to_string(&paths.nxrt_ini).unwrap());
+        assert_eq!(ini.get("xc2", "ultrawide").as_deref(), Some("off"));
+        write_settings(&paths, &[SettingEdit::new("settings.ultrawide", "auto")]).unwrap();
+        let ini = Ini::parse(&fs::read_to_string(&paths.nxrt_ini).unwrap());
+        assert_eq!(ini.get("xc2", "ultrawide").as_deref(), Some("auto"));
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -421,7 +421,8 @@ bool apply_fixed(Sec sec, const std::string& k, const std::string& v, Settings* 
             if (k == "in_screenshots") return set_bool(&s->fps.in_screenshots);
             if (k == "menu_lang") {
                 const std::string l = lower(v);
-                s->fps.menu_lang = (l == "en" || l == "english") ? "en" : "zh";
+                s->fps.menu_lang =
+                    (l == "zh" || l == "zh-hans" || l == "chinese" || l == "simplifiedchinese") ? "zh" : "en";
                 return true;
             }
             break;
@@ -1063,7 +1064,7 @@ std::string format_settings(const Settings& s) {
     kv("corner", corner_name(s.fps.corner));
     kv("detail", std::to_string(s.fps.detail));
     kv("in_screenshots", flag(s.fps.in_screenshots));
-    kv("menu_lang", s.fps.menu_lang == "en" ? "en" : "zh");
+    kv("menu_lang", s.fps.menu_lang == "zh" ? "zh" : "en");
 
     o += "\n[switch]\n";
     for (int a = 1; a < kActCount; ++a) {   // every action except none

@@ -3,16 +3,15 @@
 //!
 //! The Switch 2 `.nup` import writes the program ExeFS and RomFS under `nup_dump/`. Setup must
 //! expose that tree at `<install>/exefs` and `<install>/romfs` before any later step reads it.
-//! The dump is proven by the profile's four module Build IDs and `romfs/sts.ard`; the install-root
+//! Ingest validates the profile's four module Build IDs and `romfs/sts.ard`; the install-root
 //! view is a read-only directory link, never a copy or a re-extraction.
 //!
-//! The native `xcx_boot` build script owns the lift, compile and link. This module only plans the
-//! boot, recomputes the lift and link evidence the resume gate compares, and writes the
-//! launcher-owned native manifest. It never starts a process and never reads game data.
+//! The native `xcx_boot` build script owns the lift, compile and link. This module handles
+//! ingest, plans the boot, recomputes the lift and link evidence the resume gate compares, and
+//! writes the launcher-owned native manifest. It starts no process.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -29,11 +28,12 @@ use crate::setup::GameInput;
 
 /// The native boot executable the XBX build script writes at the install root.
 pub const XCX_EXECUTABLE: &str = "xcx_boot";
-/// The launcher-owned native manifest, separate from the Windows `build/install-manifest.json`.
+/// The launcher-owned native manifest, separate from the shared legacy
+/// `build/install-manifest.json`.
 pub const XCX_NATIVE_MANIFEST_REL: &str = "build/native/install-manifest.json";
 /// The shared shader cache directory every native target uses.
 pub const XCX_SHADER_CACHE_REL: &str = "shader_cache/spirv";
-/// The runtime language slot the UNBURGER Switch 2 package expects.
+/// The runtime language slot required by the UNBURGER Switch 2 translation.
 pub const XCX_REQUIRED_LANGUAGE: &str = "Japanese";
 /// Relative path of the XBX native build driver inside the launcher source tree.
 pub const XCX_NATIVE_BUILD_SCRIPT_REL: &str =
@@ -42,7 +42,7 @@ pub const XCX_NATIVE_BUILD_SCRIPT_REL: &str =
 pub const XCX_LIFT_RECORDS_REL: &str = "work/native/logs/lift-records.json";
 /// The staging ExeFS the lift and link steps read.
 pub const XCX_PATCHED_EXEFS_REL: &str = "build/exefs-patched";
-/// The data archive that proves the RomFS half of the dump.
+/// The data archive required in the XBX RomFS dump.
 pub const XCX_ROMFS_ARCHIVE: &str = "sts.ard";
 
 fn profile() -> &'static crate::game::GameProfile {
@@ -66,17 +66,29 @@ pub struct XcxIngestReport {
     pub created: Vec<&'static str>,
 }
 
-/// Prove the profile's ExeFS modules, `main` Build ID and `romfs/sts.ard`, then expose them at
+/// Validate the profile's ExeFS modules, `main` Build ID and `romfs/sts.ard`, then expose them at
 /// `<install>/exefs` and `<install>/romfs` without copying the dump.
 pub fn xcx_ingest(install_root: &Path, input: &GameInput) -> Result<XcxIngestReport, String> {
     let (exefs_source, romfs_source) = resolve_xcx_sources(input, install_root)?;
     validate_xcx_exefs(&exefs_source)?;
     validate_xcx_romfs(&romfs_source)?;
     let mut created = Vec::new();
-    if ensure_directory_link(install_root, "exefs", &exefs_source, exefs_has_main)? {
+    if crate::platform::fs::ensure_directory_link(
+        install_root,
+        "exefs",
+        &exefs_source,
+        exefs_has_main,
+        "XBX",
+    )? {
         created.push("exefs");
     }
-    if ensure_directory_link(install_root, "romfs", &romfs_source, romfs_has_archive)? {
+    if crate::platform::fs::ensure_directory_link(
+        install_root,
+        "romfs",
+        &romfs_source,
+        romfs_has_archive,
+        "XBX",
+    )? {
         created.push("romfs");
     }
     // Later steps read the install-root view, so validate that view and not only the source.
@@ -193,74 +205,6 @@ fn romfs_has_archive(dir: &Path) -> bool {
     dir.join(XCX_ROMFS_ARCHIVE).is_file()
 }
 
-#[cfg(unix)]
-fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn link_directory(_target: &Path, _link: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "this host has no directory-link primitive",
-    ))
-}
-
-/// Make `<install>/<name>` a read-only link to `source`. An existing valid link or directory is
-/// kept (the player's own layout wins); an empty directory is replaced; anything else is refused
-/// instead of being deleted.
-fn ensure_directory_link(
-    install_root: &Path,
-    name: &'static str,
-    source: &Path,
-    valid: impl Fn(&Path) -> bool,
-) -> Result<bool, String> {
-    let link = install_root.join(name);
-    match fs::symlink_metadata(&link) {
-        Ok(meta) => {
-            if valid(&link) {
-                return Ok(false);
-            }
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                let empty = fs::read_dir(&link)
-                    .map(|mut entries| entries.next().is_none())
-                    .unwrap_or(false);
-                if empty {
-                    fs::remove_dir(&link)
-                        .map_err(|error| format!("could not remove {}: {error}", link.display()))?;
-                } else {
-                    return Err(format!(
-                        "{} already exists but does not contain the expected XBX data; move it aside and run Setup again",
-                        link.display()
-                    ));
-                }
-            } else {
-                return Err(format!(
-                    "{} already exists but is not a usable XBX {name} link; move it aside and run Setup again",
-                    link.display()
-                ));
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("could not inspect {}: {error}", link.display())),
-    }
-    fs::create_dir_all(install_root)
-        .map_err(|error| format!("could not create {}: {error}", install_root.display()))?;
-    link_directory(source, &link).map_err(|error| {
-        format!(
-            "could not link {} -> {}: {error}",
-            link.display(),
-            source.display()
-        )
-    })?;
-    Ok(true)
-}
-
 // ---------------------------------------------------------------------------------------------
 // Install tree, boot plan and native evidence
 // ---------------------------------------------------------------------------------------------
@@ -371,9 +315,8 @@ impl XcxBootPlan {
 }
 
 /// The environment every XBX runtime process receives. Paths, the Japanese language slot and the
-/// player's own RomFS/add-on root; no Proton/UMU/Wine variable. It deliberately does not pin a
-/// front-face mode or presentation cadence: those are the runtime defaults the title's own
-/// settings own.
+/// player's own RomFS/add-on root; no Proton/UMU/Wine variable. It does not pin a front-face mode
+/// or presentation cadence; those come from the runtime defaults and the title's own settings.
 fn xcx_runtime_env(paths: &XcxPaths, log: &Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("NXRT_LOG".into(), log.to_string_lossy().into_owned());
@@ -456,7 +399,7 @@ pub fn boot_plan(install_root: &Path, gfx: XcxGfx, session_stamp: u64) -> XcxBoo
         format!("cwd: {}", paths.root.display()),
     ];
     if paths.aoc_dir().is_none() {
-        notes.push("no add-on folder: NXRT_AOC_DIR is omitted (DLC is not claimed)".into());
+        notes.push("No add-on directory found; NXRT_AOC_DIR is unset".into());
     }
 
     XcxBootPlan {
@@ -649,7 +592,7 @@ pub fn xcx_verified_lift(install_root: &Path) -> Result<LiftInputs, String> {
             .and_then(Value::as_str);
         if wanted != found {
             return Err(format!(
-                "lift mismatch for {module}: the recorded input ({}) does not describe the current patched ExeFS and sites ({})",
+                "Native lift verification failed for {module}: recorded lift input does not match current patched ExeFS or sites. Native link cannot be verified or reused; run the lift step again. Recorded: {}; current: {}",
                 found.unwrap_or("<missing>"),
                 wanted.unwrap_or("<missing>")
             ));
@@ -1565,5 +1508,27 @@ mod tests {
         let env: BTreeMap<String, String> = command.env.into_iter().collect();
         assert_eq!(env.get("NXRT_LIFT_JOBS").map(String::as_str), Some("6"));
         assert_eq!(env.get("NXRT_BUILD_JOBS").map(String::as_str), Some("6"));
+    }
+
+    /// The renderer defaults come from the runtime's title and vendor layer, so a fresh install
+    /// must not pin either key. A value the player wrote survives the path rewrite.
+    #[test]
+    fn nxrt_ini_leaves_renderer_defaults_to_the_runtime() {
+        let temp = TempDir::new("ini-renderer-defaults");
+        let root = &temp.0;
+        ensure_xcx_nxrt_ini(root).unwrap();
+        let text = fs::read_to_string(root.join("nxrt.ini")).unwrap();
+        assert!(!text.contains("mirror_capture"), "{text}");
+        assert!(!text.contains("present_ahead"), "{text}");
+
+        fs::write(
+            root.join("nxrt.ini"),
+            "[nvn]\nmirror_capture = off\npresent_ahead = 0\n",
+        )
+        .unwrap();
+        ensure_xcx_nxrt_ini(root).unwrap();
+        let text = fs::read_to_string(root.join("nxrt.ini")).unwrap();
+        assert!(text.contains("mirror_capture = off"), "{text}");
+        assert!(text.contains("present_ahead = 0"), "{text}");
     }
 }

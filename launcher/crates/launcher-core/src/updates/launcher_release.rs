@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::platform::process::quiet_command;
 use crate::proton_manager::{DownloadControl, DownloadProgress, HttpTransport, UreqTransport};
 use crate::updates::{is_newer, parse_version, UpdateConsent};
 
@@ -720,12 +721,14 @@ impl ImageVerifier for AppImageVerifier {
         let dir = scratch.join(format!("verify-{}", unique_suffix()));
         fs::create_dir_all(&dir).map_err(|error| io_error(&dir, error))?;
         let result = (|| {
-            let mut child = Command::new(image)
+            let mut command = Command::new(image);
+            command
                 .arg("--appimage-extract")
                 .current_dir(&dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child = quiet_command(&mut command)
                 .spawn()
                 .map_err(|error| io_error(image, error))?;
             let started = Instant::now();
@@ -928,10 +931,12 @@ impl LauncherInstaller {
         if let LauncherMode::Unmanaged(reason) = self.paths.mode() {
             return Err(LauncherReleaseError::ManualUpdateRequired(reason));
         }
-        Command::new(&self.paths.executable)
+        let mut command = Command::new(&self.paths.executable);
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        quiet_command(&mut command)
             .spawn()
             .map_err(|error| io_error(&self.paths.executable, error))
     }
@@ -2112,6 +2117,7 @@ mod tests {
         assert!(!fixture.paths.downloads().exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_read_only_directory_is_refused_before_the_replace() {
         use std::os::unix::fs::PermissionsExt;

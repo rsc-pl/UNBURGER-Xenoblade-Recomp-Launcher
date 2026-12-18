@@ -130,6 +130,7 @@ fn an_absent_install_needs_input_and_maintenance_does_not_start_a_run() {
 fn native_install_prepared(root: &Path) {
     let exe = root.join("xc2_boot");
     write(&exe, b"\x7fELFfixture");
+    write(&root.join("romfs/bf2.ard"), b"archive");
     for module in [
         "main", "sdk", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "rtld",
     ] {

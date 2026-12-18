@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Standalone translucent UE-style enhancement & PBR tuning overlay (End hotkey) with 5-Tab adaptive cards.
 #include "extras/pbr_overlay.h"
+#include "pbr_preset.h"
 
 #include <imgui.h>
 #include <imgui_internal.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -18,7 +20,25 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 
 #include "nxrt/config.h"
 #include "nxrt/extras.h"
@@ -28,7 +48,45 @@
 namespace nxrt::extras {
 namespace {
 
+// Follows the F1 menu language; the top bar EN / 中文 button overrides it until the menu language changes.
+std::atomic<bool> g_lang_zh{true};
+bool lang_zh() { return g_lang_zh.load(std::memory_order_relaxed); }
+const char* tr(const char* zh, const char* en) { return lang_zh() ? zh : en; }
+
 constexpr const char* kTag = "pbr-ui";
+
+const char* weather_id_name(uint32_t wid, bool zh) {
+    switch (wid) {
+        case 0:  return zh ? "晴天" : "Clear";
+        case 1:  return zh ? "阴天" : "Overcast";
+        case 2:  return zh ? "雷" : "Thunder";
+        case 3:  return zh ? "雨" : "Rain";
+        case 4:  return zh ? "雷雨" : "Thunderstorm";
+        case 5:  return zh ? "暴风雨" : "Storm";
+        case 6:  return zh ? "雾" : "Fog";
+        case 7:  return zh ? "雪" : "Snow";
+        case 8:  return zh ? "沙尘暴" : "Sandstorm";
+        case 9:  return zh ? "喷气结晶" : "Crystal Squall";
+        case 10: return zh ? "地热喷射" : "Heat Wave";
+        case 11: return zh ? "夜香" : "Spore Mist";
+        case 12: return zh ? "阴天" : "Cloudy";
+        case 13: return zh ? "极光" : "Aurora";
+        case 14: return zh ? "云海雾" : "Cloud Sea Fog";
+        default: return nullptr;
+    }
+}
+
+void format_map_display(uint32_t map_id, const char* map_name, const char* map_res, char* out, size_t n) {
+    if (map_name && map_name[0] && map_res && map_res[0]) {
+        std::snprintf(out, n, "%s (%s / #%u)", map_name, map_res, map_id);
+    } else if (map_name && map_name[0]) {
+        std::snprintf(out, n, "%s (#%u)", map_name, map_id);
+    } else if (map_res && map_res[0]) {
+        std::snprintf(out, n, "%s (#%u)", map_res, map_id);
+    } else {
+        std::snprintf(out, n, "#%u", map_id);
+    }
+}
 
 // ---- External JSON presets & hot-reload (PbrLookDevLive only) ----------------------------------------------------------------------
 std::filesystem::path default_presets_dir() {
@@ -50,6 +108,826 @@ std::filesystem::path dir_config_path() {
     return default_presets_dir() / "preset_dir.txt";
 }
 
+// ---- Conditional PBR Live Workbench Launcher (installed package, source tree and AppImage layouts; explicit click only) ------
+struct WorkbenchLauncherInfo {
+    bool available = false;
+    std::filesystem::path script_path;
+    std::filesystem::path cmd_path;
+    std::filesystem::path app_root;
+    std::filesystem::path exe_dir;
+    std::filesystem::path alive_path;
+    std::filesystem::path log_path;
+    bool elevated = false;
+};
+
+std::filesystem::path workbench_work_base() {
+    const std::string save_dir = config_get_str("fs", "save_dir", "");
+    if (!save_dir.empty()) {
+        std::filesystem::path p(save_dir);
+        if (p.has_parent_path()) {
+            std::error_code ec;
+            const std::filesystem::path parent = p.parent_path();
+            const std::filesystem::path abs = std::filesystem::absolute(parent, ec);
+            if (!ec) return abs;
+            if (!parent.empty() && parent != ".") return parent;
+        }
+    }
+    std::error_code ec;
+    const std::filesystem::path cur = std::filesystem::current_path(ec);
+    return ec ? std::filesystem::path("work") : cur / "work";
+}
+
+std::filesystem::path workbench_override_dir() {
+    std::string cfg = config_get_str("pbr", "tex_override_dir", "");
+    if (!cfg.empty()) {
+        std::error_code ec;
+        const std::filesystem::path p(cfg);
+        const std::filesystem::path abs = std::filesystem::absolute(p, ec);
+        return ec ? p : abs;
+    }
+    if (const char* env_dir = std::getenv("NXRT_TEX_OVERRIDE_DIR"); env_dir && env_dir[0]) {
+        std::error_code ec;
+        const std::filesystem::path p(env_dir);
+        const std::filesystem::path abs = std::filesystem::absolute(p, ec);
+        return ec ? p : abs;
+    }
+    std::error_code ec;
+    const std::filesystem::path cwd = std::filesystem::current_path(ec);
+    if (!ec) {
+        const std::filesystem::path local = cwd / "tex_override";
+        if (std::filesystem::is_directory(local, ec)) return local;
+    }
+    return workbench_work_base() / "tex_override";
+}
+
+const WorkbenchLauncherInfo& workbench_launcher_info() {
+    static const WorkbenchLauncherInfo info = [] {
+        WorkbenchLauncherInfo out;
+        if (!pbr_workbench_enabled()) return out;
+        std::error_code ec;
+        std::vector<std::filesystem::path> roots;
+        const std::filesystem::path work_base = workbench_work_base();
+        out.alive_path = work_base / "scene_scan" / "workbench_alive.json";
+        out.log_path = work_base / "scene_scan" / "workbench_server.log";
+        const std::string save_dir = config_get_str("fs", "save_dir", "");
+        if (!save_dir.empty()) {
+            std::filesystem::path sp(save_dir);
+            if (sp.has_parent_path()) {
+                std::filesystem::path work_dir = sp.parent_path();
+                if (!work_dir.empty() && work_dir != ".") {
+                    std::filesystem::path repo_cand = work_dir.parent_path();
+                    if (!repo_cand.empty()) roots.push_back(repo_cand);
+                }
+            }
+        }
+        {
+            std::error_code cur_ec;
+            std::filesystem::path cur = std::filesystem::current_path(cur_ec);
+            for (int i = 0; i < 4 && !cur.empty(); ++i) {
+                roots.push_back(cur);
+                std::filesystem::path p = cur.parent_path();
+                if (p == cur) break;
+                cur = p;
+            }
+        }
+#ifdef _WIN32
+        {
+            wchar_t mod_buf[MAX_PATH] = {};
+            const DWORD n = GetModuleFileNameW(nullptr, mod_buf, MAX_PATH);
+            if (n > 0 && n < MAX_PATH) {
+                out.exe_dir = std::filesystem::path(mod_buf).parent_path();
+                std::filesystem::path cur = out.exe_dir;
+                for (int i = 0; i < 5 && !cur.empty(); ++i) {
+                    roots.push_back(cur);
+                    std::filesystem::path p = cur.parent_path();
+                    if (p == cur) break;
+                    cur = p;
+                }
+            }
+            HANDLE tok = nullptr;
+            if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+                TOKEN_ELEVATION elev{};
+                DWORD ret_len = 0;
+                if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &ret_len)) {
+                    out.elevated = (elev.TokenIsElevated != 0);
+                }
+                CloseHandle(tok);
+            }
+        }
+#else
+        {
+            std::error_code exe_ec;
+            const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", exe_ec);
+            if (!exe_ec && !self.empty()) {
+                out.exe_dir = self.parent_path();
+                std::filesystem::path cur = out.exe_dir;
+                for (int i = 0; i < 5 && !cur.empty(); ++i) {
+                    roots.push_back(cur);
+                    std::filesystem::path p = cur.parent_path();
+                    if (p == cur) break;
+                    cur = p;
+                }
+            }
+        }
+#endif
+        auto try_script = [&](const std::filesystem::path& script, const std::filesystem::path& root) {
+            if (out.available || script.empty()) return;
+            std::error_code fec;
+            if (!std::filesystem::is_regular_file(script, fec)) return;
+            out.available = true;
+            out.script_path = script;
+            out.cmd_path = script.parent_path() / "launch-workbench.cmd";
+            out.app_root = root;
+        };
+        for (const auto& r : roots) {
+            if (out.available) break;
+            try_script(r / "app" / "tools" / "pbr" / "workbench_server.py", r);
+            try_script(r / "tools" / "pbr" / "workbench_server.py", r);
+            try_script(r / "runtime-native" / "tools" / "pbr" / "workbench_server.py", r);
+            try_script(r / "share" / "runtime-native" / "tools" / "pbr" / "workbench_server.py", r);
+            try_script(r / "runtime-native" / "vendor" / "xc2" / "tools" / "pbr" / "workbench_server.py", r);
+        }
+#ifndef _WIN32
+        if (!out.available && !out.exe_dir.empty()) {
+            const std::filesystem::path share = out.exe_dir / ".." / "share" / "xenoblade-launcher";
+            try_script(share / "runtime-native" / "tools" / "pbr" / "workbench_server.py", share);
+        }
+        if (!out.available) {
+            if (const char* appdir = std::getenv("APPDIR"); appdir && appdir[0]) {
+                const std::filesystem::path share = std::filesystem::path(appdir) / "usr" / "share" / "xenoblade-launcher";
+                try_script(share / "runtime-native" / "tools" / "pbr" / "workbench_server.py", share);
+            }
+        }
+        if (!out.available) {
+            if (const char* rn = std::getenv("XC2_RUNTIME_NATIVE_DIR"); rn && rn[0]) {
+                const std::filesystem::path dir(rn);
+                try_script(dir / "tools" / "pbr" / "workbench_server.py", dir.parent_path());
+            }
+        }
+#endif
+        return out;
+    }();
+    return info;
+}
+
+struct WorkbenchRuntimeStatus {
+    bool online = false;
+    bool starting = false;
+    bool launch_failed = false;
+    std::string url = "http://127.0.0.1:17654/";
+    std::string error;
+    std::chrono::steady_clock::time_point last_poll{};
+    std::chrono::steady_clock::time_point launch_until{};
+#ifndef _WIN32
+    enum class LaunchStage : uint8_t { Idle = 0, Probe = 1, Spawned = 2 };
+    LaunchStage stage = LaunchStage::Idle;
+    std::vector<std::filesystem::path> python_candidates;
+    size_t python_index = 0;
+    long probe_pid = -1;
+    int probe_signal = 0;
+    std::chrono::steady_clock::time_point probe_start{};
+    std::chrono::steady_clock::time_point probe_term{};
+    long server_pid = -1;
+    std::vector<long> helper_pids;
+    ~WorkbenchRuntimeStatus();
+    void terminate_children();
+#endif
+};
+
+WorkbenchRuntimeStatus& workbench_runtime_status() {
+    static WorkbenchRuntimeStatus st;
+    return st;
+}
+
+void append_log_line(const std::filesystem::path& log_path, const std::string& line) {
+    if (log_path.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(log_path.parent_path(), ec);
+    std::ofstream out(log_path, std::ios::binary | std::ios::app);
+    if (out) out << line << "\n";
+}
+
+bool managed_payload_matches(const std::filesystem::path& payload_root,
+                             const std::filesystem::path& python,
+                             const char* platform,
+                             const char* executable,
+                             std::string& reason) {
+    std::error_code ec;
+    if (payload_root.empty() || !std::filesystem::is_directory(payload_root, ec)) {
+        reason = "payload directory is missing";
+        return false;
+    }
+    const std::filesystem::path manifest = payload_root / "manifest.json";
+    if (!std::filesystem::is_regular_file(manifest, ec)) {
+        reason = "manifest.json is missing";
+        return false;
+    }
+    std::ifstream in(manifest, std::ios::binary);
+    if (!in) {
+        reason = "manifest.json cannot be read";
+        return false;
+    }
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (text.empty()
+        || text.find("managed-python-payload") == std::string::npos
+        || text.find(platform) == std::string::npos
+        || text.find(executable) == std::string::npos) {
+        reason = "manifest.json does not describe the expected managed Python payload";
+        return false;
+    }
+    if (!std::filesystem::is_regular_file(python, ec)) {
+        reason = "the managed Python executable is missing";
+        return false;
+    }
+#ifndef _WIN32
+    if (access(python.c_str(), X_OK) != 0) {
+        reason = "the managed Python executable is not executable";
+        return false;
+    }
+#endif
+    return true;
+}
+
+void add_unique_candidate(std::vector<std::filesystem::path>& out, const std::filesystem::path& p) {
+    if (p.empty()) return;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(p, ec)) return;
+    for (const auto& c : out) {
+        std::error_code eq_ec;
+        if (std::filesystem::equivalent(c, p, eq_ec) && !eq_ec) return;
+        if (c.lexically_normal() == p.lexically_normal()) return;
+    }
+    out.push_back(p);
+}
+
+void add_unique_root(std::vector<std::filesystem::path>& out, const std::filesystem::path& p) {
+    if (p.empty()) return;
+    const std::filesystem::path norm = p.lexically_normal();
+    for (const auto& c : out) {
+        if (c.lexically_normal() == norm) return;
+    }
+    out.push_back(norm);
+}
+
+#ifndef _WIN32
+namespace workbench_posix {
+
+bool process_alive(long pid) {
+    if (pid <= 0) return false;
+    if (kill(static_cast<pid_t>(pid), 0) == 0) return true;
+    return errno == EPERM;
+}
+
+bool reap_pid(long& pid, int* exit_code = nullptr) {
+    if (pid <= 0) return false;
+    int status = 0;
+    const pid_t r = waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+    if (r == static_cast<pid_t>(pid)) {
+        pid = -1;
+        if (exit_code) *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : (WIFSIGNALED(status) ? -WTERMSIG(status) : -1);
+        return true;
+    }
+    if (r < 0 && errno == ECHILD) {
+        pid = -1;
+        return true;
+    }
+    return false;
+}
+
+std::string find_in_path(const char* exe) {
+    const char* path_env = std::getenv("PATH");
+    if (!path_env || !*path_env) return {};
+    const std::string needle = exe;
+    const std::string paths(path_env);
+    size_t start = 0;
+    while (start <= paths.size()) {
+        size_t end = paths.find(':', start);
+        if (end == std::string::npos) end = paths.size();
+        if (end > start) {
+            std::filesystem::path cand = std::filesystem::path(paths.substr(start, end - start)) / needle;
+            struct stat sb {};
+            if (stat(cand.c_str(), &sb) == 0 && S_ISREG(sb.st_mode) && access(cand.c_str(), X_OK) == 0) {
+                return cand.string();
+            }
+        }
+        if (end == paths.size()) break;
+        start = end + 1;
+    }
+    return {};
+}
+
+std::vector<std::filesystem::path> python_candidates(const WorkbenchLauncherInfo& info,
+                                                     std::string& diagnostic) {
+    std::vector<std::filesystem::path> roots;
+    if (const char* rn = std::getenv("XC2_RUNTIME_NATIVE_DIR"); rn && rn[0]) {
+        std::filesystem::path runtime_dir = std::filesystem::path(rn).lexically_normal();
+        if (!runtime_dir.empty() && runtime_dir.filename().empty()) runtime_dir = runtime_dir.parent_path();
+        add_unique_root(roots, runtime_dir.parent_path() / "python-payload");
+    }
+    if (const char* appdir = std::getenv("APPDIR"); appdir && appdir[0]) {
+        add_unique_root(roots, std::filesystem::path(appdir) / "usr" / "share" / "xenoblade-launcher" / "python-payload");
+    }
+    if (!info.exe_dir.empty()) {
+        add_unique_root(roots, info.exe_dir / ".." / "share" / "xenoblade-launcher" / "python-payload");
+        add_unique_root(roots, info.exe_dir / ".." / "share" / "xc2-launcher" / "python-payload");
+    }
+    if (!info.app_root.empty()) {
+        add_unique_root(roots, info.app_root / "python-payload");
+        add_unique_root(roots, info.app_root / "app");
+        add_unique_root(roots, info.app_root / "share" / "xenoblade-launcher" / "python-payload");
+        add_unique_root(roots, info.app_root / "usr" / "share" / "xenoblade-launcher" / "python-payload");
+    }
+    std::vector<std::filesystem::path> out;
+    for (const auto& root : roots) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(root, ec)) continue;
+        const std::filesystem::path python = root / "tools" / "python" / "bin" / "python3";
+        std::string reason;
+        if (!managed_payload_matches(root, python, "linux-x86_64", "tools/python/bin/python3", reason)) {
+            if (!diagnostic.empty()) diagnostic += "; ";
+            diagnostic += root.string() + ": " + reason;
+            continue;
+        }
+        add_unique_candidate(out, python);
+    }
+    return out;
+}
+
+struct SpawnResult {
+    long pid = -1;
+    std::string error;
+};
+
+SpawnResult spawn_process(const std::filesystem::path& exe,
+                          const std::vector<std::string>& args,
+                          const std::filesystem::path* log_path,
+                          const std::vector<std::pair<std::string, std::string>>& env_extra,
+                          bool detached) {
+    SpawnResult out;
+    if (exe.empty() || args.empty()) {
+        out.error = "empty command";
+        return out;
+    }
+    std::vector<std::string> env_storage;
+    std::vector<char*> envp;
+    if (!env_extra.empty()) {
+        for (char** e = environ; e && *e; ++e) {
+            const std::string entry(*e);
+            const size_t eq = entry.find('=');
+            const std::string key = eq == std::string::npos ? entry : entry.substr(0, eq);
+            bool overridden = false;
+            for (const auto& kv : env_extra) {
+                if (kv.first == key) { overridden = true; break; }
+            }
+            if (!overridden) env_storage.push_back(entry);
+        }
+        for (const auto& kv : env_extra) env_storage.push_back(kv.first + "=" + kv.second);
+        envp.reserve(env_storage.size() + 1);
+        for (auto& s : env_storage) envp.push_back(s.data());
+        envp.push_back(nullptr);
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (log_path && !log_path->empty()) {
+        const int fd_mode = O_WRONLY | O_CREAT | O_APPEND;
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, log_path->c_str(), fd_mode, 0644);
+        posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    } else {
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+        posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    }
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    short flags = 0;
+#if defined(POSIX_SPAWN_SETSID)
+    if (detached) flags |= POSIX_SPAWN_SETSID;
+#else
+    (void)detached;
+#endif
+    posix_spawnattr_setflags(&attr, flags);
+
+    pid_t pid = -1;
+    const char* prog = exe.c_str();
+    char* const* env_arg = env_extra.empty() ? environ : envp.data();
+    const int rc = posix_spawnp(&pid, prog, &actions, &attr, argv.data(), env_arg);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0) {
+        out.error = std::strerror(rc);
+        return out;
+    }
+    out.pid = static_cast<long>(pid);
+    return out;
+}
+
+void fail_launch(WorkbenchRuntimeStatus& st, const WorkbenchLauncherInfo& info, const std::string& msg, bool write_log) {
+    st.starting = false;
+    st.launch_failed = true;
+    st.error = msg;
+    st.stage = WorkbenchRuntimeStatus::LaunchStage::Idle;
+    st.probe_pid = -1;
+    st.python_candidates.clear();
+    st.python_index = 0;
+    if (write_log) append_log_line(info.log_path, "workbench launch failed: " + msg);
+}
+
+void spawn_server(WorkbenchRuntimeStatus& st, const WorkbenchLauncherInfo& info, const std::filesystem::path& py) {
+    std::error_code ec;
+    std::filesystem::create_directories(info.log_path.parent_path(), ec);
+    std::vector<std::pair<std::string, std::string>> env;
+    env.emplace_back("PYTHONDONTWRITEBYTECODE", "1");
+    env.emplace_back("PYTHONUNBUFFERED", "1");
+    env.emplace_back("XC2_PBR_WORK_BASE", workbench_work_base().string());
+    env.emplace_back("XC2_PBR_OVERRIDE_DIR", workbench_override_dir().string());
+    const std::string romfs = config_get_str("fs", "romfs", "");
+    if (!romfs.empty()) {
+        std::error_code rec;
+        std::filesystem::path rp(romfs);
+        if (!rp.is_absolute()) {
+            const auto abs = std::filesystem::absolute(rp, rec);
+            if (!rec) rp = abs;
+        }
+        env.emplace_back("XC2_ROMFS", rp.string());
+    }
+    const std::string spv = config_get_str("nvn", "shader_cache", "");
+    if (!spv.empty()) {
+        std::error_code sec;
+        std::filesystem::path sp(spv);
+        if (!sp.is_absolute()) {
+            const auto abs = std::filesystem::absolute(sp, sec);
+            if (!sec) sp = abs;
+        }
+        env.emplace_back("XC2_SPIRV_DIR", sp.string());
+    }
+    const std::vector<std::string> args = {py.string(), "-B", info.script_path.string()};
+    const SpawnResult res = spawn_process(py, args, &info.log_path, env, true);
+    if (res.pid <= 0) {
+        fail_launch(st, info, "could not start " + py.string() + ": " + res.error, true);
+        return;
+    }
+    st.server_pid = res.pid;
+    st.stage = WorkbenchRuntimeStatus::LaunchStage::Spawned;
+    st.starting = true;
+    st.launch_failed = false;
+    st.error.clear();
+    st.launch_until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    append_log_line(info.log_path, "workbench server spawned: pid " + std::to_string(res.pid) + " python " + py.string());
+}
+
+void probe_next(WorkbenchRuntimeStatus& st, const WorkbenchLauncherInfo& info) {
+    st.probe_pid = -1;
+    st.probe_signal = 0;
+    while (st.python_index < st.python_candidates.size()) {
+        const std::filesystem::path& py = st.python_candidates[st.python_index];
+        const std::vector<std::string> args = {py.string(), "-B", "-c", "import PIL, numpy"};
+        const SpawnResult res = spawn_process(py, args, nullptr, {}, false);
+        if (res.pid <= 0) {
+            ++st.python_index;
+            continue;
+        }
+        st.probe_pid = res.pid;
+        st.probe_start = std::chrono::steady_clock::now();
+        return;
+    }
+    std::string msg = "managed Python payload is missing Pillow or numpy";
+    if (!st.python_candidates.empty()) {
+        const size_t idx = st.python_index < st.python_candidates.size()
+            ? st.python_index
+            : st.python_candidates.size() - 1;
+        msg += " (" + st.python_candidates[idx].string() + ")";
+    }
+    fail_launch(st, info, msg, true);
+}
+
+void open_url(const WorkbenchRuntimeStatus& st, const std::string& url) {
+    (void)st;
+    std::string opener = find_in_path("xdg-open");
+    std::vector<std::string> args;
+    if (!opener.empty()) {
+        args = {opener, url};
+    } else {
+        opener = find_in_path("gio");
+        if (opener.empty()) return;
+        args = {opener, "open", url};
+    }
+    const SpawnResult res = spawn_process(opener, args, nullptr, {}, true);
+    if (res.pid > 0) workbench_runtime_status().helper_pids.push_back(res.pid);
+}
+
+void refresh_children(WorkbenchRuntimeStatus& st, const WorkbenchLauncherInfo& info) {
+    for (auto it = st.helper_pids.begin(); it != st.helper_pids.end();) {
+        if (reap_pid(*it)) it = st.helper_pids.erase(it);
+        else ++it;
+    }
+    if (st.stage == WorkbenchRuntimeStatus::LaunchStage::Spawned && st.server_pid > 0) {
+        int code = 0;
+        if (reap_pid(st.server_pid, &code)) {
+            st.stage = WorkbenchRuntimeStatus::LaunchStage::Idle;
+            st.starting = false;
+            if (code != 0) {
+                fail_launch(st, info, "workbench server exited with code " + std::to_string(code), true);
+            }
+        }
+    }
+    if (st.stage == WorkbenchRuntimeStatus::LaunchStage::Probe && st.probe_pid > 0) {
+        int code = 0;
+        if (reap_pid(st.probe_pid, &code)) {
+            st.probe_pid = -1;
+            if (code == 0) {
+                const std::filesystem::path py = st.python_candidates[st.python_index];
+                st.python_candidates.clear();
+                st.python_index = 0;
+                spawn_server(st, info, py);
+            } else {
+                append_log_line(info.log_path,
+                                "managed Python payload probe failed: " +
+                                    st.python_candidates[st.python_index].string() +
+                                    " (exit code " + std::to_string(code) + ")");
+                ++st.python_index;
+                probe_next(st, info);
+            }
+        } else {
+            const auto now = std::chrono::steady_clock::now();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - st.probe_start).count();
+            if (elapsed > 1500) {
+                if (st.probe_signal == 0) {
+                    kill(static_cast<pid_t>(st.probe_pid), SIGTERM);
+                    st.probe_signal = 1;
+                    st.probe_term = now;
+                } else if (st.probe_signal == 1 &&
+                           std::chrono::duration_cast<std::chrono::milliseconds>(now - st.probe_term).count() > 100) {
+                    kill(static_cast<pid_t>(st.probe_pid), SIGKILL);
+                    st.probe_signal = 2;
+                }
+            }
+        }
+    }
+}
+
+}  // namespace workbench_posix
+
+WorkbenchRuntimeStatus::~WorkbenchRuntimeStatus() { terminate_children(); }
+
+void WorkbenchRuntimeStatus::terminate_children() {
+    auto stop = [](long& pid) {
+        if (pid <= 0) return;
+        kill(static_cast<pid_t>(pid), SIGTERM);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+        while (pid > 0 && std::chrono::steady_clock::now() < deadline) {
+            int status = 0;
+            const pid_t r = waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
+            if (r == static_cast<pid_t>(pid) || (r < 0 && errno == ECHILD)) { pid = -1; break; }
+            usleep(5000);
+        }
+        if (pid > 0) {
+            kill(static_cast<pid_t>(pid), SIGKILL);
+            int status = 0;
+            waitpid(static_cast<pid_t>(pid), &status, 0);
+            pid = -1;
+        }
+    };
+    stop(probe_pid);
+    stop(server_pid);
+    for (long& pid : helper_pids) stop(pid);
+    helper_pids.clear();
+}
+#endif
+
+void workbench_launch_step() {
+#ifndef _WIN32
+    WorkbenchRuntimeStatus& st = workbench_runtime_status();
+    if (!pbr_workbench_enabled()) return;
+    if (st.stage != WorkbenchRuntimeStatus::LaunchStage::Idle || !st.helper_pids.empty()) {
+        const WorkbenchLauncherInfo& info = workbench_launcher_info();
+        if (info.available) workbench_posix::refresh_children(st, info);
+    }
+#endif
+}
+
+#ifdef _WIN32
+bool python_has_pil_and_numpy(const std::filesystem::path& py_exe) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(py_exe, ec)) return false;
+    // Fast path for the verified managed payload: check the bundled package entry points first.
+    const auto site = py_exe.parent_path() / "Lib" / "site-packages";
+    if (std::filesystem::is_regular_file(site / "PIL" / "__init__.py", ec)
+        && std::filesystem::is_regular_file(site / "numpy" / "__init__.py", ec)
+        && std::filesystem::is_regular_file(site / "PIL" / "_imaging.cp313-win_amd64.pyd", ec)
+        && std::filesystem::is_regular_file(site / "numpy" / "_core" / "_multiarray_umath.cp313-win_amd64.pyd", ec)) {
+        return true;
+    }
+    // Fallback import probe for the managed payload interpreter (silent, no console window).
+    std::wstring cmd = L"\"" + py_exe.wstring() + L"\" -B -c \"import PIL, numpy\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(py_exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 2500);
+    DWORD exit_code = 1;
+    if (wait_rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return exit_code == 0;
+}
+
+std::filesystem::path find_python_for_workbench(const WorkbenchLauncherInfo& info, std::string& error) {
+    std::vector<std::filesystem::path> roots;
+    if (!info.app_root.empty()) {
+        add_unique_root(roots, info.app_root / "app");
+        add_unique_root(roots, info.app_root);
+    }
+    std::string diagnostic;
+    std::vector<std::filesystem::path> valid;
+    for (const auto& root : roots) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(root, ec)) continue;
+        const std::filesystem::path python = root / "tools" / "python" / "python.exe";
+        std::string reason;
+        if (!managed_payload_matches(root, python, "windows-x86_64", "tools/python/python.exe", reason)) {
+            if (!diagnostic.empty()) diagnostic += "; ";
+            diagnostic += root.string() + ": " + reason;
+            continue;
+        }
+        valid.push_back(python);
+        if (python_has_pil_and_numpy(python)) return python;
+    }
+    if (!valid.empty()) {
+        error = "managed Python payload cannot import PIL or numpy (" + valid.front().string() + ")";
+    } else {
+        error = "managed Python payload missing or invalid";
+        if (!diagnostic.empty()) error += ": " + diagnostic;
+    }
+    return {};
+}
+#endif
+
+bool workbench_poll_online(const WorkbenchLauncherInfo& info, std::string& out_url) {
+    out_url = "http://127.0.0.1:17654/";
+    if (!info.available || info.alive_path.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(info.alive_path, ec)) return false;
+    std::ifstream ifs(info.alive_path, std::ios::binary);
+    if (!ifs) return false;
+    std::string body((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    unsigned long pid = 0;
+    {
+        const size_t pos = body.find("\"pid\"");
+        if (pos != std::string::npos) {
+            const size_t col = body.find(':', pos + 5);
+            if (col != std::string::npos) {
+                const char* p = body.c_str() + col + 1;
+                while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+                pid = std::strtoul(p, nullptr, 10);
+            }
+        }
+    }
+    {
+        const size_t pos = body.find("\"url\"");
+        if (pos != std::string::npos) {
+            const size_t q1 = body.find('"', body.find(':', pos + 5) + 1);
+            if (q1 != std::string::npos) {
+                const size_t q2 = body.find('"', q1 + 1);
+                if (q2 != std::string::npos && q2 > q1 + 1) {
+                    out_url = body.substr(q1 + 1, q2 - q1 - 1);
+                }
+            }
+        }
+    }
+    if (pid == 0) return false;
+#ifdef _WIN32
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!h) return false;
+    DWORD code = 0;
+    const bool alive = (GetExitCodeProcess(h, &code) != 0) && (code == STILL_ACTIVE);
+    CloseHandle(h);
+    return alive;
+#else
+    WorkbenchRuntimeStatus& st = workbench_runtime_status();
+    if (st.server_pid > 0 && static_cast<unsigned long>(st.server_pid) == pid) {
+        int exit_code = 0;
+        if (workbench_posix::reap_pid(st.server_pid, &exit_code)) {
+            st.stage = WorkbenchRuntimeStatus::LaunchStage::Idle;
+            st.starting = false;
+            if (exit_code != 0) {
+                st.launch_failed = true;
+                st.error = "workbench server exited with code " + std::to_string(exit_code);
+                append_log_line(info.log_path, "workbench launch failed: " + st.error);
+            }
+            return false;
+        }
+    }
+    return workbench_posix::process_alive(static_cast<long>(pid));
+#endif
+}
+
+void workbench_open_or_launch(const WorkbenchLauncherInfo& info, WorkbenchRuntimeStatus& st) {
+#ifdef _WIN32
+    if (!info.available) return;
+    std::string live_url;
+    const bool online = workbench_poll_online(info, live_url);
+    st.online = online;
+    st.url = live_url;
+    st.launch_failed = false;
+    if (online) {
+        // Already running: respect the user's system default browser (avoid forcing Edge when Chrome/Firefox is default).
+        std::wstring wurl(live_url.begin(), live_url.end());
+        ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < st.launch_until) return;  // prevent double-launch while server boots
+    std::string python_error;
+    const std::filesystem::path py_exe = find_python_for_workbench(info, python_error);
+    if (py_exe.empty()) {
+        st.starting = false;
+        st.launch_failed = true;
+        st.error = python_error.empty() ? "managed Python payload missing or invalid" : python_error;
+        append_log_line(info.log_path, "workbench launch failed: " + st.error);
+        return;
+    }
+    st.launch_until = now + std::chrono::seconds(4);
+    st.starting = true;
+    std::error_code ec;
+    std::filesystem::create_directories(info.log_path.parent_path(), ec);
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hlog = CreateFileW(info.log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    BOOL inherit = FALSE;
+    if (hlog != INVALID_HANDLE_VALUE) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdOutput = hlog;
+        si.hStdError = hlog;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        inherit = TRUE;
+    }
+    std::wstring cmd = L"\"" + py_exe.wstring() + L"\" -B \"" + info.script_path.wstring() + L"\"";
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+    const BOOL ok = CreateProcessW(py_exe.c_str(), cmd.data(), nullptr, nullptr, inherit, flags,
+                                   nullptr, info.app_root.c_str(), &si, &pi);
+    if (hlog != INVALID_HANDLE_VALUE) CloseHandle(hlog);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    } else {
+        st.starting = false;
+        st.launch_failed = true;
+        st.error = "could not start the managed Python executable " + py_exe.string();
+        append_log_line(info.log_path, "workbench launch failed: " + st.error);
+    }
+#else
+    if (!info.available) return;
+    workbench_posix::refresh_children(st, info);
+    std::string live_url;
+    const bool online = workbench_poll_online(info, live_url);
+    st.online = online;
+    st.url = live_url;
+    if (online) {
+        st.launch_failed = false;
+        workbench_posix::open_url(st, live_url);
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (st.stage != WorkbenchRuntimeStatus::LaunchStage::Idle || now < st.launch_until) return;
+    st.launch_failed = false;
+    st.error.clear();
+    st.url = "http://127.0.0.1:17654/";
+    st.launch_until = now + std::chrono::seconds(4);
+    st.starting = true;
+    std::string diagnostic;
+    st.python_candidates = workbench_posix::python_candidates(info, diagnostic);
+    st.python_index = 0;
+    st.stage = WorkbenchRuntimeStatus::LaunchStage::Probe;
+    if (st.python_candidates.empty()) {
+        std::string msg = "managed Python payload missing or invalid";
+        if (!diagnostic.empty()) msg += ": " + diagnostic;
+        workbench_posix::fail_launch(st, info, msg, true);
+        return;
+    }
+    workbench_posix::probe_next(st, info);
+    if (st.stage == WorkbenchRuntimeStatus::LaunchStage::Probe && st.probe_pid > 0) {
+        append_log_line(info.log_path, "probing managed Python payload for Pillow and numpy");
+    }
+#endif
+}
+
 std::string trim_copy(const std::string& in) {
     size_t a = 0;
     while (a < in.size() && std::isspace(static_cast<unsigned char>(in[a]))) ++a;
@@ -69,40 +947,16 @@ std::string sanitize_preset_name(const char* raw) {
     return clean;
 }
 
-bool parse_json_bool(const std::string& json, const char* key, bool& out) {
-    const std::string pat = std::string("\"") + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
-    if (json.compare(pos, 4, "true") == 0) { out = true; return true; }
-    if (json.compare(pos, 5, "false") == 0) { out = false; return true; }
-    return false;
-}
-
-bool parse_json_float(const std::string& json, const char* key, float& out) {
-    const std::string pat = std::string("\"") + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    char* endp = nullptr;
-    float v = std::strtof(json.c_str() + pos, &endp);
-    if (endp == json.c_str() + pos) return false;
-    out = v;
-    return true;
-}
-
 WorldOverrideLive clamped_world(WorldOverrideLive s) {
-    s.grass_dist_scale = std::clamp(s.grass_dist_scale, 0.5f, 4.0f);
+    s.grass_dist_scale = clamp_grass_scale(s.grass_dist_scale);
     s.world_lod_scale = std::clamp(s.world_lod_scale, 1.0f, 4.0f);
-    s.shadow_dist_scale = std::clamp(s.shadow_dist_scale, 0.5f, 2.5f);
     s.shadow_soft_radius = std::clamp(s.shadow_soft_radius, 0.5f, 4.0f);
-    s.csm_res_scale = std::clamp(s.csm_res_scale, 1.0f, 4.0f);
-    s.csm_dist_scale = std::clamp(s.csm_dist_scale, 1.0f, 2.5f);
+    s.shadow_pcss_light_size = std::clamp(s.shadow_pcss_light_size, 0.2f, 3.0f);
+    s.shadow_csm_blend = std::clamp(s.shadow_csm_blend, 0.0f, 0.35f);
+    s.shadow_far_fade = std::clamp(s.shadow_far_fade, 0.0f, 0.40f);
+    s.csm_res_scale = clamp_shadow_res(s.csm_res_scale);
+    s.csm_dist_scale = clamp_shadow_dist(s.csm_dist_scale);
+    s.shadow_dist_scale = s.csm_dist_scale;   // one shadow distance, as in F1
     s.csm_depth_bias = std::clamp(s.csm_depth_bias, 0.25f, 3.0f);
     s.csm_normal_bias = std::clamp(s.csm_normal_bias, 0.0f, 4.0f);
     s.csm_char_dist = std::clamp(s.csm_char_dist, 10.0f, 100.0f);
@@ -114,59 +968,7 @@ WorldOverrideLive clamped_world(WorldOverrideLive s) {
     return s;
 }
 
-PbrLookDevLive clamped_lookdev(PbrLookDevLive s) {
-    s.gtao_strength = std::clamp(s.gtao_strength, 0.0f, 2.0f);
-    s.gtao_radius = std::clamp(s.gtao_radius, 0.2f, 4.0f);
-    s.contact_shadows_strength = std::clamp(s.contact_shadows_strength, 0.0f, 1.0f);
-    s.contact_shadows_length = std::clamp(s.contact_shadows_length, 0.02f, 0.25f);
-    s.ssgi_strength = std::clamp(s.ssgi_strength, 0.0f, 3.0f);
-    s.ssgi_saturation = std::clamp(s.ssgi_saturation, 0.0f, 2.0f);
-    s.ssgi_emissive_boost = std::clamp(s.ssgi_emissive_boost, 0.0f, 2.5f);
-    s.ssr_strength = std::clamp(s.ssr_strength, 0.0f, 2.0f);
-    s.ssr_max_roughness = std::clamp(s.ssr_max_roughness, 0.10f, 0.95f);
-    s.ibl_strength = std::clamp(s.ibl_strength, 0.0f, 2.5f);
-    s.wetness = std::clamp(s.wetness, 0.0f, 1.0f);
-    s.point_light_pbr_strength = std::clamp(s.point_light_pbr_strength, 0.0f, 2.5f);
-    s.moon_strength = std::clamp(s.moon_strength, 0.0f, 2.0f);
-    s.skylight_strength = std::clamp(s.skylight_strength, 0.0f, 2.0f);
-    s.shadow_contrast = std::clamp(s.shadow_contrast, 0.0f, 1.0f);
-    s.atmo_strength = std::clamp(s.atmo_strength, 0.0f, 1.5f);
-    s.atmo_density = std::clamp(s.atmo_density, 0.05f, 3.0f);
-    s.atmo_sun_halo = std::clamp(s.atmo_sun_halo, 0.0f, 2.5f);
-    s.atmo_start_dist = std::clamp(s.atmo_start_dist, 10.0f, 200.0f);
-    s.atmo_height_fog = std::clamp(s.atmo_height_fog, 0.0f, 2.0f);
-    s.volumetric_strength = std::clamp(s.volumetric_strength, 0.0f, 2.0f);
-    s.volumetric_density = std::clamp(s.volumetric_density, 0.05f, 2.0f);
-    s.volumetric_anisotropy = std::clamp(s.volumetric_anisotropy, 0.10f, 0.92f);
-    s.volumetric_pt_boost = std::clamp(s.volumetric_pt_boost, 0.0f, 2.5f);
-    s.volumetric_height_falloff = std::clamp(s.volumetric_height_falloff, 0.0f, 0.15f);
-    s.macro_variation = std::clamp(s.macro_variation, 0.0f, 1.5f);
-    s.micro_normal_strength = std::clamp(s.micro_normal_strength, 0.0f, 1.5f);
-    s.delight_strength = std::clamp(s.delight_strength, 0.0f, 1.0f);
-    s.crystal_refract_strength = std::clamp(s.crystal_refract_strength, 0.0f, 1.5f);
-    s.relink_ao_tint = std::clamp(s.relink_ao_tint, 0.0f, 1.0f);
-    s.relink_shadow_tint = std::clamp(s.relink_shadow_tint, 0.0f, 1.0f);
-    s.relink_shadow_sat = std::clamp(s.relink_shadow_sat, 0.8f, 1.6f);
-    s.relink_terminator_sss = std::clamp(s.relink_terminator_sss, 0.0f, 1.5f);
-    s.relink_rim_strength = std::clamp(s.relink_rim_strength, 0.0f, 1.5f);
-    s.relink_rim_width = std::clamp(s.relink_rim_width, 0.5f, 4.0f);
-    s.relink_rough_floor = std::clamp(s.relink_rough_floor, 0.04f, 0.75f);
-    s.relink_metal_boost = std::clamp(s.relink_metal_boost, 0.5f, 2.5f);
-    s.relink_black_lift = std::clamp(s.relink_black_lift, 0.0f, 0.01f);
-    s.relink_char_light_couple = std::clamp(s.relink_char_light_couple, 0.0f, 1.5f);
-    s.toon_protection = std::clamp(s.toon_protection, 0.0f, 1.0f);
-    s.char_shadow_weight = std::clamp(s.char_shadow_weight, 0.0f, 1.0f);
-    s.char_armor_spec = std::clamp(s.char_armor_spec, 0.5f, 2.0f);
-    s.toon_grad_strength = std::clamp(s.toon_grad_strength, 0.0f, 1.0f);
-    s.eye_strength = std::clamp(s.eye_strength, 0.0f, 1.5f);
-    s.eye_ssr_strength = std::clamp(s.eye_ssr_strength, 0.0f, 2.0f);
-    s.eye_depth_strength = std::clamp(s.eye_depth_strength, 0.0f, 2.0f);
-    s.eye_lid_strength = std::clamp(s.eye_lid_strength, 0.0f, 2.0f);
-    s.eye_sky_strength = std::clamp(s.eye_sky_strength, 0.0f, 2.0f);
-    s.eye_layer_strength = std::clamp(s.eye_layer_strength, 0.0f, 2.0f);
-    s.eye_highlight_strength = std::clamp(s.eye_highlight_strength, 0.0f, 2.0f);
-    return s;
-}
+
 
 PbrDebugLive clamped_debug(PbrDebugLive s) {
     s.debug_view = std::clamp(s.debug_view, 0, 21);
@@ -176,206 +978,6 @@ PbrDebugLive clamped_debug(PbrDebugLive s) {
     s.sun_elevation = std::clamp(s.sun_elevation, 0.05f, 1.50f);
     s.toon_grad_day_override = std::clamp(s.toon_grad_day_override, -1.0f, 1.0f);
     return s;
-}
-
-// Look-dev presets serialize ONLY PbrLookDevLive (no legacy compat, no debug state, no WorldOverrideLive).
-bool read_preset_file(const std::filesystem::path& path, PbrLookDevLive& out) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return false;
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    const std::string text = ss.str();
-    if (text.empty()) return false;
-
-    PbrLookDevLive tmp = out;
-    bool any = false;
-    any |= parse_json_bool(text, "enabled", tmp.enabled);
-    any |= parse_json_bool(text, "gtao_enable", tmp.gtao_enable);
-    any |= parse_json_float(text, "gtao_strength", tmp.gtao_strength);
-    any |= parse_json_float(text, "gtao_radius", tmp.gtao_radius);
-    any |= parse_json_bool(text, "contact_shadows_enable", tmp.contact_shadows_enable);
-    any |= parse_json_bool(text, "contact_shadows_full_res", tmp.contact_shadows_full_res);
-    any |= parse_json_float(text, "contact_shadows_strength", tmp.contact_shadows_strength);
-    any |= parse_json_float(text, "contact_shadows_length", tmp.contact_shadows_length);
-    any |= parse_json_bool(text, "ssgi_enable", tmp.ssgi_enable);
-    any |= parse_json_float(text, "ssgi_strength", tmp.ssgi_strength);
-    any |= parse_json_float(text, "ssgi_saturation", tmp.ssgi_saturation);
-    any |= parse_json_float(text, "ssgi_emissive_boost", tmp.ssgi_emissive_boost);
-    any |= parse_json_bool(text, "ssr_enable", tmp.ssr_enable);
-    any |= parse_json_float(text, "ssr_strength", tmp.ssr_strength);
-    any |= parse_json_float(text, "ssr_max_roughness", tmp.ssr_max_roughness);
-    any |= parse_json_bool(text, "temporal_denoise", tmp.temporal_denoise);
-    any |= parse_json_bool(text, "temporal_motion_vectors", tmp.temporal_motion_vectors);
-    any |= parse_json_bool(text, "auto_sun", tmp.auto_sun);
-    any |= parse_json_bool(text, "ibl_enable", tmp.ibl_enable);
-    any |= parse_json_float(text, "ibl_strength", tmp.ibl_strength);
-    any |= parse_json_float(text, "wetness", tmp.wetness);
-    any |= parse_json_bool(text, "point_light_pbr_enable", tmp.point_light_pbr_enable);
-    any |= parse_json_float(text, "point_light_pbr_strength", tmp.point_light_pbr_strength);
-    any |= parse_json_bool(text, "moon_enable", tmp.moon_enable);
-    any |= parse_json_float(text, "moon_strength", tmp.moon_strength);
-    any |= parse_json_bool(text, "skylight_enable", tmp.skylight_enable);
-    any |= parse_json_float(text, "skylight_strength", tmp.skylight_strength);
-    any |= parse_json_float(text, "shadow_contrast", tmp.shadow_contrast);
-    any |= parse_json_bool(text, "atmo_enable", tmp.atmo_enable);
-    any |= parse_json_float(text, "atmo_strength", tmp.atmo_strength);
-    any |= parse_json_float(text, "atmo_density", tmp.atmo_density);
-    any |= parse_json_float(text, "atmo_sun_halo", tmp.atmo_sun_halo);
-    any |= parse_json_float(text, "atmo_start_dist", tmp.atmo_start_dist);
-    any |= parse_json_float(text, "atmo_height_fog", tmp.atmo_height_fog);
-    any |= parse_json_bool(text, "volumetric_enable", tmp.volumetric_enable);
-    any |= parse_json_float(text, "volumetric_strength", tmp.volumetric_strength);
-    any |= parse_json_float(text, "volumetric_density", tmp.volumetric_density);
-    any |= parse_json_float(text, "volumetric_anisotropy", tmp.volumetric_anisotropy);
-    any |= parse_json_float(text, "volumetric_pt_boost", tmp.volumetric_pt_boost);
-    any |= parse_json_float(text, "volumetric_height_falloff", tmp.volumetric_height_falloff);
-    any |= parse_json_bool(text, "world_detail_enable", tmp.world_detail_enable);
-    any |= parse_json_float(text, "macro_variation", tmp.macro_variation);
-    any |= parse_json_float(text, "micro_normal_strength", tmp.micro_normal_strength);
-    any |= parse_json_float(text, "delight_strength", tmp.delight_strength);
-    any |= parse_json_float(text, "crystal_refract_strength", tmp.crystal_refract_strength);
-    any |= parse_json_bool(text, "relink_mode", tmp.relink_mode);
-    any |= parse_json_float(text, "relink_ao_tint", tmp.relink_ao_tint);
-    any |= parse_json_float(text, "relink_shadow_tint", tmp.relink_shadow_tint);
-    any |= parse_json_float(text, "relink_shadow_sat", tmp.relink_shadow_sat);
-    any |= parse_json_float(text, "relink_terminator_sss", tmp.relink_terminator_sss);
-    any |= parse_json_float(text, "relink_rim_strength", tmp.relink_rim_strength);
-    any |= parse_json_float(text, "relink_rim_width", tmp.relink_rim_width);
-    any |= parse_json_float(text, "relink_rough_floor", tmp.relink_rough_floor);
-    any |= parse_json_float(text, "relink_metal_boost", tmp.relink_metal_boost);
-    any |= parse_json_float(text, "relink_black_lift", tmp.relink_black_lift);
-    any |= parse_json_float(text, "relink_char_light_couple", tmp.relink_char_light_couple);
-    any |= parse_json_float(text, "toon_protection", tmp.toon_protection);
-    any |= parse_json_float(text, "char_shadow_weight", tmp.char_shadow_weight);
-    any |= parse_json_float(text, "char_armor_spec", tmp.char_armor_spec);
-    any |= parse_json_bool(text, "toon_grad_enable", tmp.toon_grad_enable);
-    any |= parse_json_float(text, "toon_grad_strength", tmp.toon_grad_strength);
-    any |= parse_json_bool(text, "toon_grad_dlc", tmp.toon_grad_dlc);
-    any |= parse_json_bool(text, "eye_enable", tmp.eye_enable);
-    any |= parse_json_float(text, "eye_strength", tmp.eye_strength);
-    any |= parse_json_float(text, "eye_ssr_strength", tmp.eye_ssr_strength);
-    any |= parse_json_float(text, "eye_depth_strength", tmp.eye_depth_strength);
-    any |= parse_json_float(text, "eye_lid_strength", tmp.eye_lid_strength);
-    any |= parse_json_float(text, "eye_sky_strength", tmp.eye_sky_strength);
-    any |= parse_json_float(text, "eye_layer_strength", tmp.eye_layer_strength);
-    any |= parse_json_float(text, "eye_highlight_strength", tmp.eye_highlight_strength);
-    if (!any) return false;
-    out = clamped_lookdev(tmp);
-    return true;
-}
-
-bool write_preset_file(const std::filesystem::path& path, const PbrLookDevLive& s) {
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const std::filesystem::path tmp = path.string() + ".tmp";
-    FILE* f = std::fopen(tmp.string().c_str(), "w");
-    if (!f) return false;
-    std::fprintf(f,
-        "{\n"
-        "  \"enabled\": %s,\n"
-        "  \"gtao_enable\": %s,\n"
-        "  \"gtao_strength\": %.3f,\n"
-        "  \"gtao_radius\": %.3f,\n"
-        "  \"contact_shadows_enable\": %s,\n"
-        "  \"contact_shadows_full_res\": %s,\n"
-        "  \"contact_shadows_strength\": %.3f,\n"
-        "  \"contact_shadows_length\": %.3f,\n"
-        "  \"ssgi_enable\": %s,\n"
-        "  \"ssgi_strength\": %.3f,\n"
-        "  \"ssgi_saturation\": %.3f,\n"
-        "  \"ssgi_emissive_boost\": %.3f,\n"
-        "  \"ssr_enable\": %s,\n"
-        "  \"ssr_strength\": %.3f,\n"
-        "  \"ssr_max_roughness\": %.3f,\n"
-        "  \"temporal_denoise\": %s,\n"
-        "  \"temporal_motion_vectors\": %s,\n"
-        "  \"auto_sun\": %s,\n"
-        "  \"ibl_enable\": %s,\n"
-        "  \"ibl_strength\": %.3f,\n"
-        "  \"wetness\": %.3f,\n"
-        "  \"point_light_pbr_enable\": %s,\n"
-        "  \"point_light_pbr_strength\": %.3f,\n"
-        "  \"moon_enable\": %s,\n"
-        "  \"moon_strength\": %.3f,\n"
-        "  \"skylight_enable\": %s,\n"
-        "  \"skylight_strength\": %.3f,\n"
-        "  \"shadow_contrast\": %.3f,\n"
-        "  \"atmo_enable\": %s,\n"
-        "  \"atmo_strength\": %.3f,\n"
-        "  \"atmo_density\": %.3f,\n"
-        "  \"atmo_sun_halo\": %.3f,\n"
-        "  \"atmo_start_dist\": %.1f,\n"
-        "  \"atmo_height_fog\": %.3f,\n"
-        "  \"volumetric_enable\": %s,\n"
-        "  \"volumetric_strength\": %.3f,\n"
-        "  \"volumetric_density\": %.3f,\n"
-        "  \"volumetric_anisotropy\": %.3f,\n"
-        "  \"volumetric_pt_boost\": %.3f,\n"
-        "  \"volumetric_height_falloff\": %.4f,\n"
-        "  \"world_detail_enable\": %s,\n"
-        "  \"macro_variation\": %.3f,\n"
-        "  \"micro_normal_strength\": %.3f,\n"
-        "  \"delight_strength\": %.3f,\n"
-        "  \"crystal_refract_strength\": %.3f,\n"
-        "  \"relink_mode\": %s,\n"
-        "  \"relink_ao_tint\": %.3f,\n"
-        "  \"relink_shadow_tint\": %.3f,\n"
-        "  \"relink_shadow_sat\": %.3f,\n"
-        "  \"relink_terminator_sss\": %.3f,\n"
-        "  \"relink_rim_strength\": %.3f,\n"
-        "  \"relink_rim_width\": %.3f,\n"
-        "  \"relink_rough_floor\": %.3f,\n"
-        "  \"relink_metal_boost\": %.3f,\n"
-        "  \"relink_black_lift\": %.4f,\n"
-        "  \"relink_char_light_couple\": %.3f,\n"
-        "  \"toon_protection\": %.3f,\n"
-        "  \"char_shadow_weight\": %.3f,\n"
-        "  \"char_armor_spec\": %.3f,\n"
-        "  \"toon_grad_enable\": %s,\n"
-        "  \"toon_grad_strength\": %.3f,\n"
-        "  \"toon_grad_dlc\": %s,\n"
-        "  \"eye_enable\": %s,\n"
-        "  \"eye_strength\": %.3f,\n"
-        "  \"eye_ssr_strength\": %.3f,\n"
-        "  \"eye_depth_strength\": %.3f,\n"
-        "  \"eye_lid_strength\": %.3f,\n"
-        "  \"eye_sky_strength\": %.3f,\n"
-        "  \"eye_layer_strength\": %.3f,\n"
-        "  \"eye_highlight_strength\": %.3f\n"
-        "}\n",
-        s.enabled ? "true" : "false",
-        s.gtao_enable ? "true" : "false", s.gtao_strength, s.gtao_radius,
-        s.contact_shadows_enable ? "true" : "false", s.contact_shadows_full_res ? "true" : "false",
-        s.contact_shadows_strength, s.contact_shadows_length,
-        s.ssgi_enable ? "true" : "false", s.ssgi_strength, s.ssgi_saturation, s.ssgi_emissive_boost,
-        s.ssr_enable ? "true" : "false", s.ssr_strength, s.ssr_max_roughness,
-        s.temporal_denoise ? "true" : "false", s.temporal_motion_vectors ? "true" : "false",
-        s.auto_sun ? "true" : "false",
-        s.ibl_enable ? "true" : "false", s.ibl_strength, s.wetness,
-        s.point_light_pbr_enable ? "true" : "false", s.point_light_pbr_strength,
-        s.moon_enable ? "true" : "false", s.moon_strength,
-        s.skylight_enable ? "true" : "false", s.skylight_strength, s.shadow_contrast,
-        s.atmo_enable ? "true" : "false", s.atmo_strength, s.atmo_density, s.atmo_sun_halo,
-        s.atmo_start_dist, s.atmo_height_fog,
-        s.volumetric_enable ? "true" : "false", s.volumetric_strength, s.volumetric_density,
-        s.volumetric_anisotropy, s.volumetric_pt_boost, s.volumetric_height_falloff,
-        s.world_detail_enable ? "true" : "false", s.macro_variation, s.micro_normal_strength,
-        s.delight_strength, s.crystal_refract_strength,
-        s.relink_mode ? "true" : "false", s.relink_ao_tint, s.relink_shadow_tint, s.relink_shadow_sat,
-        s.relink_terminator_sss, s.relink_rim_strength, s.relink_rim_width,
-        s.relink_rough_floor, s.relink_metal_boost, s.relink_black_lift, s.relink_char_light_couple,
-        s.toon_protection, s.char_shadow_weight, s.char_armor_spec,
-        s.toon_grad_enable ? "true" : "false", s.toon_grad_strength, s.toon_grad_dlc ? "true" : "false",
-        s.eye_enable ? "true" : "false", s.eye_strength,
-        s.eye_ssr_strength, s.eye_depth_strength, s.eye_lid_strength, s.eye_sky_strength,
-        s.eye_layer_strength, s.eye_highlight_strength);
-    std::fclose(f);
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(path, ec);
-        std::filesystem::rename(tmp, path, ec);
-    }
-    return !ec;
 }
 
 struct PresetState {
@@ -391,6 +993,10 @@ struct PresetState {
     std::vector<std::string> cached_files;
     double last_scan_s = -1e9;
     float bg_alpha = 0.72f;
+    bool save_style = false;
+    bool preview_ready = false;
+    bool preview_style = false;
+    PbrLookDevLive preview;
     char save_name[64] = "my_preset";
 };
 
@@ -441,7 +1047,200 @@ std::filesystem::path active_preset_path() {
     return get_current_presets_dir() / "active.json";
 }
 
-void sync_active_json(const PbrLookDevLive& s) {
+std::filesystem::path gen2_preset_path() {
+    return get_current_presets_dir() / "gen2_active.json";
+}
+
+bool write_gen2_preset_file(const std::filesystem::path& p,
+                            const PbrGen2MaterialLive& m1,
+                            const PbrGen2LightingLive& m2,
+                            const PbrGen2CharacterLive& m3,
+                            const PbrGen2WorldLive& m4) {
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream ofs(p, std::ios::trunc);
+    if (!ofs) return false;
+    ofs << "{\n";
+    auto wb = [&](const char* k, bool v) { ofs << "  \"" << k << "\": " << (v ? "true" : "false") << ",\n"; };
+    auto wi = [&](const char* k, int v) { ofs << "  \"" << k << "\": " << v << ",\n"; };
+    auto wf = [&](const char* k, float v, bool last = false) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.4f", v);
+        ofs << "  \"" << k << "\": " << buf << (last ? "\n" : ",\n");
+    };
+    wb("m1_enabled", m1.enabled);
+    for (uint32_t i = 0; i < PbrGen2MaterialLive::kMaxRules; ++i) {
+        const PbrMatRule& r = m1.rules[i];
+        char k[48];
+        std::snprintf(k, sizeof(k), "m1_r%u_enabled", i); wb(k, r.enabled);
+        std::snprintf(k, sizeof(k), "m1_r%u_flags", i); wi(k, r.flags);
+        std::snprintf(k, sizeof(k), "m1_r%u_match_b", i); wb(k, r.match_etc_b);
+        std::snprintf(k, sizeof(k), "m1_r%u_etc_b", i); wi(k, r.etc_b);
+        std::snprintf(k, sizeof(k), "m1_r%u_r0_min", i); wf(k, r.r0_min);
+        std::snprintf(k, sizeof(k), "m1_r%u_r0_max", i); wf(k, r.r0_max);
+        std::snprintf(k, sizeof(k), "m1_r%u_m0_min", i); wf(k, r.m0_min);
+        std::snprintf(k, sizeof(k), "m1_r%u_m0_max", i); wf(k, r.m0_max);
+        std::snprintf(k, sizeof(k), "m1_r%u_r_scale", i); wf(k, r.roughness_scale);
+        std::snprintf(k, sizeof(k), "m1_r%u_r_bias", i); wf(k, r.roughness_bias);
+        std::snprintf(k, sizeof(k), "m1_r%u_r_min", i); wf(k, r.roughness_min);
+        std::snprintf(k, sizeof(k), "m1_r%u_r_max", i); wf(k, r.roughness_max);
+        std::snprintf(k, sizeof(k), "m1_r%u_m_bias", i); wf(k, r.metal_bias);
+        std::snprintf(k, sizeof(k), "m1_r%u_spec_scale", i); wf(k, r.spec_scale);
+    }
+    wb("m2_enabled", m2.enabled);
+    wf("m2_pt_diffuse_scale", m2.pt_diffuse_scale);
+    wf("m2_pt_spec_scale", m2.pt_spec_scale);
+    wf("m2_dedup", m2.native_light_dedup_strength);
+    wf("m2_night_floor", m2.night_ambient_floor);
+    wf("m2_indoor_blend", m2.indoor_outdoor_blend);
+    wb("m2_soft_bloom_en", m2.soft_bloom_enable);
+    wf("m2_soft_bloom_str", m2.soft_bloom_strength);
+    wf("m2_soft_bloom_thresh", m2.soft_bloom_threshold);
+    wf("m2_soft_bloom_radius", m2.soft_bloom_radius);
+    wf("m2_vanilla_bloom_scale", m2.vanilla_bloom_scale);
+
+    wb("m3_enabled", m3.enabled);
+    wf("m3_skin_sss", m3.skin_sss_strength);
+    wf("m3_skin_ssss", m3.skin_ssss_radius);
+    wf("m3_face_soft", m3.face_shadow_softness);
+    wf("m3_skin_lift", m3.skin_shadow_lift);
+    wf("m3_hair_spec", m3.hair_spec_strength);
+    wf("m3_hair_aniso", m3.hair_aniso_strand);
+    wf("m3_hair_stab", m3.hair_stability);
+    wf("m3_cloth_sheen", m3.cloth_sheen_strength);
+    wf("m3_cloth_sat", m3.cloth_shadow_sat);
+    wf("m3_armor_spec", m3.armor_spec_boost);
+    wf("m3_shadow_ramp", m3.shadow_ramp_strength);
+    wf("m3_rim_str", m3.rim_strength);
+    wf("m3_rim_width", m3.rim_width);
+    wf("m3_contact_shadow", m3.contact_shadow_boost);
+
+    wb("m4_enabled", m4.enabled);
+    wf("m4_wetness_override", m4.wetness_override);
+    wf("m4_rain_rough_drop", m4.rain_roughness_drop);
+    wf("m4_rain_darken", m4.rain_albedo_darken);
+    wf("m4_rain_puddle", m4.rain_puddle_strength);
+    wf("m4_aerial_str", m4.aerial_strength);
+    wf("m4_aerial_start", m4.aerial_start_dist);
+    wf("m4_aerial_hf", m4.aerial_height_falloff);
+    wf("m4_foliage_sss", m4.foliage_translucency);
+    wf("m4_foliage_soft", m4.foliage_softness);
+    wf("m4_water_crystal", m4.water_crystal_boost);
+    wf("m4_cloud_sea_relief", m4.cloud_sea_relief);
+    wf("m4_cloud_sea_trans", m4.cloud_sea_transmittance);
+    wf("m4_cloud_sea_shore_fog", m4.cloud_sea_shore_fog);
+    wf("m4_rock_triplanar", m4.rock_triplanar_strength);
+    wf("m4_rock_slope", m4.rock_slope_detail);
+    wf("m4_foliage_depth", m4.foliage_depth_detail, true);
+    ofs << "}\n";
+    return ofs.good();
+}
+
+bool read_gen2_preset_file(const std::filesystem::path& p,
+                           PbrGen2MaterialLive& m1,
+                           PbrGen2LightingLive& m2,
+                           PbrGen2CharacterLive& m3,
+                           PbrGen2WorldLive& m4) {
+    std::ifstream ifs(p);
+    if (!ifs) return false;
+    std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    auto find_val = [&](const char* key, std::string& out) -> bool {
+        const std::string pat = std::string("\"") + key + "\"";
+        size_t pos = text.find(pat);
+        if (pos == std::string::npos) return false;
+        pos = text.find(':', pos + pat.size());
+        if (pos == std::string::npos) return false;
+        ++pos;
+        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) ++pos;
+        size_t end = pos;
+        while (end < text.size() && text[end] != ',' && text[end] != '}' && text[end] != '\n' && text[end] != '\r') ++end;
+        out = trim_copy(text.substr(pos, end - pos));
+        return !out.empty();
+    };
+    auto rb = [&](const char* k, bool& dst) {
+        std::string v;
+        if (find_val(k, v)) dst = (v == "true" || v == "1");
+    };
+    auto ri = [&](const char* k, int& dst, int lo, int hi) {
+        std::string v;
+        if (find_val(k, v)) {
+            try { dst = std::clamp(std::stoi(v), lo, hi); } catch (...) {}
+        }
+    };
+    auto rf = [&](const char* k, float& dst, float lo, float hi) {
+        std::string v;
+        if (find_val(k, v)) {
+            try { dst = std::clamp(std::stof(v), lo, hi); } catch (...) {}
+        }
+    };
+    rb("m1_enabled", m1.enabled);
+    for (uint32_t i = 0; i < PbrGen2MaterialLive::kMaxRules; ++i) {
+        PbrMatRule& r = m1.rules[i];
+        char k[48];
+        std::snprintf(k, sizeof(k), "m1_r%u_enabled", i); rb(k, r.enabled);
+        std::snprintf(k, sizeof(k), "m1_r%u_flags", i); ri(k, r.flags, 0, 255);
+        std::snprintf(k, sizeof(k), "m1_r%u_match_b", i); rb(k, r.match_etc_b);
+        std::snprintf(k, sizeof(k), "m1_r%u_etc_b", i); ri(k, r.etc_b, 0, 255);
+        std::snprintf(k, sizeof(k), "m1_r%u_r0_min", i); rf(k, r.r0_min, 0.0f, 1.0f);
+        std::snprintf(k, sizeof(k), "m1_r%u_r0_max", i); rf(k, r.r0_max, 0.0f, 1.0f);
+        std::snprintf(k, sizeof(k), "m1_r%u_m0_min", i); rf(k, r.m0_min, 0.0f, 1.0f);
+        std::snprintf(k, sizeof(k), "m1_r%u_m0_max", i); rf(k, r.m0_max, 0.0f, 1.0f);
+        std::snprintf(k, sizeof(k), "m1_r%u_r_scale", i); rf(k, r.roughness_scale, 0.1f, 2.0f);
+        std::snprintf(k, sizeof(k), "m1_r%u_r_bias", i); rf(k, r.roughness_bias, -1.0f, 1.0f);
+        std::snprintf(k, sizeof(k), "m1_r%u_r_min", i); rf(k, r.roughness_min, 0.04f, 0.995f);
+        std::snprintf(k, sizeof(k), "m1_r%u_r_max", i); rf(k, r.roughness_max, 0.04f, 0.995f);
+        std::snprintf(k, sizeof(k), "m1_r%u_m_bias", i); rf(k, r.metal_bias, -1.0f, 1.0f);
+        std::snprintf(k, sizeof(k), "m1_r%u_spec_scale", i); rf(k, r.spec_scale, 0.0f, 3.0f);
+    }
+    rb("m2_enabled", m2.enabled);
+    rf("m2_pt_diffuse_scale", m2.pt_diffuse_scale, 0.0f, 2.0f);
+    rf("m2_pt_spec_scale", m2.pt_spec_scale, 0.0f, 3.0f);
+    rf("m2_dedup", m2.native_light_dedup_strength, 0.0f, 1.0f);
+    rf("m2_night_floor", m2.night_ambient_floor, 0.0f, 0.5f);
+    rf("m2_indoor_blend", m2.indoor_outdoor_blend, -1.0f, 1.0f);
+    rb("m2_soft_bloom_en", m2.soft_bloom_enable);
+    rf("m2_soft_bloom_str", m2.soft_bloom_strength, 0.0f, 1.5f);
+    rf("m2_soft_bloom_thresh", m2.soft_bloom_threshold, 0.2f, 3.0f);
+    rf("m2_soft_bloom_radius", m2.soft_bloom_radius, 0.2f, 1.2f);
+    rf("m2_vanilla_bloom_scale", m2.vanilla_bloom_scale, 0.0f, 1.0f);
+
+    rb("m3_enabled", m3.enabled);
+    rf("m3_skin_sss", m3.skin_sss_strength, 0.0f, 1.5f);
+    rf("m3_skin_ssss", m3.skin_ssss_radius, 0.0f, 1.5f);
+    rf("m3_face_soft", m3.face_shadow_softness, 0.0f, 1.0f);
+    rf("m3_skin_lift", m3.skin_shadow_lift, 0.0f, 1.0f);
+    rf("m3_hair_spec", m3.hair_spec_strength, 0.0f, 1.5f);
+    rf("m3_hair_aniso", m3.hair_aniso_strand, 0.0f, 1.5f);
+    rf("m3_hair_stab", m3.hair_stability, 0.0f, 1.0f);
+    rf("m3_cloth_sheen", m3.cloth_sheen_strength, 0.0f, 1.5f);
+    rf("m3_cloth_sat", m3.cloth_shadow_sat, 0.8f, 1.5f);
+    rf("m3_armor_spec", m3.armor_spec_boost, 0.5f, 2.5f);
+    rf("m3_shadow_ramp", m3.shadow_ramp_strength, 0.0f, 1.2f);
+    rf("m3_rim_str", m3.rim_strength, 0.0f, 1.5f);
+    rf("m3_rim_width", m3.rim_width, 0.5f, 2.0f);
+    rf("m3_contact_shadow", m3.contact_shadow_boost, 0.0f, 1.0f);
+
+    rb("m4_enabled", m4.enabled);
+    rf("m4_wetness_override", m4.wetness_override, -1.0f, 1.0f);
+    rf("m4_rain_rough_drop", m4.rain_roughness_drop, 0.0f, 1.0f);
+    rf("m4_rain_darken", m4.rain_albedo_darken, 0.0f, 0.6f);
+    rf("m4_rain_puddle", m4.rain_puddle_strength, 0.0f, 1.5f);
+    rf("m4_aerial_str", m4.aerial_strength, 0.0f, 1.5f);
+    rf("m4_aerial_start", m4.aerial_start_dist, 10.0f, 200.0f);
+    rf("m4_aerial_hf", m4.aerial_height_falloff, 0.0f, 1.0f);
+    rf("m4_foliage_sss", m4.foliage_translucency, 0.0f, 1.5f);
+    rf("m4_foliage_soft", m4.foliage_softness, 0.0f, 1.0f);
+    rf("m4_water_crystal", m4.water_crystal_boost, 0.0f, 1.5f);
+    rf("m4_cloud_sea_relief", m4.cloud_sea_relief, 0.0f, 1.5f);
+    rf("m4_cloud_sea_trans", m4.cloud_sea_transmittance, 0.0f, 1.5f);
+    rf("m4_cloud_sea_shore_fog", m4.cloud_sea_shore_fog, 0.0f, 1.5f);
+    rf("m4_rock_triplanar", m4.rock_triplanar_strength, 0.0f, 1.5f);
+    rf("m4_rock_slope", m4.rock_slope_detail, 0.0f, 1.5f);
+    rf("m4_foliage_depth", m4.foliage_depth_detail, 0.0f, 1.5f);
+    return true;
+}
+
+bool sync_active_json(const PbrLookDevLive& s) {
     const std::filesystem::path p = active_preset_path();
     if (write_preset_file(p, s)) {
         std::error_code ec;
@@ -451,7 +1250,9 @@ void sync_active_json(const PbrLookDevLive& s) {
             pst().last_mtime = mt;
             pst().have_mtime = true;
         }
+        return true;
     }
+    return false;
 }
 
 void refresh_preset_list(bool force) {
@@ -478,6 +1279,7 @@ PbrLookDevLive make_vivid_preset() {
     PbrLookDevLive s;
     s.enabled = true;
     s.relink_mode = false;
+    s.toon_grad_enable = true;
     s.auto_sun = true;
     s.ibl_enable = true;
     s.ibl_strength = 1.25f;
@@ -509,6 +1311,7 @@ PbrLookDevLive make_soft_preset() {
     PbrLookDevLive s;
     s.enabled = true;
     s.relink_mode = false;
+    s.toon_grad_enable = true;
     s.auto_sun = true;
     s.ibl_enable = true;
     s.ibl_strength = 0.70f;
@@ -569,7 +1372,6 @@ PbrLookDevLive make_relink_preset() {
     s.relink_shadow_sat = 1.18f;
     s.relink_terminator_sss = 0.55f;
     s.relink_rim_strength = 0.60f;
-    s.relink_rim_width = 2.0f;
     s.relink_rough_floor = 0.38f;
     s.relink_metal_boost = 1.40f;
     s.relink_black_lift = 0.0f;
@@ -590,6 +1392,7 @@ PbrLookDevLive make_relink_daylight_preset() {
     s.relink_shadow_sat = 1.24f;
     s.relink_terminator_sss = 0.68f;
     s.relink_rim_strength = 0.78f;
+    s.relink_rim_width = 2.0f;
     s.relink_black_lift = 0.001f;
     return s;
 }
@@ -682,7 +1485,7 @@ bool ue_slider(const char* id, const char* label, float* v, float vmin, float vm
         changed = true;
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-        ImGui::SetTooltip("默认: %.2f | 右键恢复默认 · Ctrl+点击直接输入", vdef);
+        ImGui::SetTooltip(tr("默认: %.2f | 右键恢复默认 · Ctrl+点击直接输入", "Default: %.2f | Right-click to reset · Ctrl+click to type"), vdef);
     }
 
     ImGui::PopStyleColor(5);
@@ -756,132 +1559,336 @@ struct CardGrid {
     }
 };
 
+struct SavedProbeEntry {
+    uint32_t id = 0;
+    PbrProbeResult probe{};
+    bool has_deep = false;
+    PbrDeepPickDraw selected_draw{};
+};
+
+struct ProbeUiState {
+    bool armed = false;
+    bool auto_deep_pick = true;
+    bool pending_dblclick_hl = false;
+    int edit_rule = 0;
+    int selected_layer = 0;
+    int selected_pin = -1;
+    uint32_t last_deep_req = 0;
+    uint32_t next_pin_id = 1;
+    std::vector<SavedProbeEntry> pins;
+    char export_status[96] = {};
+};
+
+ProbeUiState& probe_ui() {
+    static ProbeUiState s;
+    return s;
+}
+
+const char* deep_pass_kind_label(uint8_t k) {
+    switch (k) {
+        case 1: return "GBuf";
+        case 2: return "Depth";
+        case 3: return "FwdBlend";
+        case 4: return "FwdOpaque";
+        case 5: return "Post/FS";
+        default: return "Other";
+    }
+}
+
+std::string format_probe_notes_json(const std::vector<SavedProbeEntry>& pins) {
+    std::ostringstream oss;
+    oss << "{\n  \"schema\": \"xc2.probe_notes.v1\",\n  \"count\": " << pins.size() << ",\n  \"entries\": [\n";
+    for (size_t i = 0; i < pins.size(); ++i) {
+        const SavedProbeEntry& e = pins[i];
+        const PbrProbeResult& p = e.probe;
+        const char* wname = (p.weather_slot == 5u) ? "Clear" : (weather_id_name(p.weather_id, false) ? weather_id_name(p.weather_id, false) : "Unknown");
+        char buf[1280];
+        std::snprintf(buf, sizeof buf,
+                      "    {\n"
+                      "      \"pin\": %u, \"map_id\": %u, \"map_name\": \"%s\", \"map_res\": \"%s\", \"weather_id\": %u, \"weather_name\": \"%s\", \"weather_slot\": %u, \"time\": \"%02d:%02d\",\n"
+                      "      \"scene\": [%u, %u], \"gbuf\": [%u, %u], \"qx\": %.5f, \"qy\": %.5f,\n"
+                      "      \"flags\": %u, \"etc_b\": %u, \"mat_id\": %u, \"r0\": %.4f, \"r1\": %.4f, \"m0\": %.4f, \"m1\": %.4f, \"depth\": %.3f, \"rule\": %d,\n"
+                      "      \"energy\": {\"base\": %.4f, \"indirect\": %.4f, \"spec\": %.4f, \"atmo\": %.4f, \"final\": %.4f, \"ao\": %.3f, \"wet\": %.3f}",
+                      e.id, p.map_id, p.map_name, p.map_res, p.weather_id, wname, p.weather_slot, p.time_hour, p.time_minute,
+                      p.scene_x, p.scene_y, p.gbuf_x, p.gbuf_y, p.qx, p.qy,
+                      p.flags, p.etc_b, p.mat_id, p.r0, p.r1, p.m0, p.m1, p.lin_depth, p.matched_rule,
+                      p.energy_base, p.energy_indirect, p.energy_spec, p.energy_atmo, p.energy_final, p.probe_ao, p.probe_wet);
+        oss << buf;
+        if (e.has_deep) {
+            const PbrDeepPickDraw& d = e.selected_draw;
+            char dbuf[512];
+            std::snprintf(dbuf, sizeof dbuf,
+                          ",\n      \"deep_draw\": {\"draw_index\": %u, \"pass\": \"%s\", \"vs\": \"%s\", \"fs\": \"%s\", \"fs_uses\": %u, \"rt\": [%u, %u], \"ncolor\": %u, \"blend\": %s, \"textures\": [",
+                          d.draw_index, deep_pass_kind_label(d.pass_kind), d.vs_hash, d.fs_hash, d.fs_frame_uses,
+                          d.rt_w, d.rt_h, d.ncolor, d.blend_enabled ? "true" : "false");
+            oss << dbuf;
+            for (uint32_t ti = 0; ti < d.tex_count; ++ti) {
+                const PbrDeepPickTex& t = d.tex[ti];
+                char tbuf[256];
+                std::snprintf(tbuf, sizeof tbuf,
+                              "%s{\"slot\": \"s%ub%u\", \"id\": %u, \"size\": [%u, %u], \"fmt\": \"%s\", \"hash\": \"%016llx\", \"uses\": %u, \"rt\": %s}",
+                              ti ? ", " : "", t.set, t.binding, t.tex_id, t.width, t.height, t.fmt,
+                              static_cast<unsigned long long>(t.content_hash), t.frame_uses, t.is_rt ? "true" : "false");
+                oss << tbuf;
+            }
+            oss << "]}";
+        }
+        oss << "\n    }" << (i + 1 < pins.size() ? "," : "") << "\n";
+    }
+    oss << "  ]\n}\n";
+    return oss.str();
+}
+
+const char* mat_id_label(uint32_t mat_id, uint32_t flags) {
+    if (flags == 0u) return tr("天空/背景", "Sky/Background");
+    switch (mat_id) {
+        case 0u: return tr("地形/草地候选", "Terrain/Grass");
+        case 1u: return tr("世界物件候选", "World Prop");
+        case 2u: return tr("角色 (受保护)", "Character (Protected)");
+        case 3u: return tr("附属/特殊", "Attachment/Special");
+        default: return tr("未知", "Unknown");
+    }
+}
+
+void apply_m1_default_rules(PbrGen2MaterialLive& mat) {
+    const bool prev_mask = mat.show_hit_mask;
+    mat = PbrGen2MaterialLive{};
+    mat.enabled = true;
+    mat.show_hit_mask = prev_mask;
+    mat.highlight_rule = -1;
+    // Rule 0: Metal (e.g. Port railings: flags=1, B=0, r0~0.435, m0~0.094)
+    mat.rules[0].enabled = true;
+    mat.rules[0].flags = 1;
+    mat.rules[0].match_etc_b = true;
+    mat.rules[0].etc_b = 0;
+    mat.rules[0].r0_min = 0.20f;
+    mat.rules[0].r0_max = 0.56f;
+    mat.rules[0].m0_min = 0.04f;
+    mat.rules[0].m0_max = 1.00f;
+    mat.rules[0].roughness_scale = 0.65f;
+    mat.rules[0].roughness_bias = -0.04f;
+    mat.rules[0].metal_bias = 0.65f;
+    mat.rules[0].spec_scale = 1.35f;
+    // Rule 1: Wood (e.g. Torigoth bridge: flags=1, B=0, r0~0.702, m0~0.000)
+    mat.rules[1].enabled = true;
+    mat.rules[1].flags = 1;
+    mat.rules[1].match_etc_b = true;
+    mat.rules[1].etc_b = 0;
+    mat.rules[1].r0_min = 0.58f;
+    mat.rules[1].r0_max = 0.78f;
+    mat.rules[1].m0_min = 0.00f;
+    mat.rules[1].m0_max = 0.04f;
+    mat.rules[1].roughness_scale = 1.00f;
+    mat.rules[1].roughness_bias = -0.24f;
+    mat.rules[1].metal_bias = 0.00f;
+    mat.rules[1].spec_scale = 1.35f;
+    // Rule 2: Stone (e.g. Torigoth walls: flags=1, B=0, r0~0.878, m0~0.000)
+    mat.rules[2].enabled = true;
+    mat.rules[2].flags = 1;
+    mat.rules[2].match_etc_b = true;
+    mat.rules[2].etc_b = 0;
+    mat.rules[2].r0_min = 0.80f;
+    mat.rules[2].r0_max = 1.00f;
+    mat.rules[2].m0_min = 0.00f;
+    mat.rules[2].m0_max = 0.04f;
+    mat.rules[2].roughness_scale = 1.00f;
+    mat.rules[2].roughness_bias = 0.05f;
+    mat.rules[2].metal_bias = 0.00f;
+    mat.rules[2].spec_scale = 0.60f;
+}
+
 // ---- 5 Tabs ------------------------------------------------------------------------------------------------------------------------
-void draw_tab_overview(PbrLookDevLive& look, bool& look_chg, PresetState& ps, float s, float alpha) {
+void draw_tab_overview(PbrLookDevLive& look, bool& look_chg,
+                       PbrGen2MaterialLive& mat, bool& mat_chg,
+                       PbrGen2LightingLive& g2lt, bool& g2lt_chg,
+                       PbrGen2CharacterLive& g2ch, bool& g2ch_chg,
+                       PbrGen2WorldLive& g2wd, bool& g2wd_chg,
+                       PresetState& ps, float s, float alpha) {
     CardGrid grid;
     grid.begin(s);
 
+    // Card 0: Gen-2 Master Suite Toggle & Independent gen2_active.json Persistence (R4 promoted)
+    grid.next();
+    if (ue_card_begin("##c_gen2_suite",
+                      tr("Gen-2 单源管线总控与独立存取", "Gen-2 Single-Source Master & Persistence"),
+                      tr("独立读写 gen2_active.json，不污染旧 70 键社区画风预设", "Independent gen2_active.json I/O; isolated from legacy 70-key presets"),
+                      nullptr, nullptr, alpha)) {
+        static char s_g2_io_msg[96] = "";
+        ImGui::Text("%s: M1=%s  M2=%s  M3=%s  M4=%s",
+                    tr("状态", "State"),
+                    mat.enabled ? tr("开", "ON") : tr("关", "OFF"),
+                    g2lt.enabled ? tr("开", "ON") : tr("关", "OFF"),
+                    g2ch.enabled ? tr("开", "ON") : tr("关", "OFF"),
+                    g2wd.enabled ? tr("开", "ON") : tr("关", "OFF"));
+        if (ImGui::Button(tr("一键启用 Gen-2 全套推荐 (M1+M2+M3+M4)", "Enable Full Gen-2 Recommended (M1+M2+M3+M4)"), ImVec2(-1.0f, 0.0f))) {
+            apply_m1_default_rules(mat);
+            mat_chg = true;
+            g2lt.enabled = true;
+            g2lt.pt_diffuse_scale = 0.0f;
+            g2lt.pt_spec_scale = 1.20f;
+            g2lt.native_light_dedup_strength = 0.65f;
+            g2lt.night_ambient_floor = 0.25f;
+            g2lt.indoor_outdoor_blend = -1.0f;
+            g2lt.soft_bloom_enable = true;
+            g2lt.soft_bloom_strength = 0.30f;
+            g2lt.soft_bloom_threshold = 0.75f;
+            g2lt.soft_bloom_radius = 0.65f;
+            g2lt.vanilla_bloom_scale = 0.15f;
+            g2lt_chg = true;
+            const bool prev_m3_mask = g2ch.show_submat_mask;
+            g2ch = PbrGen2CharacterLive{};
+            g2ch.enabled = true;
+            g2ch.show_submat_mask = prev_m3_mask;
+            g2ch_chg = true;
+            g2wd = PbrGen2WorldLive{};
+            g2wd.enabled = true;
+            g2wd_chg = true;
+            std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("已启用 Gen-2 全套推荐基线", "Enabled Gen-2 recommended baseline"));
+        }
+        if (ImGui::Button(tr("关闭 Gen-2 全套", "Disable Gen-2"))) {
+            mat.enabled = false; mat_chg = true;
+            g2lt.enabled = false; g2lt_chg = true;
+            g2ch.enabled = false; g2ch.show_submat_mask = false; g2ch_chg = true;
+            g2wd.enabled = false; g2wd_chg = true;
+            std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("已关闭 Gen-2 全套", "Disabled Gen-2 suite"));
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("保存 gen2_active.json", "Save gen2_active.json"))) {
+            const auto p = gen2_preset_path();
+            if (write_gen2_preset_file(p, mat, g2lt, g2ch, g2wd)) {
+                std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("已保存 gen2_active.json", "Saved gen2_active.json"));
+            } else {
+                std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("保存 gen2_active.json 失败", "Failed to save gen2_active.json"));
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("加载 gen2_active.json", "Load gen2_active.json"))) {
+            const auto p = gen2_preset_path();
+            if (read_gen2_preset_file(p, mat, g2lt, g2ch, g2wd)) {
+                mat_chg = g2lt_chg = g2ch_chg = g2wd_chg = true;
+                std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("已加载 gen2_active.json", "Loaded gen2_active.json"));
+            } else {
+                std::snprintf(s_g2_io_msg, sizeof(s_g2_io_msg), "%s", tr("未找到 gen2_active.json", "gen2_active.json not found"));
+            }
+        }
+        if (s_g2_io_msg[0] != '\0') ImGui::TextDisabled("%s", s_g2_io_msg);
+    }
+    ue_card_end();
+
     // Card 1: Built-in Look-Dev presets
     grid.next();
-    if (ue_card_begin("##c_builtin", "内置画风预设 (Look-Dev)", "只切换 PBR 光影与角色画风，不改动世界 LOD / CSM / 调试态", nullptr, nullptr, alpha)) {
+    if (ue_card_begin("##c_builtin",
+                      tr("内置画风预设 (Look-Dev)", "Built-in Look-Dev Presets"),
+                      tr("只切换基础 PBR 光影参数，不改动世界 LOD / CSM / 调试态", "Switches base PBR look only; leaves World LOD / CSM / Debug untouched"),
+                      nullptr, nullptr, alpha)) {
         const float pbw = (ImGui::GetContentRegionAvail().x - 12.0f * s) / 3.0f;
-        if (ImGui::Button("标准默认", ImVec2(pbw, 0))) {
+        if (ImGui::Button(tr("标准默认", "Default"), ImVec2(pbw, 0))) {
             PbrLookDevLive def;
             def.enabled = true;
             look = def;
             look_chg = true;
             ps.status_err = false;
-            ps.status_msg = "已切回默认画风参数";
+            ps.status_msg = tr("已切回默认画风参数", "Reset to Default look-dev");
         }
         ImGui::SameLine();
-        if (ImGui::Button("通透光影+", ImVec2(pbw, 0))) {
+        if (ImGui::Button(tr("通透光影+", "Vivid+"), ImVec2(pbw, 0))) {
             look = make_vivid_preset();
             look_chg = true;
             ps.status_err = false;
-            ps.status_msg = "已应用「通透光影+」";
+            ps.status_msg = tr("已应用「通透光影+」", "Applied Vivid+ preset");
         }
         ImGui::SameLine();
-        if (ImGui::Button("柔和写实", ImVec2(pbw, 0))) {
+        if (ImGui::Button(tr("柔和写实", "Soft"), ImVec2(pbw, 0))) {
             look = make_soft_preset();
             look_chg = true;
             ps.status_err = false;
-            ps.status_msg = "已应用「柔和写实」";
-        }
-        const float rbw = (ImGui::GetContentRegionAvail().x - 6.0f * s) / 2.0f;
-        if (ImGui::Button("Relink 二次元", ImVec2(rbw, 0))) {
-            look = make_relink_preset();
-            look_chg = true;
-            ps.status_err = false;
-            ps.status_msg = "已应用「Relink 二次元」风格化预设";
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Relink 清透日光", ImVec2(rbw, 0))) {
-            look = make_relink_daylight_preset();
-            look_chg = true;
-            ps.status_err = false;
-            ps.status_msg = "已应用「Relink 清透日光」预设";
+            ps.status_msg = tr("已应用「柔和写实」", "Applied Soft preset");
         }
     }
     ue_card_end();
 
     // Card 2: External JSON presets & hot-reload
     grid.next();
-    if (ue_card_begin("##c_json", "外置 JSON 预设与热重载", "仅序列化 PbrLookDevLive 画风字段", nullptr, nullptr, alpha)) {
+    if (ue_card_begin("##c_json",
+                      tr("外置 JSON 预设与热重载", "External JSON Presets & Hot-Reload"),
+                      tr("仅序列化 PbrLookDevLive 画风字段", "Serializes PbrLookDevLive fields only"),
+                      nullptr, nullptr, alpha)) {
         get_current_presets_dir();
-        ImGui::TextDisabled("预设文件夹：");
-        const float btn_apply_w = 46.0f * s;
-        const float btn_def_w = 46.0f * s;
+        ImGui::TextDisabled("%s", tr("预设文件夹：", "Presets folder:"));
+        const float btn_apply_w = 50.0f * s;
+        const float btn_def_w = 54.0f * s;
         ImGui::SetNextItemWidth(std::max(100.0f * s, ImGui::GetContentRegionAvail().x - btn_apply_w - btn_def_w - 12.0f * s));
         const bool enter_dir = ImGui::InputText("##preset_dir", ps.dir_buf, sizeof ps.dir_buf, ImGuiInputTextFlags_EnterReturnsTrue);
         ImGui::SameLine();
-        if ((ImGui::Button("应用##dir", ImVec2(btn_apply_w, 0)) || enter_dir)) {
+        if ((ImGui::Button(tr("应用##dir", "Apply##dir"), ImVec2(btn_apply_w, 0)) || enter_dir)) {
             const std::string trimmed = trim_copy(ps.dir_buf);
             if (!trimmed.empty()) {
                 set_current_presets_dir(std::filesystem::path(trimmed));
                 refresh_preset_list(true);
                 ps.status_err = false;
-                ps.status_msg = "已切换预设目录: " + trimmed;
+                ps.status_msg = std::string(tr("已切换预设目录: ", "Preset dir: ")) + trimmed;
             }
         }
         ImGui::SameLine();
-        if (ImGui::Button("默认##dir", ImVec2(btn_def_w, 0))) {
+        if (ImGui::Button(tr("默认##dir", "Reset##dir"), ImVec2(btn_def_w, 0))) {
             set_current_presets_dir(default_presets_dir());
             refresh_preset_list(true);
             ps.status_err = false;
-            ps.status_msg = "已恢复默认预设目录";
+            ps.status_msg = tr("已恢复默认预设目录", "Restored default preset folder");
         }
 
-        const float btn_sl_w = 48.0f * s;
+        const float btn_sl_w = 50.0f * s;
         ImGui::SetNextItemWidth(std::max(90.0f * s, ImGui::GetContentRegionAvail().x - btn_sl_w * 2.0f - 12.0f * s));
-        ImGui::InputTextWithHint("##preset_name", "预设名 (如 gormott_day)", ps.save_name, sizeof ps.save_name);
+        ImGui::InputTextWithHint("##preset_name", tr("预设名 (如 gormott_day)", "Preset name (e.g. gormott_day)"), ps.save_name, sizeof ps.save_name);
         ImGui::SameLine();
-        if (ImGui::Button("保存##p", ImVec2(btn_sl_w, 0))) {
+        if (ImGui::Button(tr("保存##p", "Save##p"), ImVec2(btn_sl_w, 0))) {
             const std::string clean = sanitize_preset_name(ps.save_name);
             if (clean.empty()) {
                 ps.status_err = true;
-                ps.status_msg = "请输入有效预设名称";
+                ps.status_msg = tr("请输入有效预设名称", "Enter a valid preset name");
             } else {
                 const std::filesystem::path dst = get_current_presets_dir() / (clean + ".json");
-                if (write_preset_file(dst, look)) {
+                if (write_preset_file(dst, look, ps.save_style)) {
                     std::snprintf(ps.save_name, sizeof ps.save_name, "%s", clean.c_str());
                     ps.status_err = false;
-                    ps.status_msg = "已保存 " + clean + ".json";
+                    ps.status_msg = std::string(tr("已保存 ", "Saved ")) + clean + ".json";
                     refresh_preset_list(true);
                 } else {
                     ps.status_err = true;
-                    ps.status_msg = "保存失败: " + dst.string();
+                    ps.status_msg = std::string(tr("保存失败: ", "Save failed: ")) + dst.string();
                 }
             }
         }
         ImGui::SameLine();
-        if (ImGui::Button("加载##p", ImVec2(btn_sl_w, 0))) {
+        if (ImGui::Button(tr("加载##p", "Load##p"), ImVec2(btn_sl_w, 0))) {
             const std::string clean = sanitize_preset_name(ps.save_name);
             if (clean.empty()) {
                 ps.status_err = true;
-                ps.status_msg = "请输入或点选要加载的预设名";
+                ps.status_msg = tr("请输入或点选要加载的预设名", "Enter or click a preset name");
             } else {
                 const std::filesystem::path src = get_current_presets_dir() / (clean + ".json");
+                ps.preview_ready = false;
                 PbrLookDevLive loaded = look;
-                if (read_preset_file(src, loaded)) {
-                    look = loaded;
-                    look_chg = true;
+                if (read_preset_file(src, loaded, &ps.preview_style)) {
+                    ps.preview = loaded;
+                    ps.preview_ready = true;
                     ps.status_err = false;
-                    ps.status_msg = "已加载 " + clean + ".json";
+                    ps.status_msg = std::string(tr("待应用 ", "Previewing ")) + clean + ".json";
                 } else {
                     ps.status_err = true;
-                    ps.status_msg = "找不到或读取失败: " + clean + ".json";
+                    ps.status_msg = std::string(tr("找不到或读取失败: ", "Cannot read: ")) + clean + ".json";
                 }
             }
         }
 
         refresh_preset_list(false);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("目录内预设 (%zu)：", ps.cached_files.size());
+        ImGui::TextDisabled("%s (%zu):", tr("目录内预设", "Presets in folder"), ps.cached_files.size());
         ImGui::SameLine();
-        if (ImGui::SmallButton("刷新目录")) refresh_preset_list(true);
+        if (ImGui::SmallButton(tr("刷新目录", "Refresh"))) refresh_preset_list(true);
 
         if (ps.cached_files.empty()) {
-            ImGui::TextDisabled("  (当前文件夹暂无 .json 预设，输入名称点「保存」即可)");
+            ImGui::TextDisabled("  %s", tr("(当前文件夹暂无 .json 预设，输入名称点「保存」即可)", "(No .json presets yet; type a name and click Save)"));
         } else {
             const float avail_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
             for (size_t i = 0; i < ps.cached_files.size(); ++i) {
@@ -893,22 +1900,51 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg, PresetState& ps, fl
                     }
                 }
                 if (ImGui::SmallButton(name.c_str())) {
+                    ps.preview_ready = false;
                     PbrLookDevLive loaded = look;
-                    if (read_preset_file(get_current_presets_dir() / (name + ".json"), loaded)) {
-                        look = loaded;
-                        look_chg = true;
+                    if (read_preset_file(get_current_presets_dir() / (name + ".json"), loaded, &ps.preview_style)) {
+                        ps.preview = loaded;
+                        ps.preview_ready = true;
                         std::snprintf(ps.save_name, sizeof ps.save_name, "%s", name.c_str());
                         ps.status_err = false;
-                        ps.status_msg = "已加载 " + name + ".json";
+                        ps.status_msg = std::string(tr("待应用 ", "Previewing ")) + name + ".json";
+                    } else {
+                        ps.status_err = true;
+                        ps.status_msg = tr("预设无效或无法读取", "Invalid or unreadable preset");
                     }
                 }
             }
         }
 
-        if (ImGui::Button("导出当前到 active.json (供外部热编辑)", ImVec2(-1.0f, 0))) {
-            sync_active_json(look);
-            ps.status_err = false;
-            ps.status_msg = "已写入 active.json (修改即实时生效)";
+        ImGui::Checkbox(tr("保存为可交换画风（不含总开关）", "Save as shareable style (omit master toggle)"), &ps.save_style);
+        if (ps.preview_ready) {
+            ImGui::TextUnformatted(ps.preview_style ? tr("画风预览（保留本机总开关）", "Style preview (keeps local master toggle)")
+                                                    : tr("本机预设预览", "Local preset preview"));
+            if (ImGui::TreeNode(tr("查看变更", "Inspect fields"))) {
+                visit_lookdev(ps.preview, [&](const char* key, auto v, auto...) {
+                    if (ps.preview_style && std::strcmp(key, "enabled") == 0) return;
+                    ImGui::Text("%s = %.5g", key, static_cast<double>(v));
+                });
+                ImGui::TreePop();
+            }
+            if (ImGui::Button(tr("应用预设", "Apply Preset"))) {
+                if (ps.preview_style) ps.preview.enabled = look.enabled;
+                look = ps.preview;
+                look_chg = true;
+                ps.preview_ready = false;
+                ps.status_msg = tr("已应用预设", "Preset applied");
+                ps.status_err = false;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("取消预览", "Cancel"))) {
+                ps.preview_ready = false;
+                ps.status_msg.clear();
+            }
+        }
+        if (ImGui::Button(tr("导出当前到 active.json (供外部热编辑)", "Export to active.json (for external hot-edit)"), ImVec2(-1.0f, 0))) {
+            ps.status_err = !sync_active_json(look);
+            ps.status_msg = ps.status_err ? tr("未保存，请检查 active.json 写入权限", "Failed to write active.json")
+                                          : tr("已写入 active.json (修改即实时生效)", "Saved active.json (live hot-reload)");
         }
 
         if (!ps.status_msg.empty()) {
@@ -920,40 +1956,43 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg, PresetState& ps, fl
 
     // Card 3: Live engine light telemetry (read-only)
     grid.next();
-    if (ue_card_begin("##c_light_tel", "引擎实景光源状态 (只读)", nullptr, nullptr, nullptr, alpha)) {
+    if (ue_card_begin("##c_light_tel", tr("引擎实景光源状态 (只读)", "Live Engine Light Telemetry (Read-Only)"), nullptr, nullptr, nullptr, alpha)) {
         const PbrLightSnapshot ls = pbr_light_snapshot();
         if (ls.valid) {
             const float horiz = std::hypot(ls.sun_dir_ws[0], ls.sun_dir_ws[2]);
             const float pitch = std::atan2(ls.sun_dir_ws[1], horiz) * 57.2957795f;
             const float azim = std::atan2(ls.sun_dir_ws[2], ls.sun_dir_ws[0]) * 57.2957795f;
             const char* sun_label = ls.sun_simulated
-                ? (ls.sun_active ? "模拟昼夜太阳" : "模拟昼夜月亮")
-                : (ls.sun_active ? "太阳/主光" : "无直射太阳(洞穴/室内)");
+                ? (ls.sun_active ? tr("模拟昼夜太阳", "Sim Day Sun") : tr("模拟昼夜月亮", "Sim Night Moon"))
+                : (ls.sun_active ? tr("太阳/主光", "Sun / Key Light") : tr("无直射太阳(洞穴/室内)", "No Direct Sun (Indoor/Cave)"));
             if (ls.has_time_of_day) {
                 const int tod_mins = static_cast<int>(ls.time_of_day * 1440.0f) % 1440;
                 ImGui::TextColored(ls.sun_active ? ImVec4(1.0f, 0.88f, 0.45f, 1.0f) : ImVec4(0.62f, 0.72f, 0.90f, 1.0f),
-                                   "%s (%02d:%02d) | 仰角 %.0f° 方位 %.0f°",
-                                   sun_label, tod_mins / 60, tod_mins % 60, pitch, azim);
+                                   "%s (%02d:%02d) | %s %.0f° %s %.0f°",
+                                   sun_label, tod_mins / 60, tod_mins % 60, tr("仰角", "Elev"), pitch, tr("方位", "Azim"), azim);
             } else {
                 ImGui::TextColored(ls.sun_active ? ImVec4(1.0f, 0.88f, 0.45f, 1.0f) : ImVec4(0.62f, 0.72f, 0.90f, 1.0f),
-                                   "%s | 仰角 %.0f° 方位 %.0f°", sun_label, pitch, azim);
+                                   "%s | %s %.0f° %s %.0f°", sun_label, tr("仰角", "Elev"), pitch, tr("方位", "Azim"), azim);
             }
-            ImGui::TextDisabled("主光 RGB(%.2f,%.2f,%.2f)×%.2f (直射 %.0f%%) | 环境 RGB(%.2f,%.2f,%.2f)",
-                                ls.sun_color[0], ls.sun_color[1], ls.sun_color[2], ls.sun_intensity,
-                                ls.sun_weight * 100.0f,
-                                ls.ambient_color[0], ls.ambient_color[1], ls.ambient_color[2]);
-            ImGui::TextDisabled("动态点光源: Top %u / 可见 %u / 总计 %u%s",
-                                ls.point_light_count, ls.visible_point_lights, ls.total_point_lights,
-                                ls.has_secondary_dir ? " | 含副方向光" : "");
+            ImGui::TextDisabled("%s RGB(%.2f,%.2f,%.2f)x%.2f (%s %.0f%%) | %s RGB(%.2f,%.2f,%.2f)",
+                                tr("主光", "Key"), ls.sun_color[0], ls.sun_color[1], ls.sun_color[2], ls.sun_intensity,
+                                tr("直射", "Direct"), ls.sun_weight * 100.0f,
+                                tr("环境", "Amb"), ls.ambient_color[0], ls.ambient_color[1], ls.ambient_color[2]);
+            ImGui::TextDisabled("%s: Top %u / %s %u / %s %u%s",
+                                tr("动态点光源", "Point Lights"),
+                                ls.point_light_count, tr("可见", "Visible"), ls.visible_point_lights,
+                                tr("总计", "Total"), ls.total_point_lights,
+                                ls.has_secondary_dir ? tr(" | 含副方向光", " | +Secondary Dir") : "");
             if (ls.has_secondary_dir) {
                 const float sec_horiz = std::hypot(ls.sec_dir_ws[0], ls.sec_dir_ws[2]);
                 const float sec_pitch = std::atan2(ls.sec_dir_ws[1], sec_horiz) * 57.2957795f;
                 const float sec_azim = std::atan2(ls.sec_dir_ws[2], ls.sec_dir_ws[0]) * 57.2957795f;
-                ImGui::TextDisabled("副方向光: 仰角 %.0f° 方位 %.0f° | RGB(%.2f,%.2f,%.2f)",
-                                    sec_pitch, sec_azim, ls.sec_color[0], ls.sec_color[1], ls.sec_color[2]);
+                ImGui::TextDisabled("%s: %s %.0f° %s %.0f° | RGB(%.2f,%.2f,%.2f)",
+                                    tr("副方向光", "Secondary Dir"), tr("仰角", "Elev"), sec_pitch, tr("方位", "Azim"), sec_azim,
+                                    ls.sec_color[0], ls.sec_color[1], ls.sec_color[2]);
             }
         } else {
-            ImGui::TextDisabled("等待主渲染帧采样引擎光源...");
+            ImGui::TextDisabled("%s", tr("等待主渲染帧采样引擎光源...", "Waiting for main render frame lights..."));
         }
     }
     ue_card_end();
@@ -961,175 +2000,302 @@ void draw_tab_overview(PbrLookDevLive& look, bool& look_chg, PresetState& ps, fl
     grid.end();
 }
 
-void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg, float s, float alpha) {
+void draw_tab_lighting(PbrLookDevLive& look, bool& look_chg,
+                       PbrGen2LightingLive& g2lt, bool& g2lt_chg,
+                       PbrGen2WorldLive& g2wd, bool& g2wd_chg,
+                       float s, float alpha) {
     CardGrid grid;
     grid.begin(s);
 
-    // Card 1: Sky IBL, wetness, Point lights & Night moon
+    // Card 1: Unified Sky IBL (with merged Skylighting), Point lights (pure GGX), & Night moon
     grid.next();
-    if (ue_card_begin("##c_ibl", "Sky IBL · 点光源 · 月光", "环境反射与局部补光", nullptr, nullptr, alpha)) {
-        if (ue_toggle("auto_sun", "自动追踪引擎太阳与天空方向", &look.auto_sun)) look_chg = true;
-        if (ue_toggle("ibl_on", "Sky IBL 天光高光", &look.ibl_enable)) look_chg = true;
+    if (ue_card_begin("##c_ibl",
+                      tr("Sky IBL (含天光反差) · 点光源 · 月光", "Sky IBL · Point Lights (GGX) · Moon"),
+                      tr("R2 已合并 Skylighting 至统一 Sky IBL，点光源收口为纯 GGX 高光", "Unified indoor-aware Sky IBL & pure GGX point light specular"),
+                      nullptr, nullptr, alpha)) {
+        if (ue_toggle("auto_sun", tr("自动追踪引擎太阳与天空方向", "Auto-track Engine Sun & Sky"), &look.auto_sun)) look_chg = true;
+        if (ue_toggle("ibl_on", tr("Sky IBL 统一天光与反射", "Unified Sky IBL & Reflection"), &look.ibl_enable)) look_chg = true;
         if (look.ibl_enable) {
-            if (ue_slider("ibl_str", "天光反射强度", &look.ibl_strength, 0.0f, 2.5f, 0.85f, "%.2f")) look_chg = true;
-            if (ue_slider("wetness", "路面/岩石湿润度", &look.wetness, 0.0f, 1.0f, 0.15f, "%.2f")) look_chg = true;
+            if (ue_slider("ibl_str", tr("天光反射强度", "Sky IBL Strength"), &look.ibl_strength, 0.0f, 2.5f, 0.85f, "%.2f")) look_chg = true;
+            if (ue_slider("sky_str", tr("天光立体反差 (室内自动衰减)", "Skylight Contrast (Indoor Auto-Fade)"), &look.skylight_strength, 0.0f, 2.0f, 0.65f, "%.2f")) look_chg = true;
+            if (ue_slider("shd_con", tr("暗部微对比度", "Shadow Micro-Contrast"), &look.shadow_contrast, 0.0f, 1.0f, 0.35f, "%.2f")) look_chg = true;
         }
-        if (ue_toggle("pt_pbr_on", "动态点光源 PBR (Top-8)", &look.point_light_pbr_enable)) look_chg = true;
+        if (ue_toggle("pt_pbr_on", tr("动态点光源 GGX 高光 (Top-8)", "Dynamic Point Light GGX Specular (Top-8)"), &look.point_light_pbr_enable)) look_chg = true;
         if (look.point_light_pbr_enable) {
-            if (ue_slider("pt_pbr_str", "点光源 PBR 强度", &look.point_light_pbr_strength, 0.0f, 2.5f, 0.85f, "%.2f")) look_chg = true;
+            if (ue_slider("pt_pbr_str", tr("点光源高光强度", "Point Light Specular"), &look.point_light_pbr_strength, 0.0f, 2.5f, 0.85f, "%.2f")) look_chg = true;
         }
-        if (ue_toggle("moon_on", "野外夜间月光 (火把优先)", &look.moon_enable)) look_chg = true;
+        if (ue_toggle("moon_on", tr("野外夜间月光 (火把优先)", "Outdoor Night Moonlight (Torch Priority)"), &look.moon_enable)) look_chg = true;
         if (look.moon_enable) {
-            if (ue_slider("moon_str", "月光与月影强度", &look.moon_strength, 0.0f, 2.0f, 0.75f, "%.2f")) look_chg = true;
+            if (ue_slider("moon_str", tr("月光与月影强度", "Moonlight Strength"), &look.moon_strength, 0.0f, 2.0f, 0.75f, "%.2f")) look_chg = true;
+        }
+    }
+    ue_card_end();
+
+    // Card 1.5: Gen-2 M2 Unified Lighting & Night Deduplication (R4 promoted)
+    grid.next();
+    if (ue_card_begin("##c_gen2_lt",
+                      tr("Gen-2 统一光照与夜景去重 (M2)", "Gen-2 Unified Lighting & Night Dedup (M2)"),
+                      tr("治理原生灯与 PBR 后期灯叠加；点光源已收口为纯 GGX 镜面反射", "Suppresses native+PBR double lighting; pure GGX point specular"),
+                      &g2lt.enabled, &g2lt_chg, alpha)) {
+        if (ue_toggle("g2lt_en", tr("启用 M2 统一光照去重", "Enable M2 Lighting Dedup"), &g2lt.enabled)) g2lt_chg = true;
+        if (ImGui::Button(tr("加载 M2 夜景推荐值", "Load M2 Recommended"))) {
+            g2lt.enabled = true;
+            g2lt.pt_diffuse_scale = 0.0f;
+            g2lt.pt_spec_scale = 1.20f;
+            g2lt.native_light_dedup_strength = 0.65f;
+            g2lt.night_ambient_floor = 0.22f;
+            g2lt.indoor_outdoor_blend = -1.0f;
+            g2lt.soft_bloom_enable = true;
+            g2lt.soft_bloom_strength = 0.30f;
+            g2lt.soft_bloom_threshold = 0.75f;
+            g2lt.soft_bloom_radius = 0.65f;
+            g2lt.vanilla_bloom_scale = 0.15f;
+            g2lt_chg = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("重置 M2", "Reset M2"))) {
+            g2lt = PbrGen2LightingLive{};
+            g2lt_chg = true;
+        }
+        if (ue_slider("g2lt_pts", tr("点光源 GGX 高光倍率", "Point Light GGX Scale"), &g2lt.pt_spec_scale, 0.0f, 2.0f, 1.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_ded", tr("原生光照去重抑制", "Native Light Dedup"), &g2lt.native_light_dedup_strength, 0.0f, 1.0f, 0.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_nfl", tr("夜景暗部层次加深", "Night Dark-Level Anchor"), &g2lt.night_ambient_floor, 0.0f, 0.50f, 0.0f, "%.2f")) g2lt_chg = true;
+        if (ue_slider("g2lt_ind", tr("室内外过渡 (-1=自动, 0=室外, 1=室内)", "Indoor/Outdoor Blend (-1=Auto, 0=Out, 1=In)"), &g2lt.indoor_outdoor_blend, -1.0f, 1.0f, -1.0f, "%.2f")) g2lt_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2lt_vblm", tr("原版 Bloom 保留倍率", "Vanilla Bloom Scale"),
+                      &g2lt.vanilla_bloom_scale, 0.0f, 1.0f, 1.0f, "%.2f")) g2lt_chg = true;
+        if (ue_toggle("g2lt_blm", tr("现代柔和 Bloom (7-Mip 自适应)", "Modern Soft Bloom (7-Mip Adaptive)"), &g2lt.soft_bloom_enable)) g2lt_chg = true;
+        if (g2lt.soft_bloom_enable) {
+            if (ue_slider("g2lt_blm_str", tr("柔和 Bloom 强度", "Soft Bloom Strength"), &g2lt.soft_bloom_strength, 0.0f, 1.50f, 0.30f, "%.2f")) g2lt_chg = true;
+            if (ue_slider("g2lt_blm_thr", tr("高光提取阈值 (HDR)", "Bloom Threshold (HDR)"), &g2lt.soft_bloom_threshold, 0.20f, 3.00f, 0.75f, "%.2f")) g2lt_chg = true;
+            if (ue_slider("g2lt_blm_rad", tr("辉光扩散半径", "Bloom Scatter Radius"), &g2lt.soft_bloom_radius, 0.20f, 1.20f, 0.65f, "%.2f")) g2lt_chg = true;
         }
     }
     ue_card_end();
 
     // Card 2: SSGI (including emissive bounce boost moved from World Detail)
     grid.next();
-    if (ue_card_begin("##c_ssgi", "SSGI 全局光照 (间接光反弹)", "1-bounce 屏幕空间间接漫反射", &look.ssgi_enable, &look_chg, alpha)) {
-        if (ue_slider("ssgi_str", "间接光强度", &look.ssgi_strength, 0.0f, 3.0f, 1.0f, "%.2f")) look_chg = true;
-        if (ue_slider("ssgi_sat", "反光色彩饱和度", &look.ssgi_saturation, 0.0f, 2.0f, 1.15f, "%.2f")) look_chg = true;
-        if (ue_slider("ssgi_em", "自发光反弹提权 (荧光/灯/水晶)", &look.ssgi_emissive_boost, 0.0f, 2.50f, 0.85f, "%.2f")) look_chg = true;
+    if (ue_card_begin("##c_ssgi", tr("SSGI 全局光照 (间接光反弹)", "SSGI Global Illumination"),
+                      tr("1-bounce 屏幕空间间接漫反射", "1-bounce screen-space indirect diffuse"), &look.ssgi_enable, &look_chg, alpha)) {
+        if (ue_slider("ssgi_str", tr("间接光强度", "SSGI Strength"), &look.ssgi_strength, 0.0f, 3.0f, 1.0f, "%.2f")) look_chg = true;
+        if (ue_slider("ssgi_sat", tr("反光色彩饱和度", "Bounce Saturation"), &look.ssgi_saturation, 0.0f, 2.0f, 1.15f, "%.2f")) look_chg = true;
+        if (ue_slider("ssgi_em", tr("自发光反弹提权 (荧光/灯/水晶)", "Emissive Bounce Boost"), &look.ssgi_emissive_boost, 0.0f, 2.50f, 0.85f, "%.2f")) look_chg = true;
     }
     ue_card_end();
 
     // Card 3: SSR
     grid.next();
-    if (ue_card_begin("##c_ssr", "SSR 屏幕空间反射", "水面/金属/潮湿表面实时反射", &look.ssr_enable, &look_chg, alpha)) {
-        if (ue_slider("ssr_str", "反射强度", &look.ssr_strength, 0.0f, 2.0f, 0.85f, "%.2f")) look_chg = true;
-        if (ue_slider("ssr_r", "最大粗糙度阈值", &look.ssr_max_roughness, 0.10f, 0.95f, 0.55f, "%.2f")) look_chg = true;
+    if (ue_card_begin("##c_ssr", tr("SSR 屏幕空间反射", "SSR Screen-Space Reflections"),
+                      tr("水面/金属/潮湿表面实时反射", "Real-time water / metal / wet reflections"), &look.ssr_enable, &look_chg, alpha)) {
+        if (ue_slider("ssr_str", tr("反射强度", "SSR Strength"), &look.ssr_strength, 0.0f, 2.0f, 0.85f, "%.2f")) look_chg = true;
+        if (ue_slider("ssr_r", tr("最大粗糙度阈值", "Max Roughness Cutoff"), &look.ssr_max_roughness, 0.10f, 0.95f, 0.55f, "%.2f")) look_chg = true;
     }
     ue_card_end();
 
     // Card 4: XeGTAO
     grid.next();
-    if (ue_card_begin("##c_gtao", "XeGTAO 环境光遮蔽", "几何缝隙与接触暗部遮蔽", &look.gtao_enable, &look_chg, alpha)) {
-        if (ue_slider("gtao_str", "AO 压暗强度", &look.gtao_strength, 0.0f, 2.0f, 0.85f, "%.2f")) look_chg = true;
-        if (ue_slider("gtao_rad", "采样半径", &look.gtao_radius, 0.2f, 4.0f, 1.2f, "%.1f m")) look_chg = true;
+    if (ue_card_begin("##c_gtao", tr("XeGTAO 环境光遮蔽", "XeGTAO Ambient Occlusion"),
+                      tr("几何缝隙与接触暗部遮蔽", "Crevice & contact ambient occlusion"), &look.gtao_enable, &look_chg, alpha)) {
+        if (ue_slider("gtao_str", tr("AO 压暗强度", "AO Strength"), &look.gtao_strength, 0.0f, 2.0f, 0.85f, "%.2f")) look_chg = true;
+        if (ue_slider("gtao_rad", tr("采样半径", "Sample Radius"), &look.gtao_radius, 0.2f, 4.0f, 1.2f, "%.1f m")) look_chg = true;
     }
     ue_card_end();
 
     // Card 5: Contact Shadows (no test sun sliders here anymore)
     grid.next();
-    if (ue_card_begin("##c_cs", "屏幕空间接触阴影", "近距微阴影；测试太阳角已移至「诊断与实验」", &look.contact_shadows_enable, &look_chg, alpha)) {
-        if (ue_toggle("cs_full_res", "全分辨率接触阴影 (关闭则半分辨率)", &look.contact_shadows_full_res)) look_chg = true;
-        if (ue_slider("cs_str", "阴影强度", &look.contact_shadows_strength, 0.0f, 1.0f, 0.65f, "%.2f")) look_chg = true;
-        if (ue_slider("cs_len", "射线步进长度", &look.contact_shadows_length, 0.02f, 0.25f, 0.08f, "%.2f")) look_chg = true;
+    if (ue_card_begin("##c_cs", tr("屏幕空间接触阴影", "Screen-Space Contact Shadows"),
+                      tr("近距微阴影；测试太阳角已移至「诊断与实验」", "Near-field micro-shadows; manual sun angle is in Diagnostics"), &look.contact_shadows_enable, &look_chg, alpha)) {
+        if (ue_toggle("cs_full_res", tr("全分辨率接触阴影 (关闭则半分辨率)", "Full-Res Contact Shadows (Off = Half-Res)"), &look.contact_shadows_full_res)) look_chg = true;
+        if (ue_slider("cs_str", tr("阴影强度", "Shadow Strength"), &look.contact_shadows_strength, 0.0f, 1.0f, 0.65f, "%.2f")) look_chg = true;
+        if (ue_slider("cs_len", tr("射线步进长度", "Ray March Length"), &look.contact_shadows_length, 0.02f, 0.25f, 0.08f, "%.2f")) look_chg = true;
     }
     ue_card_end();
 
-    // Card 6: Skylighting & Atmospheric Scattering (including height fog moved from World Detail)
+    // Card 6: Gen-2 M4 World Atmosphere & Rain Wetness Response (R4 promoted, replaces retired Gen-1 atmo)
     grid.next();
-    if (ue_card_begin("##c_atmo", "Skylighting & 大气散射", "天光立体反差、空气透视与高度雾", nullptr, nullptr, alpha)) {
-        if (ue_toggle("sky_on", "Skylighting 反差", &look.skylight_enable)) look_chg = true;
-        if (look.skylight_enable) {
-            if (ue_slider("sky_str", "天光立体反差强度", &look.skylight_strength, 0.0f, 2.0f, 0.65f, "%.2f")) look_chg = true;
-            if (ue_slider("shd_con", "暗部微对比度", &look.shadow_contrast, 0.0f, 1.0f, 0.35f, "%.2f")) look_chg = true;
+    if (ue_card_begin("##c_gen2_wd",
+                      tr("Gen-2 世界氛围与雨天响应 (M4)", "Gen-2 World Atmosphere & Weather (M4)"),
+                      tr("雨天自动湿润联动 SSR / 远景空气透视 / 草地透光 / 水面水晶", "Weather-linked wetness + SSR / aerial haze / foliage SSS / water-crystal"),
+                      &g2wd.enabled, &g2wd_chg, alpha)) {
+        if (ue_toggle("g2wd_en", tr("启用 M4 世界氛围增强", "Enable M4 World Atmosphere"), &g2wd.enabled)) g2wd_chg = true;
+        if (ImGui::Button(tr("加载 M4 推荐基线", "Load M4 Recommended"))) {
+            g2wd = PbrGen2WorldLive{};
+            g2wd.enabled = true;
+            g2wd_chg = true;
         }
-        if (ue_toggle("atmo_on", "大气散射与高度雾", &look.atmo_enable)) look_chg = true;
-        if (look.atmo_enable) {
-            if (ue_slider("atmo_str", "散射混合强度", &look.atmo_strength, 0.0f, 1.5f, 0.45f, "%.2f")) look_chg = true;
-            if (ue_slider("atmo_den", "空气雾浓度", &look.atmo_density, 0.05f, 3.0f, 0.65f, "%.2f")) look_chg = true;
-            if (ue_slider("atmo_start", "起雾起始距离", &look.atmo_start_dist, 10.0f, 200.0f, 55.0f, "%.0f m")) look_chg = true;
-            if (ue_slider("atmo_halo", "太阳 Mie 光晕", &look.atmo_sun_halo, 0.0f, 2.5f, 0.75f, "%.2f")) look_chg = true;
-            if (ue_slider("atmo_hfog", "世界高度雾增益", &look.atmo_height_fog, 0.0f, 2.00f, 0.55f, "%.2f")) look_chg = true;
+        ImGui::SameLine();
+        if (ImGui::Button(tr("重置 M4", "Reset M4"))) {
+            g2wd = PbrGen2WorldLive{};
+            g2wd_chg = true;
         }
+        ImGui::Separator();
+        ImGui::TextDisabled("%s: %s", tr("湿润度模式", "Wetness Mode"),
+                            g2wd.wetness_override < 0.0f ? tr("自动跟随当前原生天气", "Auto-follow native weather") : tr("手动覆写", "Manual override"));
+        if (ImGui::Button(tr("自动天气##m4wa", "Auto##m4wa"))) { g2wd.wetness_override = -1.0f; g2wd_chg = true; }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("干燥 0.0##m4w0", "Dry 0.0##m4w0"))) { g2wd.wetness_override = 0.0f; g2wd_chg = true; }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("中雨 0.75##m4w7", "Rain 0.75##m4w7"))) { g2wd.wetness_override = 0.75f; g2wd_chg = true; }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("暴雨 1.0##m4w1", "Storm 1.0##m4w1"))) { g2wd.wetness_override = 1.0f; g2wd_chg = true; }
+        if (ue_slider("g2wd_wet", tr("湿润度覆写 (<0=自动天气)", "Wetness Override (<0 = Auto)"), &g2wd.wetness_override, -0.05f, 1.0f, -1.0f, "%.2f")) {
+            if (g2wd.wetness_override < 0.0f) g2wd.wetness_override = -1.0f;
+            g2wd_chg = true;
+        }
+        if (ue_slider("g2wd_rdrop", tr("雨天粗糙度压缩 (联动 SSR)", "Rain Roughness Drop (SSR)"), &g2wd.rain_roughness_drop, 0.0f, 1.0f, 0.55f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_rdk", tr("雨天多孔表面变暗", "Porous Wet Darkening"), &g2wd.rain_albedo_darken, 0.0f, 0.60f, 0.25f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_rpud", tr("雨天水膜/水洼反光", "Wet Sheen / Puddle Specular"), &g2wd.rain_puddle_strength, 0.0f, 1.5f, 0.45f, "%.2f")) g2wd_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2wd_aer", tr("远景空气透视强度", "Aerial Perspective Strength"), &g2wd.aerial_strength, 0.0f, 1.5f, 0.35f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_aerst", tr("空气透视起距 (m)", "Aerial Start Distance (m)"), &g2wd.aerial_start_dist, 10.0f, 200.0f, 45.0f, "%.0f")) g2wd_chg = true;
+        if (ue_slider("g2wd_aerhf", tr("空气透视高度衰减", "Aerial Height Falloff"), &g2wd.aerial_height_falloff, 0.0f, 1.0f, 0.35f, "%.2f")) g2wd_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2wd_fsss", tr("草地/植被背光透光 (0x04/0x84)", "Foliage Backlit SSS (0x04/0x84)"), &g2wd.foliage_translucency, 0.0f, 1.5f, 0.45f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_fsoft", tr("草地/植被高光柔化", "Foliage Specular Softening"), &g2wd.foliage_softness, 0.0f, 1.0f, 0.35f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_fdep", tr("草地/植被微层次与根部暗化", "Grass / Foliage Relief & Root AO"), &g2wd.foliage_depth_detail, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_wc", tr("水面/水晶菲涅尔增强", "Water / Crystal Fresnel Boost"), &g2wd.water_crystal_boost, 0.0f, 1.5f, 0.40f, "%.2f")) g2wd_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2wd_cs_rel", tr("云海层次立体感", "Cloud Sea Volume Relief"), &g2wd.cloud_sea_relief, 0.0f, 1.5f, 0.55f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_cs_trn", tr("云海阳光透射 / 银边", "Cloud Sea Sun Transmittance"), &g2wd.cloud_sea_transmittance, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_cs_shf", tr("云海海岸软雾漫溢融合", "Cloud Sea Coastal Soft-Fog Spill"), &g2wd.cloud_sea_shore_fog, 0.0f, 1.5f, 0.0f, "%.2f")) g2wd_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2wd_rk_tri", tr("岩石/悬崖三平面微法线", "Rock / Cliff Triplanar Micro-Normal"), &g2wd.rock_triplanar_strength, 0.0f, 1.5f, 0.65f, "%.2f")) g2wd_chg = true;
+        if (ue_slider("g2wd_rk_slp", tr("岩崖顶面/陡坡苔藓与湿润", "Cliff Ledge / Slope Weathering"), &g2wd.rock_slope_detail, 0.0f, 1.5f, 0.50f, "%.2f")) g2wd_chg = true;
     }
     ue_card_end();
 
     // Card 7: 3D Froxel Volumetrics
     grid.next();
-    if (ue_card_begin("##c_vol", "真 3D 体积光柱 (Froxel)", "160×90×64 视锥体体积散射", &look.volumetric_enable, &look_chg, alpha)) {
-        if (ue_slider("vol_str", "体积光柱强度", &look.volumetric_strength, 0.0f, 2.0f, 0.75f, "%.2f")) look_chg = true;
-        if (ue_slider("vol_den", "散射介质密度", &look.volumetric_density, 0.05f, 2.0f, 0.55f, "%.2f")) look_chg = true;
-        if (ue_slider("vol_g", "前向各向异性 (Mie g)", &look.volumetric_anisotropy, 0.10f, 0.92f, 0.72f, "%.2f")) look_chg = true;
-        if (ue_slider("vol_pt", "点光源体积光晕", &look.volumetric_pt_boost, 0.0f, 2.5f, 0.45f, "%.2f")) look_chg = true;
-        if (ue_slider("vol_h", "低谷高度衰减率", &look.volumetric_height_falloff, 0.0f, 0.15f, 0.035f, "%.3f")) look_chg = true;
+    if (ue_card_begin("##c_vol", tr("真 3D 体积光柱 (Froxel)", "3D Froxel Volumetric Lighting"),
+                      tr("160×90×64 视锥体体积散射", "160x90x64 frustum-aligned volume scattering"), &look.volumetric_enable, &look_chg, alpha)) {
+        if (ue_slider("vol_str", tr("体积光柱强度", "Volumetric Strength"), &look.volumetric_strength, 0.0f, 2.0f, 0.75f, "%.2f")) look_chg = true;
+        if (ue_slider("vol_den", tr("散射介质密度", "Fog Density"), &look.volumetric_density, 0.05f, 2.0f, 0.55f, "%.2f")) look_chg = true;
+        if (ue_slider("vol_g", tr("前向各向异性 (Mie g)", "Forward Anisotropy (Mie g)"), &look.volumetric_anisotropy, 0.10f, 0.92f, 0.72f, "%.2f")) look_chg = true;
+        if (ue_slider("vol_pt", tr("点光源体积光晕", "Point Light Volumetric Halo"), &look.volumetric_pt_boost, 0.0f, 2.5f, 0.45f, "%.2f")) look_chg = true;
+        if (ue_slider("vol_h", tr("低谷高度衰减率", "Height Falloff"), &look.volumetric_height_falloff, 0.0f, 0.15f, 0.035f, "%.3f")) look_chg = true;
     }
     ue_card_end();
 
     // Card 8: Temporal Denoise
     grid.next();
-    if (ue_card_begin("##c_temp", "时域降噪 (Temporal)", "GI/SSR 跨帧累积与方差钳位", &look.temporal_denoise, &look_chg, alpha)) {
-        if (ue_toggle("temp_mv", "动态运动矢量重投影 (gtVelocity)", &look.temporal_motion_vectors)) look_chg = true;
+    if (ue_card_begin("##c_temp", tr("时域降噪 (Temporal)", "Temporal Denoise"),
+                      tr("GI/SSR 跨帧累积与方差钳位", "Cross-frame GI/SSR accumulation & variance clamp"), &look.temporal_denoise, &look_chg, alpha)) {
+        if (ue_toggle("temp_mv", tr("动态运动矢量重投影 (gtVelocity)", "Motion Vector Reprojection (gtVelocity)"), &look.temporal_motion_vectors)) look_chg = true;
     }
     ue_card_end();
 
     // Card 9: World Micro-Detail (purified)
     grid.next();
-    if (ue_card_begin("##c_wd", "大世界表面微观质感", "地形破平铺、15m 微法线、去烘焙死光与水晶折射", &look.world_detail_enable, &look_chg, alpha)) {
-        if (ue_slider("wd_macro", "地形宏观噪声 (破平铺)", &look.macro_variation, 0.0f, 1.50f, 0.55f, "%.2f")) look_chg = true;
-        if (ue_slider("wd_micro", "15m 程序化微法线 (石/墙)", &look.micro_normal_strength, 0.0f, 1.50f, 0.50f, "%.2f")) look_chg = true;
-        if (ue_slider("wd_delight", "温和去烘焙死光", &look.delight_strength, 0.0f, 1.00f, 0.40f, "%.2f")) look_chg = true;
-        if (ue_slider("wd_crystal", "核心水晶菲涅尔微折射", &look.crystal_refract_strength, 0.0f, 1.50f, 0.75f, "%.2f")) look_chg = true;
+    if (ue_card_begin("##c_wd", tr("大世界表面微观质感", "World Surface Micro-Detail"),
+                      tr("地形破平铺、15m 微法线、去烘焙死光与水晶折射", "Macro anti-tiling, 15m micro-normal, de-light & crystal refract"), &look.world_detail_enable, &look_chg, alpha)) {
+        if (ue_slider("wd_macro", tr("地形宏观噪声 (破平铺)", "Terrain Macro Variation"), &look.macro_variation, 0.0f, 1.50f, 0.55f, "%.2f")) look_chg = true;
+        if (ue_slider("wd_micro", tr("15m 程序化微法线 (石/墙)", "15m Procedural Micro-Normal"), &look.micro_normal_strength, 0.0f, 1.50f, 0.50f, "%.2f")) look_chg = true;
+        if (ue_slider("wd_delight", tr("温和去烘焙死光", "Gentle Baked De-Light"), &look.delight_strength, 0.0f, 1.00f, 0.40f, "%.2f")) look_chg = true;
+        if (ue_slider("wd_crystal", tr("核心水晶菲涅尔微折射", "Core Crystal Fresnel Refraction"), &look.crystal_refract_strength, 0.0f, 1.50f, 0.75f, "%.2f")) look_chg = true;
     }
     ue_card_end();
 
     grid.end();
 }
 
-void draw_tab_character(PbrLookDevLive& look, bool& look_chg, float s, float alpha) {
+void draw_tab_character(PbrLookDevLive& look, bool& look_chg,
+                        PbrGen2CharacterLive& g2ch, bool& g2ch_chg,
+                        float s, float alpha) {
     CardGrid grid;
     grid.begin(s);
 
-    // Card 1: Relink Stylization
+    // Card 1: Gen-2 M3 Stylized Character Sub-Material (R4 promoted, replaces retired Relink card)
     grid.next();
-    if (ue_card_begin("##c_relink", "Relink 二次元风格化", "厚涂冷阴影、暖交界线 SSS 与脆金属合成", &look.relink_mode, &look_chg, alpha)) {
-        if (ue_slider("rl_ao_tint", "Tinted GTAO 冷色偏", &look.relink_ao_tint, 0.0f, 1.0f, 0.65f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_sh_tint", "暗部天光色相偏移", &look.relink_shadow_tint, 0.0f, 1.0f, 0.45f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_sh_sat", "暗部饱和度补偿", &look.relink_shadow_sat, 0.80f, 1.60f, 1.18f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_term_sss", "角色交界线暖 SSS", &look.relink_terminator_sss, 0.0f, 1.50f, 0.55f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_rim_str", "角色深度边缘光强度", &look.relink_rim_strength, 0.0f, 1.50f, 0.60f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_rim_w", "边缘光基准宽度", &look.relink_rim_width, 0.5f, 4.0f, 2.0f, "%.1f px")) look_chg = true;
-        if (ue_slider("rl_rough_fl", "非金属粗糙度下限", &look.relink_rough_floor, 0.04f, 0.75f, 0.38f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_metal", "脆金属镜面/IBL 增益", &look.relink_metal_boost, 0.50f, 2.50f, 1.40f, "%.2f")) look_chg = true;
-        if (ue_slider("rl_black", "插画空气感黑位抬升", &look.relink_black_lift, 0.0f, 0.010f, 0.0f, "%.4f")) look_chg = true;
-        if (ue_slider("rl_char_cpl", "角色光影环境融入", &look.relink_char_light_couple, 0.0f, 1.50f, 0.75f, "%.2f")) look_chg = true;
+    if (ue_card_begin("##c_gen2_ch",
+                      tr("Gen-2 角色二次元子材质 (M3)", "Gen-2 Stylized Character Sub-Materials (M3)"),
+                      tr("5 色遮罩: 桃=皮肤 蓝=发丝 绿=布料 金=金属 白=眼", "5-color mask: Peach=Skin Blue=Hair Green=Cloth Gold=Metal White=Eye"),
+                      &g2ch.enabled, &g2ch_chg, alpha)) {
+        if (ue_toggle("g2ch_en", tr("启用 M3 角色子材质渲染", "Enable M3 Character Sub-Materials"), &g2ch.enabled)) g2ch_chg = true;
+        if (ue_toggle("g2ch_mask", tr("显示角色 5 色子材质诊断遮罩", "Show 5-Color Sub-Material Mask"), &g2ch.show_submat_mask)) g2ch_chg = true;
+        if (ImGui::Button(tr("加载 M3 推荐基线", "Load M3 Recommended"))) {
+            const bool prev_m = g2ch.show_submat_mask;
+            g2ch = PbrGen2CharacterLive{};
+            g2ch.enabled = true;
+            g2ch.show_submat_mask = prev_m;
+            g2ch_chg = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("重置 M3", "Reset M3"))) {
+            g2ch = PbrGen2CharacterLive{};
+            g2ch_chg = true;
+        }
+        ImGui::Separator();
+        if (ue_slider("g2ch_sss", tr("皮肤明暗交界透光 (SSS)", "Skin Terminator SSS"), &g2ch.skin_sss_strength, 0.0f, 1.5f, 0.45f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_ssss", tr("皮肤屏幕空间次表面散射 (SSSS)", "Skin Screen-Space SSS (SSSS)"), &g2ch.skin_ssss_radius, 0.0f, 1.5f, 0.65f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_fsoft", tr("面部阴影柔化 / 2灯冷影 / Skin Bloom", "Face Softness / 2-Light / Skin Bloom"), &g2ch.face_shadow_softness, 0.0f, 1.0f, 0.45f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_slift", tr("皮肤暗部清透保护", "Skin Shadow Cleanliness"), &g2ch.skin_shadow_lift, 0.0f, 1.0f, 0.20f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_hsp", tr("发丝高光强度 (全角色)", "Hair Specular Strength"), &g2ch.hair_spec_strength, 0.0f, 1.5f, 0.55f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_haniso", tr("各向异性发丝丝缕 + 逆光透发", "Anisotropic Hair Strands + Backlight"), &g2ch.hair_aniso_strand, 0.0f, 1.5f, 0.75f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_hstb", tr("发丝高光时域/角度稳定", "Hair Specular Stability"), &g2ch.hair_stability, 0.0f, 1.0f, 0.70f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_csh", tr("布料边缘柔光 (Velvet)", "Cloth Grazing Sheen (Velvet)"), &g2ch.cloth_sheen_strength, 0.0f, 1.5f, 0.35f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_csat", tr("布料暗部色彩饱和", "Cloth Shadow Saturation"), &g2ch.cloth_shadow_sat, 0.80f, 1.50f, 1.12f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_arm", tr("金属饰品/盔甲高光倍率", "Armor / Metal Specular Boost"), &g2ch.armor_spec_boost, 0.50f, 2.50f, 1.25f, "%.2f")) g2ch_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2ch_rmp", tr("角色暗部渐变强度", "Character Shadow Ramp"), &g2ch.shadow_ramp_strength, 0.0f, 1.2f, 0.40f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_rim", tr("方向性深度边缘光强度", "Directional Depth Rim Light"), &g2ch.rim_strength, 0.0f, 1.5f, 0.45f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_rimw", tr("边缘光宽度 (px)", "Rim Light Width (px)"), &g2ch.rim_width, 0.50f, 2.00f, 0.90f, "%.2f")) g2ch_chg = true;
+        if (ue_slider("g2ch_cs", tr("角色接触阴影加深", "Character Contact Shadow Boost"), &g2ch.contact_shadow_boost, 0.0f, 1.0f, 0.35f, "%.2f")) g2ch_chg = true;
     }
     ue_card_end();
 
     // Card 2: Base Character Protection (independent of relink_mode)
     grid.next();
-    if (ue_card_begin("##c_char_base", "角色基础保护与材质权重", "无论是否启用 Relink 均对角色 (MatID=2) 生效", nullptr, nullptr, alpha)) {
-        if (ue_slider("toon_prot", "面部/肤色卡通保护", &look.toon_protection, 0.0f, 1.0f, 0.75f, "%.2f")) look_chg = true;
-        if (ue_slider("char_shw_w", "角色服饰/脚底接触影权重", &look.char_shadow_weight, 0.0f, 1.0f, 0.70f, "%.2f")) look_chg = true;
-        if (ue_slider("char_arm_sp", "角色金属护甲/武器高光增益", &look.char_armor_spec, 0.5f, 2.0f, 1.25f, "%.2fx")) look_chg = true;
+    if (ue_card_begin("##c_char_base",
+                      tr("角色基础保护与材质权重", "Base Character Protection & Weights"),
+                      tr("对角色 (MatID=2) 生效", "Applies to characters (MatID=2)"), nullptr, nullptr, alpha)) {
+        if (ue_slider("toon_prot", tr("面部/肤色卡通保护", "Face / Skin Toon Protection"), &look.toon_protection, 0.0f, 1.0f, 0.75f, "%.2f")) look_chg = true;
+        if (ue_slider("char_shw_w", tr("角色服饰/脚底接触影权重", "Character Contact Shadow Weight"), &look.char_shadow_weight, 0.0f, 1.0f, 0.70f, "%.2f")) look_chg = true;
+        if (ue_slider("char_arm_sp", tr("角色金属护甲/武器高光增益", "Armor / Weapon Specular Gain"), &look.char_armor_spec, 0.5f, 2.0f, 1.25f, "%.2fx")) look_chg = true;
     }
     ue_card_end();
 
     // Card 3: Official ToonGrad
     grid.next();
-    if (ue_card_begin("##c_toongrad", "官方卡通渐变 (XC2 ToonGrad)", "采样玩家 romfs 内的 512×256 日/夜渐变表", &look.toon_grad_enable, &look_chg, alpha)) {
+    if (ue_card_begin("##c_toongrad",
+                      tr("官方卡通渐变 (XC2 ToonGrad)", "Official Toon Gradient (XC2 ToonGrad)"),
+                      tr("采样玩家 romfs 内的 512×256 日/夜渐变表", "Samples 512x256 day/night ramp tables from your romfs"),
+                      &look.toon_grad_enable, &look_chg, alpha)) {
         if (pbr_toon_grad_available()) {
-            ImGui::TextDisabled("状态：已加载官方 toon_grad 四表");
+            ImGui::TextDisabled("%s", tr("状态：已加载官方 toon_grad 四表", "Status: Official toon_grad tables loaded"));
         } else {
-            ImGui::TextDisabled("状态：未加载（romfs 无可解析的 bf2 归档）");
+            ImGui::TextDisabled("%s", tr("状态：未加载（romfs 无可解析的 bf2 归档）", "Status: Not loaded (no readable bf2 archive)"));
         }
-        if (ue_slider("tg_str", "渐变强度 (替换手搓二分)", &look.toon_grad_strength, 0.0f, 1.0f, 0.60f, "%.2f")) look_chg = true;
-        if (ue_toggle("tg_dlc", "使用 DLC 渐变表 (toon_dlc_grad)", &look.toon_grad_dlc)) look_chg = true;
-        ImGui::TextDisabled("昼夜覆盖与实验反照率乘算位于「诊断与实验」Tab");
+        if (ue_slider("tg_str", tr("渐变强度 (替换手搓二分)", "ToonGrad Strength"), &look.toon_grad_strength, 0.0f, 1.0f, 0.60f, "%.2f")) look_chg = true;
+        if (ue_toggle("tg_dlc", tr("使用 DLC 渐变表 (toon_dlc_grad)", "Use DLC Gradient (toon_dlc_grad)"), &look.toon_grad_dlc)) look_chg = true;
+        ImGui::TextDisabled("%s", tr("昼夜覆盖与实验反照率乘算位于「诊断与实验」Tab", "Day/night & albedo overrides are in Diagnostics"));
     }
     ue_card_end();
 
     // Card 4: Eye Shading 4.5d
     grid.next();
-    if (ue_card_begin("##c_eye", "角色眼部着色 4.5d (XC3 近似)", "命中条件: toon 行 == 1 且 MatID == 2 (视图 21)", &look.eye_enable, &look_chg, alpha)) {
-        if (ue_slider("eye_str", "眼部总强度", &look.eye_strength, 0.0f, 1.5f, 1.0f, "%.2f")) look_chg = true;
-        if (ue_slider("eye_layer", "瞳孔 / 虹膜层次 (limbal)", &look.eye_layer_strength, 0.0f, 2.0f, 0.70f, "%.2f")) look_chg = true;
-        if (ue_slider("eye_hl", "高光强度 (catchlight)", &look.eye_highlight_strength, 0.0f, 2.0f, 1.00f, "%.2f")) look_chg = true;
-        if (ue_slider("eye_ssr", "环境反射 (低值防发灰)", &look.eye_ssr_strength, 0.0f, 2.0f, 0.15f, "%.2f")) look_chg = true;
-        if (ue_slider("eye_sky", "天空反光", &look.eye_sky_strength, 0.0f, 2.0f, 0.20f, "%.2f")) look_chg = true;
-        if (ue_slider("eye_depth", "虹膜折射 / limbal 边缘", &look.eye_depth_strength, 0.0f, 2.0f, 0.60f, "%.2f")) look_chg = true;
-        if (ue_slider("eye_lid", "眼睑阴影 / 眼白暖 SSS", &look.eye_lid_strength, 0.0f, 2.0f, 0.50f, "%.2f")) look_chg = true;
+    if (ue_card_begin("##c_eye",
+                      tr("角色眼部着色 4.5d (XC3 近似)", "Character Eye Shading 4.5d (XC3-like)"),
+                      tr("命中条件: toon 行 == 1 且 MatID == 2 (视图 21)", "Matches toon row == 1 & MatID == 2 (View 21)"),
+                      &look.eye_enable, &look_chg, alpha)) {
+        if (ue_slider("eye_str", tr("眼部总强度", "Eye Master Strength"), &look.eye_strength, 0.0f, 1.5f, 1.0f, "%.2f")) look_chg = true;
+        if (ue_slider("eye_layer", tr("瞳孔 / 虹膜层次 (limbal)", "Pupil / Iris Limbal Depth"), &look.eye_layer_strength, 0.0f, 2.0f, 0.70f, "%.2f")) look_chg = true;
+        if (ue_slider("eye_hl", tr("高光强度 (catchlight)", "Catchlight Strength"), &look.eye_highlight_strength, 0.0f, 2.0f, 1.00f, "%.2f")) look_chg = true;
+        if (ue_slider("eye_ssr", tr("环境反射 (低值防发灰)", "Env Reflection (low avoids haze)"), &look.eye_ssr_strength, 0.0f, 2.0f, 0.15f, "%.2f")) look_chg = true;
+        if (ue_slider("eye_sky", tr("天空反光", "Sky Reflection"), &look.eye_sky_strength, 0.0f, 2.0f, 0.20f, "%.2f")) look_chg = true;
+        if (ue_slider("eye_depth", tr("虹膜折射 / limbal 边缘", "Iris Refraction / Limbal Ring"), &look.eye_depth_strength, 0.0f, 2.0f, 0.60f, "%.2f")) look_chg = true;
+        if (ue_slider("eye_lid", tr("眼睑阴影 / 眼白暖 SSS", "Eyelid Shadow / Sclera Warm SSS"), &look.eye_lid_strength, 0.0f, 2.0f, 0.50f, "%.2f")) look_chg = true;
     }
     ue_card_end();
 
     grid.end();
 }
 
-void draw_tab_world(WorldOverrideLive& world, bool& world_chg, float s, float alpha) {
-    ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "独立于 PBR 总开关，全局生效（WorldOverrideLive — 不随画风预设覆盖）");
+void draw_tab_world(WorldOverrideLive& world, bool& world_chg,
+                    PbrGen2MaterialLive& mat, bool& mat_chg,
+                    float s, float alpha) {
+    ImGui::TextColored(ImVec4(0.45f, 0.88f, 1.0f, 1.0f), "%s",
+                       tr("独立于 PBR 总开关，全局生效（WorldOverrideLive，不随画风预设覆盖）",
+                          "Independent of PBR Master Toggle (WorldOverrideLive, not overwritten by style presets)"));
     ImGui::Spacing();
 
     CardGrid grid;
@@ -1137,53 +2303,141 @@ void draw_tab_world(WorldOverrideLive& world, bool& world_chg, float s, float al
 
     // Card 1: LOD & Shadow Distance
     grid.next();
-    if (ue_card_begin("##c_lod", "世界 LOD 与植被视距", "实时修改 MPF 草地与阴影剔除距离（地图/模型 LOD 已由 [xc2] draw_distance 接管）", &world.lod_enable, &world_chg, alpha)) {
-        if (ue_slider("grass_dist", "草地/植被视距", &world.grass_dist_scale, 0.50f, 4.00f, 1.60f, "%.2fx")) world_chg = true;
-        if (ue_slider("world_lod", "地图/模型 LOD 距离（退役）", &world.world_lod_scale, 1.00f, 4.00f, 1.00f, "%.2fx")) world_chg = true;
-        if (ue_toggle("shd_dist_on", "阴影缓存距离调节", &world.shadow_dist_enable)) world_chg = true;
-        if (world.shadow_dist_enable) {
-            if (ue_slider("shd_dist", "阴影距离倍率", &world.shadow_dist_scale, 0.50f, 2.50f, 1.00f, "%.2fx")) world_chg = true;
-        }
+    if (ue_card_begin("##c_lod",
+                      tr("世界 LOD 与植被视距", "World LOD & Foliage Draw Distance"),
+                      tr("实时修改 MPF 草地视距（地图/模型 LOD 已由 [xc2] draw_distance 接管）",
+                         "Live MPF grass distance (map/model LOD is owned by [xc2] draw_distance)"),
+                      &world.lod_enable, &world_chg, alpha)) {
+        if (ue_slider("grass_dist", tr("草地/植被视距", "Grass / Foliage Distance"), &world.grass_dist_scale, kGrassScaleMin, kGrassScaleMax, WorldTuning{}.grass, "%.2fx")) world_chg = true;
+        if (ue_slider("world_lod", tr("地图/模型 LOD 距离（退役）", "Map/Model LOD Distance (Retired)"), &world.world_lod_scale, 1.00f, 4.00f, 1.00f, "%.2fx")) world_chg = true;
     }
     ue_card_end();
 
     // Card 2: CSM Cascaded Shadows
     grid.next();
-    if (ue_card_begin("##c_csm", "级联阴影 CSM 与软滤波", "2x=2048² / 4x=4096² · 人物聚焦建议 20–30 m", &world.csm_enable, &world_chg, alpha)) {
-        if (ue_slider("csm_res", "Shadow Map 分辨率倍率", &world.csm_res_scale, 1.0f, 4.0f, 2.0f, "%.1fx")) world_chg = true;
-        if (ue_toggle("csm_d32", "32-bit 浮点阴影深度 (D16→D32)", &world.csm_d32_depth)) world_chg = true;
-        if (ue_toggle("shw_soft_on", "SunShadowMask 双边软阴影滤波", &world.shadow_soft_filter)) world_chg = true;
+    if (ue_card_begin("##c_csm",
+                      tr("级联阴影 CSM 与软滤波", "Cascaded Shadows (CSM) & Soft Filter"),
+                      tr("2x=2048² / 4x=4096² · 人物聚焦建议 20–30 m", "2x=2048² / 4x=4096² · Character focus 20-30 m"),
+                      &world.csm_enable, &world_chg, alpha)) {
+        if (ue_slider("csm_res", tr("Shadow Map 分辨率倍率", "Shadow Map Resolution Scale"), &world.csm_res_scale, kShadowResMin, kShadowResMax, WorldTuning{}.shadow_res, "%.1fx")) world_chg = true;
+        if (ue_toggle("csm_d32", tr("32-bit 浮点阴影深度 (D16→D32)", "32-bit Float Shadow Depth (D16->D32)"), &world.csm_d32_depth)) world_chg = true;
+        if (ue_toggle("shw_soft_on", tr("SunShadowMask 双边软阴影滤波", "SunShadowMask Bilateral Soft Filter"), &world.shadow_soft_filter)) world_chg = true;
         if (world.shadow_soft_filter) {
-            if (ue_slider("shw_soft_rad", "软阴影滤波半径", &world.shadow_soft_radius, 0.5f, 4.0f, 1.75f, "%.2f px")) world_chg = true;
+            if (ue_slider("shw_soft_rad", tr("软阴影滤波半径", "Soft Filter Radius"), &world.shadow_soft_radius, 0.5f, 4.0f, 1.75f, "%.2f px")) world_chg = true;
         }
-        if (ue_slider("csm_char", "角色阴影聚焦距离", &world.csm_char_dist, 10.0f, 100.0f, 25.0f, "%.0f m")) world_chg = true;
-        if (ue_toggle("csm_true_sun", "真实太阳阴影角度 (早晚长影)", &world.csm_true_sun_angle)) world_chg = true;
+        if (ue_toggle("shw_pcss_on", tr("PCSS 接触硬化软阴影 + CSM 平滑过渡", "PCSS Contact-Hardening + CSM Smooth Blend"), &world.shadow_pcss_enable)) world_chg = true;
+        if (world.shadow_pcss_enable) {
+            if (ue_slider("shw_pcss_sz", tr("PCSS 光源柔度 (接触锐利/远影柔和)", "PCSS Light Size (Contact-Hardening)"), &world.shadow_pcss_light_size, 0.2f, 3.0f, 1.15f, "%.2f")) world_chg = true;
+            if (ue_slider("shw_csm_bld", tr("CSM 级联平滑过渡带", "CSM Cascade Blend Band"), &world.shadow_csm_blend, 0.0f, 0.35f, 0.15f, "%.2f")) world_chg = true;
+            if (ue_slider("shw_far_fad", tr("远景阴影平滑淡出", "Far Shadow Smooth Fade"), &world.shadow_far_fade, 0.0f, 0.40f, 0.18f, "%.2f")) world_chg = true;
+        }
+        if (ue_slider("csm_char", tr("角色阴影聚焦距离", "Character Shadow Focus Dist"), &world.csm_char_dist, 10.0f, 100.0f, 25.0f, "%.0f m")) world_chg = true;
+        if (ue_toggle("csm_true_sun", tr("真实太阳阴影角度 (早晚长影)", "True Sun Shadow Angle (Long Dawn/Dusk)"), &world.csm_true_sun_angle)) world_chg = true;
         if (world.csm_true_sun_angle) {
-            if (ue_slider("csm_min_pitch", "阴影最低仰角 (越小影越长)", &world.csm_min_sun_pitch, 10.0f, 75.0f, 18.0f, "%.0f°")) world_chg = true;
+            if (ue_slider("csm_min_pitch", tr("阴影最低仰角 (越小影越长)", "Min Shadow Elevation (Lower = Longer)"), &world.csm_min_sun_pitch, 10.0f, 75.0f, 18.0f, "%.0f°")) world_chg = true;
         }
-        if (ue_slider("csm_dist", "场景级联切换距离", &world.csm_dist_scale, 1.00f, 2.50f, 1.50f, "%.2fx")) world_chg = true;
-        if (ue_slider("csm_dbias", "Depth Bias 倍率", &world.csm_depth_bias, 0.25f, 3.00f, 1.00f, "%.2fx")) world_chg = true;
-        if (ue_slider("csm_nbias", "Slope/Normal 偏移 Bias", &world.csm_normal_bias, 0.00f, 4.00f, 1.25f, "%.2f")) world_chg = true;
+        if (ue_slider("csm_dist", tr("阴影距离倍率", "Shadow Distance Scale"), &world.csm_dist_scale, kShadowDistMin, kShadowDistMax, WorldTuning{}.shadow, "%.2fx")) {
+            world.shadow_dist_scale = world.csm_dist_scale;   // one value for cascades and the shadow cache
+            world_chg = true;
+        }
+        if (ue_slider("csm_dbias", tr("Depth Bias 倍率", "Depth Bias Scale"), &world.csm_depth_bias, 0.25f, 3.00f, 1.00f, "%.2fx")) world_chg = true;
+        if (ue_slider("csm_nbias", tr("Slope/Normal 偏移 Bias", "Slope / Normal Bias"), &world.csm_normal_bias, 0.00f, 4.00f, 1.25f, "%.2f")) world_chg = true;
     }
     ue_card_end();
 
     // Card 3: Native Cloud Shadows & Sun Smooth Time
     grid.next();
-    if (ue_card_begin("##c_cloud", "原生云影与昼夜平滑", "控制引擎原生云影及太阳方向平滑时间", nullptr, nullptr, alpha)) {
-        if (ue_toggle("cloud_shw_ovr", "自然化云影流速与柔化", &world.cloud_shadow_override)) world_chg = true;
+    if (ue_card_begin("##c_cloud",
+                      tr("原生云影与昼夜平滑", "Native Cloud Shadows & Sun Smoothing"),
+                      tr("控制引擎原生云影及太阳方向平滑时间", "Controls native cloud shadows & sun direction smoothing"),
+                      nullptr, nullptr, alpha)) {
+        if (ue_toggle("cloud_shw_ovr", tr("自然化云影流速与柔化", "Natural Cloud Shadow Speed & Softness"), &world.cloud_shadow_override)) world_chg = true;
         if (world.cloud_shadow_override) {
-            if (ue_slider("cloud_shw_spd", "云影飘动速度倍率", &world.cloud_shadow_speed, 0.0f, 2.0f, 0.25f, "%.2fx")) world_chg = true;
-            if (ue_slider("cloud_shw_str", "云影压暗浓度倍率", &world.cloud_shadow_strength, 0.0f, 1.5f, 0.60f, "%.2fx")) world_chg = true;
-            if (ue_slider("cloud_shw_scl", "云影云团尺度倍率", &world.cloud_shadow_scale, 0.5f, 3.0f, 1.50f, "%.2fx")) world_chg = true;
+            if (ue_slider("cloud_shw_spd", tr("云影飘动速度倍率", "Cloud Shadow Drift Speed"), &world.cloud_shadow_speed, 0.0f, 2.0f, 0.25f, "%.2fx")) world_chg = true;
+            if (ue_slider("cloud_shw_str", tr("云影压暗浓度倍率", "Cloud Shadow Opacity"), &world.cloud_shadow_strength, 0.0f, 1.5f, 0.60f, "%.2fx")) world_chg = true;
+            if (ue_slider("cloud_shw_scl", tr("云影云团尺度倍率", "Cloud Shadow Scale"), &world.cloud_shadow_scale, 0.5f, 3.0f, 1.50f, "%.2fx")) world_chg = true;
         }
-        if (ue_slider("sun_smooth_time", "太阳/云影平滑时间", &world.sun_smooth_time, 0.0f, 4.0f, 1.2f, "%.2f s")) world_chg = true;
+        if (ue_slider("sun_smooth_time", tr("太阳/云影平滑时间", "Sun / Cloud Smooth Time"), &world.sun_smooth_time, 0.0f, 4.0f, 1.2f, "%.2f s")) world_chg = true;
+    }
+    ue_card_end();
+
+    // Card 4: Gen-2 M1 World Material Roughness/Metalness Rules (R4 promoted)
+    grid.next();
+    if (ue_card_begin("##c_gen2_mat",
+                      tr("Gen-2 世界材质物理重构 (M1)", "Gen-2 World Material Rules (M1)"),
+                      tr("按 L1 规则分离金属/木材/石材；角色(mat_id=2/3)与天空强制保护", "Separates metal/wood/stone via L1 rules; protects characters & sky"),
+                      &mat.enabled, &mat_chg, alpha)) {
+        ProbeUiState& pui = probe_ui();
+        if (ue_toggle("g2_en_in", tr("启用世界材质规则重构", "Enable M1 World Material Rules"), &mat.enabled)) mat_chg = true;
+        if (ue_toggle("g2_mask", tr("显示规则命中遮罩 (不改光照/历史)", "Show Rule Hit Mask (No Light/History Change)"), &mat.show_hit_mask)) mat_chg = true;
+        if (ImGui::Button(tr("加载 M1 三类基线 (0=金属 / 1=木材 / 2=石材·树干)", "Load M1 3-Class Baseline (0=Metal / 1=Wood / 2=Stone)"), ImVec2(-1.0f, 0.0f))) {
+            apply_m1_default_rules(mat);
+            mat_chg = true;
+        }
+        static constexpr const char* kRuleSlotsZh[] = {"规则 0", "规则 1", "规则 2", "规则 3", "规则 4", "规则 5", "规则 6", "规则 7"};
+        static constexpr const char* kRuleSlotsEn[] = {"Rule 0", "Rule 1", "Rule 2", "Rule 3", "Rule 4", "Rule 5", "Rule 6", "Rule 7"};
+        static constexpr const char* kMaskTargetsZh[] = {"全部启用规则", "仅规则 0", "仅规则 1", "仅规则 2", "仅规则 3", "仅规则 4", "仅规则 5", "仅规则 6", "仅规则 7"};
+        static constexpr const char* kMaskTargetsEn[] = {"All Enabled", "Only Rule 0", "Only Rule 1", "Only Rule 2", "Only Rule 3", "Only Rule 4", "Only Rule 5", "Only Rule 6", "Only Rule 7"};
+        int hl_idx = std::clamp(mat.highlight_rule + 1, 0, 8);
+        ImGui::SetNextItemWidth(150.0f * s);
+        if (ImGui::Combo(tr("遮罩高亮##g2_hl", "Mask Highlight##g2_hl"), &hl_idx,
+                         lang_zh() ? kMaskTargetsZh : kMaskTargetsEn, 9)) {
+            mat.highlight_rule = hl_idx - 1;
+            mat_chg = true;
+        }
+        ImGui::Separator();
+        pui.edit_rule = std::clamp(pui.edit_rule, 0, static_cast<int>(PbrGen2MaterialLive::kMaxRules) - 1);
+        ImGui::SetNextItemWidth(110.0f * s);
+        ImGui::Combo(tr("编辑槽位##g2_slot", "Edit Slot##g2_slot"), &pui.edit_rule,
+                     lang_zh() ? kRuleSlotsZh : kRuleSlotsEn, 8);
+        PbrMatRule& r = mat.rules[pui.edit_rule];
+        ImGui::SameLine();
+        if (ImGui::Checkbox(tr("本条启用##g2_ren", "Enabled##g2_ren"), &r.enabled)) mat_chg = true;
+
+        if (ImGui::InputInt("flags (Etc.a)##g2_flg", &r.flags)) {
+            r.flags = std::clamp(r.flags, 0, 255);
+            mat_chg = true;
+        }
+        if (ImGui::Checkbox(tr("精确匹配 Etc.b##g2_mb", "Match Exact Etc.b##g2_mb"), &r.match_etc_b)) mat_chg = true;
+        if (r.match_etc_b) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(90.0f * s);
+            if (ImGui::InputInt("##g2_eb", &r.etc_b)) {
+                r.etc_b = std::clamp(r.etc_b, 0, 255);
+                mat_chg = true;
+            }
+        }
+        if (ue_slider("g2_r0min", tr("r0 下限", "r0 Min"), &r.r0_min, 0.0f, 1.0f, 0.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_r0max", tr("r0 上限", "r0 Max"), &r.r0_max, 0.0f, 1.0f, 1.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_m0min", tr("m0 下限", "m0 Min"), &r.m0_min, 0.0f, 1.0f, 0.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_m0max", tr("m0 上限", "m0 Max"), &r.m0_max, 0.0f, 1.0f, 1.0f, "%.2f")) mat_chg = true;
+        ImGui::Separator();
+        if (ue_slider("g2_rscale", tr("粗糙度倍率 (scale)", "Roughness Scale"), &r.roughness_scale, 0.20f, 2.00f, 1.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_rbias", tr("粗糙度偏移 (bias)", "Roughness Bias"), &r.roughness_bias, -0.80f, 0.50f, 0.0f, "%+.2f")) mat_chg = true;
+        if (ue_slider("g2_spec", tr("高光/反射倍率 (spec)", "Specular Scale"), &r.spec_scale, 0.00f, 3.00f, 1.0f, "%.2f")) mat_chg = true;
+        if (ue_slider("g2_mbias", tr("金属度偏移 (metal)", "Metalness Bias"), &r.metal_bias, -0.50f, 0.50f, 0.0f, "%+.2f")) mat_chg = true;
+        if (ImGui::Button(tr("放开 r0/m0", "Full r0/m0"))) {
+            r.r0_min = 0.0f; r.r0_max = 1.0f; r.m0_min = 0.0f; r.m0_max = 1.0f;
+            mat_chg = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("重置本条", "Reset Rule"))) {
+            r = PbrMatRule{};
+            mat_chg = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("清空全部", "Clear All"))) {
+            mat = PbrGen2MaterialLive{};
+            mat_chg = true;
+        }
     }
     ue_card_end();
 
     grid.end();
 }
 
-void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, const PbrDiagSnapshot& diag, float s, float alpha) {
+void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, PbrGen2MaterialLive& mat, bool& mat_chg,
+                    const PbrDiagSnapshot& diag, const PbrLookDevLive& look, float s, float alpha) {
     static constexpr const char* kDbgItems[] = {
         "0  最终合成 (Final)",
         "1  Albedo 漫反射 (t8)",
@@ -1208,46 +2462,358 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, const PbrDiagSnapshot& dia
         "20 材质 flags 三合一 (Etc.a / &7 / toon 行)",
         "21 眼睛识别 (Eye mask)"
     };
+    static constexpr const char* kDbgItemsEn[] = {
+        "0  Final image",
+        "1  Albedo (t8)",
+        "2  View-space normals (t10)",
+        "3  Roughness (1 - gloss)",
+        "4  Metalness (t9.R)",
+        "5  Material ID (MatID)",
+        "6  XeGTAO occlusion",
+        "7  Contact shadows",
+        "8  Linear depth",
+        "9  SSGI bounce light",
+        "10 SSR reflections",
+        "11 Sky IBL + probe swatches",
+        "12 Atmosphere and aerial perspective",
+        "13 Clay (grey model)",
+        "14 All lights (Lights)",
+        "15 Shadow mask (ShadowMask)",
+        "16 Point light PBR contribution",
+        "17 CSM 3D alignment",
+        "18 Volumetric froxels",
+        "19 Official toon gradient (ToonGrad)",
+        "20 Material flags (Etc.a / &7 / toon row)",
+        "21 Eye mask"
+    };
+
+    // ---- Top Hero Bar: Big Magnifier One-Click Scene Picker (G-Buffer + Deep Pick) ----
+    {
+        ProbeUiState& pui = probe_ui();
+        if (!look.enabled) pui.armed = false;
+        const bool armed = pui.armed && look.enabled;
+        const float bar_h = 54.0f * s;
+        const float avail_w = ImGui::GetContentRegionAvail().x;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + avail_w, p0.y + bar_h);
+        const ImU32 bg_col = armed
+            ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.08f, 0.28f, 0.34f, 0.92f * alpha))
+            : ImGui::ColorConvertFloat4ToU32(ImVec4(0.11f, 0.14f, 0.20f, 0.90f * alpha));
+        const ImU32 bd_col = armed
+            ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.28f, 0.88f, 0.98f, 0.95f))
+            : ImGui::ColorConvertFloat4ToU32(ImVec4(0.28f, 0.36f, 0.48f, 0.75f));
+        dl->AddRectFilled(p0, p1, bg_col, 8.0f * s);
+        dl->AddRect(p0, p1, bd_col, 8.0f * s, 0, armed ? 2.0f * s : 1.0f * s);
+
+        ImGui::SetCursorScreenPos(ImVec2(p0.x + 8.0f * s, p0.y + 5.0f * s));
+        const float btn_sz = 44.0f * s;
+        const ImVec2 bp0 = ImGui::GetCursorScreenPos();
+        const ImVec2 bp1(bp0.x + btn_sz, bp0.y + btn_sz);
+        if (!look.enabled) ImGui::BeginDisabled();
+        if (ImGui::InvisibleButton("##top_magnifier_pick", ImVec2(btn_sz, btn_sz))) {
+            pui.armed = !pui.armed;
+            pui.auto_deep_pick = true;
+        }
+        const bool hov = ImGui::IsItemHovered();
+        if (!look.enabled) ImGui::EndDisabled();
+
+        const ImU32 btn_bg = armed
+            ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.18f, 0.78f, 0.90f, 0.95f))
+            : (hov ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.22f, 0.30f, 0.44f, 0.95f))
+                   : ImGui::ColorConvertFloat4ToU32(ImVec4(0.16f, 0.21f, 0.31f, 0.95f)));
+        dl->AddRectFilled(bp0, bp1, btn_bg, 8.0f * s);
+        // Vector magnifying glass icon (sharp at any DPI, zero glyph dependency)
+        const ImVec2 ctr(bp0.x + btn_sz * 0.44f, bp0.y + btn_sz * 0.43f);
+        const float rad = btn_sz * 0.23f;
+        const ImU32 icon_col = armed
+            ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.04f, 0.10f, 0.14f, 1.0f))
+            : ImGui::ColorConvertFloat4ToU32(ImVec4(0.86f, 0.93f, 1.00f, 1.0f));
+        dl->AddCircle(ctr, rad, icon_col, 24, 2.6f * s);
+        dl->AddLine(ImVec2(ctr.x + rad * 0.72f, ctr.y + rad * 0.72f),
+                    ImVec2(bp0.x + btn_sz * 0.80f, bp0.y + btn_sz * 0.80f),
+                    icon_col, 3.2f * s);
+
+        const WorkbenchLauncherInfo& wb_info = workbench_launcher_info();
+        const TexHighlightState hl_top = pbr_tex_highlight_state();
+        float right_reserved = 12.0f * s;
+        if (wb_info.available) right_reserved += 136.0f * s;
+        if (hl_top.active) right_reserved += 120.0f * s;
+
+        const float text_x0 = bp1.x + 12.0f * s;
+        const float text_x1 = std::max(text_x0 + 60.0f * s, p1.x - right_reserved);
+        ImGui::PushClipRect(ImVec2(text_x0, p0.y), ImVec2(text_x1, p1.y), true);
+        ImGui::SetCursorScreenPos(ImVec2(text_x0, p0.y + 8.0f * s));
+        ImGui::BeginGroup();
+        if (!look.enabled) {
+            ImGui::TextColored(ImVec4(0.75f, 0.78f, 0.85f, 1.0f), "%s",
+                               tr("画面点选取样 (需先开启顶部 PBR 总开关)", "Scene Click Picker (enable PBR Master Toggle first)"));
+            ImGui::TextDisabled("%s", tr("G-Buffer + Deep Pick，点击画面同步至工作台",
+                                         "G-Buffer + Deep Pick; click to sync to Workbench"));
+        } else if (armed) {
+            ImGui::TextColored(ImVec4(0.40f, 0.96f, 1.00f, 1.0f), "%s",
+                               tr("取样已就绪：在面板外左键点目标物体",
+                                  "Picker ARMED: left-click any surface outside panel"));
+            ImGui::TextDisabled("%s", tr("单击取样同步；双击画面快速品红高亮 / 取消",
+                                         "Click: pick & sync; Double-click: toggle magenta HL"));
+        } else {
+            ImGui::TextColored(ImVec4(0.92f, 0.96f, 1.00f, 1.0f), "%s",
+                               tr("点击放大镜：开启画面左键点选取样 (自动 Deep Pick)",
+                                  "Click Magnifier: Arm Scene Picker (Auto Deep Pick)"));
+            ImGui::TextDisabled("%s", tr("点击画面抓贴图并同步至工作台，未开启时零开销",
+                                         "Click any object to inspect & sync; zero idle cost"));
+        }
+        ImGui::EndGroup();
+        ImGui::PopClipRect();
+
+        float right_edge = p1.x - 10.0f * s;
+        if (wb_info.available) {
+            WorkbenchRuntimeStatus& wb_st = workbench_runtime_status();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - wb_st.last_poll >= std::chrono::milliseconds(1000)) {
+                wb_st.last_poll = now;
+                wb_st.online = workbench_poll_online(wb_info, wb_st.url);
+                if (wb_st.online || now >= wb_st.launch_until) wb_st.starting = false;
+            }
+            const float wb_w = 128.0f * s;
+            right_edge -= wb_w;
+            ImGui::SetCursorScreenPos(ImVec2(right_edge, p0.y + 13.0f * s));
+            const ImVec4 wb_col = wb_st.online
+                ? ImVec4(0.10f, 0.50f, 0.36f, 0.95f)
+                : (wb_st.starting ? ImVec4(0.56f, 0.42f, 0.12f, 0.95f)
+                                  : ImVec4(0.18f, 0.32f, 0.50f, 0.95f));
+            const char* wb_lbl = wb_st.online
+                ? tr("工作台 [运行中]##top_wb", "Workbench [Live]##top_wb")
+                : (wb_st.starting ? tr("启动中...##top_wb", "Starting...##top_wb")
+                                  : tr("打开工作台##top_wb", "Open Workbench##top_wb"));
+            ImGui::PushStyleColor(ImGuiCol_Button, wb_col);
+            if (ImGui::Button(wb_lbl, ImVec2(wb_w, 28.0f * s))) {
+                workbench_open_or_launch(wb_info, wb_st);
+            }
+            ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::PushTextWrapPos(340.0f * s);
+                ImGui::TextUnformatted(tr(
+                    "启动或打开本地 PBR 实时联调工作台（独立窗口，零游戏内遮挡）。\n"
+                    "支持查看原图缩略图、跨图影响告警、CC0 导航与整包 .zip 拖入转 DDS 热重载。",
+                    "Launch or open the local PBR Live Workbench (standalone app window).\n"
+                    "View thumbnails, cross-map impact, CC0 links, and drag-and-drop .zip DDS hot-reload."));
+                ImGui::Separator();
+                ImGui::TextDisabled("%s: %s (%s)",
+                                    tr("当前状态", "Status"),
+                                    wb_st.online ? tr("运行中，点击直接打开窗口", "Running: click to open window")
+                                                 : (wb_st.starting ? tr("正在启动本地服务...", "Starting local server...")
+                                                                   : tr("未启动，点击后台拉起", "Stopped: click to launch")),
+                                    wb_st.url.c_str());
+                if (wb_st.launch_failed) {
+                    char fail_msg[512];
+                    std::snprintf(fail_msg, sizeof fail_msg,
+                                  tr("启动失败：%s（日志：%s）", "Launch failed: %s (log: %s)"),
+                                  wb_st.error.empty() ? tr("内置 Python 载荷缺失或无效", "managed Python payload missing or invalid")
+                                                      : wb_st.error.c_str(),
+                                  wb_info.log_path.string().c_str());
+                    ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.42f, 1.0f), "%s", fail_msg);
+                }
+                if (wb_info.elevated) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "%s",
+                                       tr("提示：当前游戏以管理员权限运行，由此拉起的工作台可能无法从普通资源管理器拖入 .zip（可从 app\\tools\\pbr 手动运行 workbench_server.py）。",
+                                          "Note: Game is running elevated; Windows UIPI may block Explorer drag-and-drop into child windows (run workbench_server.py from app\\tools\\pbr directly instead)."));
+                }
+                ImGui::PopTextWrapPos();
+                ImGui::EndTooltip();
+            }
+            right_edge -= 8.0f * s;
+        }
+
+        if (hl_top.active) {
+            const float clr_w = 112.0f * s;
+            right_edge -= clr_w;
+            ImGui::SetCursorScreenPos(ImVec2(right_edge, p0.y + 13.0f * s));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.88f, 0.08f, 0.78f, 0.95f));
+            if (ImGui::Button(tr("关闭品红高亮##top_hl", "Clear HL##top_hl"), ImVec2(clr_w, 28.0f * s))) {
+                pbr_tex_highlight_clear();
+            }
+            ImGui::PopStyleColor();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, p1.y + 8.0f * s));
+    }
 
     CardGrid grid;
     grid.begin(s);
 
+    // ---- Card 0: Transient World Time & Weather Debug Control (pinned at top for M4 weather testing) ----
+    grid.next();
+    if (ue_card_begin("##c_env_dbg",
+                      tr("世界时间与天气调试 (内存态)", "World Time & Weather Debug (Transient)"),
+                      tr("直调原生引擎 setWeatherSlot / setTime / stopTime；重启恢复", "Calls native setWeatherSlot / setTime / stopTime; resets on restart"),
+                      nullptr, nullptr, alpha)) {
+        const bool zh = lang_zh();
+        const WorldEnvDebugSnapshot env = world_env_debug_snapshot();
+        static float s_fade_sec = 0.5f;
+        static int s_edit_hour = 12;
+        static int s_edit_min = 0;
+        static bool s_time_synced = false;
+        if (env.valid && !s_time_synced) {
+            s_edit_hour = env.hour;
+            s_edit_min = env.minute;
+            s_time_synced = true;
+        }
+        if (env.valid) {
+            char map_buf[80];
+            format_map_display(env.map_id, env.map_name, env.map_res, map_buf, sizeof map_buf);
+            ImGui::Text("%s: %s  |  %s: %02d:%02d%s",
+                        tr("地图", "Map"), map_buf, tr("时间", "Time"), env.hour, env.minute,
+                        env.time_stopped ? tr(" [已冻结]", " [Frozen]") : "");
+            if (env.current_slot == 5u) {
+                ImGui::Text("%s: %s%s", tr("当前天气", "Weather"), tr("晴天 (默认)", "Clear (Default)"),
+                            env.weather_locked ? tr(" [已锁定]", " [Locked]") : "");
+            } else {
+                const char* wname = weather_id_name(env.current_weather_id, zh);
+                if (wname) {
+                    ImGui::Text("%s: %s (%s%u / ID%u)%s", tr("当前天气", "Weather"), wname,
+                                tr("槽", "Slot "), env.current_slot, env.current_weather_id,
+                                env.weather_locked ? tr(" [已锁定]", " [Locked]") : "");
+                } else {
+                    ImGui::Text("%s: #%u (%s%u)%s", tr("当前天气", "Weather"), env.current_weather_id,
+                                tr("槽", "Slot "), env.current_slot,
+                                env.weather_locked ? tr(" [已锁定]", " [Locked]") : "");
+                }
+            }
+        } else {
+            ImGui::TextDisabled("%s", tr("未进入地图场景（载入存档后生效）", "Not in field map (active after loading a save)"));
+        }
+        if (env.last_status[0] != '\0') {
+            ImGui::TextDisabled("%s: %s", tr("状态", "Status"), env.last_status);
+        }
+        ImGui::Separator();
+
+        // Weather controls (only show default clear + valid weather slots on the current map)
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderFloat(tr("天气渐变时长 (秒)##env_fade", "Weather Fade (sec)##env_fade"), &s_fade_sec, 0.0f, 4.0f, "%.1fs");
+        auto weather_btn = [&](int slot, const char* label, bool enabled) {
+            const bool active = env.valid && static_cast<int>(env.current_slot) == slot;
+            if (!enabled) ImGui::BeginDisabled();
+            if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.36f, 0.90f));
+            if (ImGui::Button(label)) {
+                WorldEnvDebugCmd cmd{};
+                cmd.kind = WorldEnvCmdKind::SetWeatherSlot;
+                cmd.arg0 = slot;
+                cmd.fade_sec = s_fade_sec;
+                world_env_debug_push_cmd(cmd);
+            }
+            if (active) ImGui::PopStyleColor();
+            if (!enabled) ImGui::EndDisabled();
+        };
+        weather_btn(5, tr("晴天(默认)##env_ws5", "Clear (Def)##env_ws5"), env.valid);
+        if (env.valid) {
+            for (int s_idx = 1; s_idx <= 4; ++s_idx) {
+                const uint32_t wid = env.slot_weather_ids[s_idx - 1];
+                if (wid == 0) continue;  // hide unused/invalid weather slots for this map
+                ImGui::SameLine();
+                const char* wname = weather_id_name(wid, zh);
+                char bname[64];
+                if (wname) std::snprintf(bname, sizeof(bname), "%s##env_ws%d", wname, s_idx);
+                else std::snprintf(bname, sizeof(bname), "%s#%u##env_ws%d", tr("天气", "Weather"), wid, s_idx);
+                weather_btn(s_idx, bname, true);
+            }
+        }
+        bool wlock = env.weather_locked;
+        if (!env.valid) ImGui::BeginDisabled();
+        if (ImGui::Checkbox(tr("锁定天气（阻止自然轮换）##env_wlock", "Lock Weather (Stop Auto Rotation)##env_wlock"), &wlock)) {
+            WorldEnvDebugCmd cmd{};
+            cmd.kind = WorldEnvCmdKind::SetWeatherLock;
+            cmd.arg0 = wlock ? 1 : 0;
+            world_env_debug_push_cmd(cmd);
+        }
+        ImGui::Separator();
+
+        // Time controls
+        auto time_preset = [&](const char* label, int hh, int mm) {
+            if (ImGui::Button(label)) {
+                s_edit_hour = hh;
+                s_edit_min = mm;
+                WorldEnvDebugCmd cmd{};
+                cmd.kind = WorldEnvCmdKind::SetTime;
+                cmd.arg0 = hh;
+                cmd.arg1 = mm;
+                world_env_debug_push_cmd(cmd);
+            }
+        };
+        time_preset(tr("清晨 06:00", "Dawn 06:00"), 6, 0);
+        ImGui::SameLine();
+        time_preset(tr("正午 12:00", "Noon 12:00"), 12, 0);
+        ImGui::SameLine();
+        time_preset(tr("黄昏 17:30", "Dusk 17:30"), 17, 30);
+        ImGui::SameLine();
+        time_preset(tr("深夜 23:00", "Night 23:00"), 23, 0);
+
+        ImGui::SetNextItemWidth(130.0f * s);
+        ImGui::SliderInt(tr("时##env_hh", "Hr##env_hh"), &s_edit_hour, 0, 23);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(130.0f * s);
+        ImGui::SliderInt(tr("分##env_mm", "Min##env_mm"), &s_edit_min, 0, 59);
+        ImGui::SameLine();
+        if (ImGui::Button(tr("应用时间##env_apply_t", "Set Time##env_apply_t"))) {
+            WorldEnvDebugCmd cmd{};
+            cmd.kind = WorldEnvCmdKind::SetTime;
+            cmd.arg0 = s_edit_hour;
+            cmd.arg1 = s_edit_min;
+            world_env_debug_push_cmd(cmd);
+        }
+        bool tstop = env.time_stopped;
+        if (ImGui::Checkbox(tr("冻结时间流逝##env_tstop", "Freeze Clock##env_tstop"), &tstop)) {
+            WorldEnvDebugCmd cmd{};
+            cmd.kind = WorldEnvCmdKind::SetTimeStop;
+            cmd.arg0 = tstop ? 1 : 0;
+            world_env_debug_push_cmd(cmd);
+        }
+        if (!env.valid) ImGui::EndDisabled();
+    }
+    ue_card_end();
+
     // Card 1: Debug View & 20-Layer Diag Pack
     grid.next();
-    if (ue_card_begin("##c_dbg_view", "调试切片视图与诊断导图", "所有调试与实验项均不写入画风预设", nullptr, nullptr, alpha)) {
+    if (ue_card_begin("##c_dbg_view",
+                      tr("调试切片视图与诊断导图", "Debug Slice Views & Diag Pack"),
+                      tr("所有调试与实验项均不写入画风预设", "Debug & lab controls are never written to presets"),
+                      nullptr, nullptr, alpha)) {
         const float orig_x = ImGui::GetCursorPosX();
         const float full_w = ImGui::GetContentRegionAvail().x;
         const float label_w = std::min(110.0f * s, full_w * 0.38f);
         const float combo_w = std::max(100.0f * s, full_w - label_w - 6.0f * s);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("切片视图");
+        ImGui::TextUnformatted(tr("切片视图", "Debug View"));
         ImGui::SameLine(0.0f, 0.0f);
         ImGui::SetCursorPosX(orig_x + full_w - combo_w);
         ImGui::SetNextItemWidth(combo_w);
-        if (ImGui::Combo("##dbg_view", &dbg.debug_view, kDbgItems, IM_ARRAYSIZE(kDbgItems))) {
+        if (ImGui::Combo("##dbg_view", &dbg.debug_view, lang_zh() ? kDbgItems : kDbgItemsEn, IM_ARRAYSIZE(kDbgItems))) {
             dbg_chg = true;
         }
 
-        if (ImGui::Button("一键导出 20 层全量诊断图包 [Shift+F12]", ImVec2(-1.0f, 0.0f))) {
+        if (ImGui::Button(tr("一键导出 20 层全量诊断图包 [Shift+F12]", "Export 20-Layer Diag Pack [Shift+F12]"), ImVec2(-1.0f, 0.0f))) {
             pbr_request_diag_pack();
         }
         std::string done_dir;
         if (!pbr_diag_pack_tick(false, nullptr, &done_dir) && !done_dir.empty()) {
-            ImGui::TextDisabled("最近导出: %s", done_dir.c_str());
+            ImGui::TextDisabled("%s: %s", tr("最近导出", "Last export"), done_dir.c_str());
         }
     }
     ue_card_end();
 
     // Card 2: Material Flags Histogram
     grid.next();
-    if (ue_card_begin("##c_flags_hist", "材质 flags 诊断 (Etc.a 直方图)", "只读回读统计写 pbr_diag.json，不改画面", &dbg.flags_hist, &dbg_chg, alpha)) {
+    if (ue_card_begin("##c_flags_hist",
+                      tr("材质 flags 诊断 (Etc.a 直方图)", "Material Flags Histogram (Etc.a)"),
+                      tr("只读回读统计写 pbr_diag.json，不改画面", "Read-only stats to pbr_diag.json; no visual change"),
+                      &dbg.flags_hist, &dbg_chg, alpha)) {
         if (!diag.etc_hist_valid) {
-            ImGui::TextDisabled("等待样本（打开后约 1–2 秒刷新，需 G-Buffer 已捕获）");
+            ImGui::TextDisabled("%s", tr("等待样本（打开后约 1–2 秒刷新，需 G-Buffer 已捕获）", "Waiting for sample (refreshes in 1-2s when G-Buffer active)"));
         } else {
             const double total = (diag.etc_hist_w && diag.etc_hist_h)
                 ? static_cast<double>(diag.etc_hist_w) * static_cast<double>(diag.etc_hist_h)
                 : 1.0;
-            ImGui::Text("%ux%u 第 %u 帧样本", diag.etc_hist_w, diag.etc_hist_h, diag.etc_hist_frames);
+            ImGui::Text("%ux%u (%s #%u)", diag.etc_hist_w, diag.etc_hist_h, tr("帧", "frame"), diag.etc_hist_frames);
             ImGui::Text("flags&3: 0=%.1f%% 1=%.1f%% 2=%.1f%% 3=%.1f%%",
                         100.0 * diag.etc_matid_hist[0] / total, 100.0 * diag.etc_matid_hist[1] / total,
                         100.0 * diag.etc_matid_hist[2] / total, 100.0 * diag.etc_matid_hist[3] / total);
@@ -1257,8 +2823,8 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, const PbrDiagSnapshot& dia
                         100.0 * diag.etc_a7_hist[4] / total, 100.0 * diag.etc_a7_hist[5] / total,
                         100.0 * diag.etc_a7_hist[6] / total, 100.0 * diag.etc_a7_hist[7] / total);
             if (diag.etc_pair_count > 0) {
-                ImGui::Text("最多一对: flags=0x%02X / toon 行 %u (%.1f%%)",
-                            diag.etc_pair_a[0], diag.etc_pair_b[0], 100.0 * diag.etc_pair_n[0] / total);
+                ImGui::Text("%s: flags=0x%02X / toon %u (%.1f%%)",
+                            tr("最多一对", "Top pair"), diag.etc_pair_a[0], diag.etc_pair_b[0], 100.0 * diag.etc_pair_n[0] / total);
             }
         }
     }
@@ -1266,18 +2832,588 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, const PbrDiagSnapshot& dia
 
     // Card 3: Experimental Overrides
     grid.next();
-    if (ue_card_begin("##c_exp", "实验性覆写 (仅调试对比)", "太阳轨迹、手动测试角与 ToonGrad 日夜/反照率覆写", nullptr, nullptr, alpha)) {
-        if (ue_toggle("sim_sun_arc", "模拟真实昼夜太阳轨迹 (按时钟东升西落)", &dbg.sim_sun_arc)) dbg_chg = true;
+    if (ue_card_begin("##c_exp",
+                      tr("实验性覆写 (仅调试对比)", "Experimental Overrides (Debug Only)"),
+                      tr("太阳轨迹、手动测试角与 ToonGrad 日夜/反照率覆写", "Sun arc, manual sun angle & ToonGrad overrides"),
+                      nullptr, nullptr, alpha)) {
+        if (ue_toggle("sim_sun_arc", tr("模拟真实昼夜太阳轨迹 (按时钟东升西落)", "Simulate True Day/Night Sun Arc"), &dbg.sim_sun_arc)) dbg_chg = true;
         if (dbg.sim_sun_arc) {
-            if (ue_slider("sim_sun_azim", "太阳轨迹方位偏移", &dbg.sim_sun_azim_offset, -180.0f, 180.0f, 0.0f, "%.0f°")) dbg_chg = true;
+            if (ue_slider("sim_sun_azim", tr("太阳轨迹方位偏移", "Sun Arc Azimuth Offset"), &dbg.sim_sun_azim_offset, -180.0f, 180.0f, 0.0f, "%.0f°")) dbg_chg = true;
         }
         ImGui::Separator();
-        ImGui::TextDisabled("手动测试太阳角 (仅关闭「自动追踪引擎太阳」时生效):");
-        if (ue_slider("cs_az", "测试太阳方位角", &dbg.sun_azimuth, 0.0f, 6.28f, 0.65f, "%.2f")) dbg_chg = true;
-        if (ue_slider("cs_el", "测试太阳仰角", &dbg.sun_elevation, 0.05f, 1.50f, 0.70f, "%.2f")) dbg_chg = true;
+        ImGui::TextDisabled("%s", tr("手动测试太阳角 (仅关闭「自动追踪引擎太阳」时生效):", "Manual Test Sun Angle (when Auto-Track Sun is off):"));
+        if (ue_slider("cs_az", tr("测试太阳方位角", "Test Sun Azimuth"), &dbg.sun_azimuth, 0.0f, 6.28f, 0.65f, "%.2f")) dbg_chg = true;
+        if (ue_slider("cs_el", tr("测试太阳仰角", "Test Sun Elevation"), &dbg.sun_elevation, 0.05f, 1.50f, 0.70f, "%.2f")) dbg_chg = true;
         ImGui::Separator();
-        if (ue_toggle("tg_albedo", "ToonGrad 官方位置：只乘反照率 (实验)", &dbg.toon_grad_albedo)) dbg_chg = true;
-        if (ue_slider("tg_dayw", "ToonGrad 日/夜表覆盖 (-1 = 跟随太阳)", &dbg.toon_grad_day_override, -1.0f, 1.0f, -1.0f, "%.2f")) dbg_chg = true;
+        if (ue_toggle("tg_albedo", tr("ToonGrad 官方位置：只乘反照率 (实验)", "ToonGrad Albedo-Only Multiply (Exp)"), &dbg.toon_grad_albedo)) dbg_chg = true;
+        if (ue_slider("tg_dayw", tr("ToonGrad 日/夜表覆盖 (-1 = 跟随太阳)", "ToonGrad Day/Night Override (-1 = Auto)"), &dbg.toon_grad_day_override, -1.0f, 1.0f, -1.0f, "%.2f")) dbg_chg = true;
+    }
+    ue_card_end();
+
+    // Card 4: Gen-2 Super Pixel Probe (G-Buffer + On-Demand Deep Pick + Multi-Pin Board)
+    grid.next();
+    if (ue_card_begin("##c_probe",
+                      tr("Gen-2 超级像素吸管 (G-Buffer + Deep Pick)", "Gen-2 Super Pixel Probe (G-Buffer + Deep Pick)"),
+                      tr("点击画面取样；支持单像素穿透多层 Draw / Shader / 纹理与波及统计；未触发零开销",
+                         "Click scene to probe G-Buffer + penetrating Draws / Shaders / Textures; zero idle cost"),
+                      nullptr, nullptr, alpha)) {
+        const bool zh = lang_zh();
+        ProbeUiState& pui = probe_ui();
+        const PbrProbeResult pr = pbr_probe_result();
+        const PbrDeepPickResult dp = pbr_deep_pick_result();
+        if (dp.valid && dp.request_id != pui.last_deep_req) {
+            pui.last_deep_req = dp.request_id;
+            pui.selected_layer = 0;
+        }
+        if (!look.enabled) {
+            ImGui::TextDisabled("%s", tr("请先开启顶部「PBR 渲染管线总开关」以捕获 G-Buffer",
+                                         "Enable the top PBR Master Toggle to capture G-Buffer"));
+            pui.armed = false;
+        } else {
+            if (ue_toggle("probe_arm", tr("画面左键点选取样 (自动联动 Deep Pick，微闪 1 帧)", "Left-Click Scene Picker (Auto Deep Pick, 1-frame flash)"), &pui.armed)) {
+                pui.auto_deep_pick = true;
+            }
+            if (pui.armed) {
+                ImGui::TextColored(ImVec4(0.35f, 0.92f, 1.0f, 1.0f), "%s",
+                                   tr("已就绪：在面板外左键点击目标表面取样（也可点顶部大放大镜开关）",
+                                      "Armed: left-click any surface outside this panel (or toggle via top magnifier)"));
+            }
+        }
+
+        if (pr.pending) {
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s (req #%u)...", tr("G-Buffer 采样刷新中", "G-Buffer refreshing"), pr.request_id);
+        }
+        if (pr.valid) {
+            if (pr.env_valid) {
+                char map_buf[80];
+                format_map_display(pr.map_id, pr.map_name, pr.map_res, map_buf, sizeof map_buf);
+                const char* wname = (pr.weather_slot == 5u)
+                    ? tr("晴天(默认)", "Clear")
+                    : (weather_id_name(pr.weather_id, zh) ? weather_id_name(pr.weather_id, zh) : "?");
+                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f),
+                                   "%s: %s | %s (#%u) | %02d:%02d",
+                                   tr("上下文", "Context"), map_buf, wname, pr.weather_id, pr.time_hour, pr.time_minute);
+            }
+            ImGui::Text("%s (%u,%u) / GBuf (%u,%u) | %s %.2f",
+                        tr("场景", "Scene"), pr.scene_x, pr.scene_y, pr.gbuf_x, pr.gbuf_y, tr("深度", "Depth"), pr.lin_depth);
+            ImGui::Text("flags 0x%02X (%u)  B %u  mat_id %u [%s]",
+                        pr.flags, pr.flags, pr.etc_b, pr.mat_id, mat_id_label(pr.mat_id, pr.flags));
+            ImGui::Text("%s r0 %.3f -> r1 %.3f | %s m0 %.3f -> m1 %.3f",
+                        tr("粗糙度", "Rough"), pr.r0, pr.r1, tr("金属度", "Metal"), pr.m0, pr.m1);
+            ImGui::TextColored(ImVec4(0.65f, 0.92f, 1.0f, 1.0f),
+                               "%s: %s %.3f | %s %+.3f | %s %+.3f | %s %+.3f => %.3f",
+                               tr("能量拆账(Y)", "Energy(Y)"),
+                               tr("基底", "Base"), pr.energy_base,
+                               tr("间接", "Ind"), pr.energy_indirect,
+                               tr("镜面", "Spec"), pr.energy_spec,
+                               tr("氛围", "Atmo"), pr.energy_atmo, pr.energy_final);
+            ImGui::TextDisabled("AO %.2f | M4 %s %.2f", pr.probe_ao, tr("湿润", "Wet"), pr.probe_wet);
+            if (pr.matched_rule >= 0) {
+                ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.88f, 1.0f), "%s: %d", tr("命中规则", "Matched Rule"), pr.matched_rule);
+            } else {
+                ImGui::TextDisabled("%s", tr("命中规则: 无", "Matched Rule: None"));
+            }
+            if (pr.stale) {
+                ImGui::TextColored(ImVec4(1.0f, 0.72f, 0.25f, 1.0f), "%s (%s)", tr("提示: 读数已过期", "Note: stale probe"), pr.status);
+            }
+            const bool is_protected = (pr.mat_id == 2u || pr.mat_id == 3u || pr.flags == 0u);
+            if (is_protected) ImGui::BeginDisabled();
+            if (ImGui::Button(tr("带入规则", "To Rule"))) {
+                const int slot = std::clamp(pui.edit_rule, 0, static_cast<int>(PbrGen2MaterialLive::kMaxRules) - 1);
+                PbrMatRule& r = mat.rules[slot];
+                r.enabled = true;
+                r.flags = static_cast<int>(pr.flags);
+                r.match_etc_b = true;
+                r.etc_b = static_cast<int>(pr.etc_b);
+                r.r0_min = std::clamp(pr.r0 - 0.08f, 0.0f, 1.0f);
+                r.r0_max = std::clamp(pr.r0 + 0.08f, 0.0f, 1.0f);
+                r.m0_min = 0.0f;
+                r.m0_max = 1.0f;
+                mat.show_hit_mask = true;
+                mat.highlight_rule = slot;
+                mat_chg = true;
+            }
+            if (is_protected) ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (dp.pending) ImGui::BeginDisabled();
+            if (ImGui::Button(tr("深度抓此像素 (Deep Pick)", "Deep Pick Pixel"))) {
+                pbr_deep_pick_request(pr.qx, pr.qy);
+            }
+            if (dp.pending) ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button(tr("加入采样板", "Pin Sample"))) {
+                SavedProbeEntry ent{};
+                ent.id = pui.next_pin_id++;
+                ent.probe = pr;
+                if (dp.valid && dp.hit_count > 0) {
+                    const int idx = std::clamp(pui.selected_layer, 0, static_cast<int>(dp.hit_count) - 1);
+                    ent.has_deep = true;
+                    ent.selected_draw = dp.hits[idx];
+                }
+                if (pui.pins.size() >= 16) pui.pins.erase(pui.pins.begin());
+                pui.pins.push_back(ent);
+                pui.selected_pin = static_cast<int>(pui.pins.size()) - 1;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("复制", "Copy"))) {
+                char buf[704];
+                std::snprintf(buf, sizeof buf,
+                              "map=%u(%s/%s) weather=%u(slot%u) time=%02d:%02d scene=(%u,%u)/%ux%u gbuf=(%u,%u)/%ux%u flags=0x%02X(%u) B=%u mat_id=%u r0=%.3f r1=%.3f m0=%.3f m1=%.3f depth=%.2f rule=%d Y_base=%.3f Y_ind=%+.3f Y_spec=%+.3f Y_atmo=%+.3f Y_final=%.3f ao=%.2f wet=%.2f",
+                              pr.map_id, pr.map_name, pr.map_res, pr.weather_id, pr.weather_slot, pr.time_hour, pr.time_minute,
+                              pr.scene_x, pr.scene_y, pr.scene_w, pr.scene_h,
+                              pr.gbuf_x, pr.gbuf_y, pr.gbuf_w, pr.gbuf_h,
+                              pr.flags, pr.flags, pr.etc_b, pr.mat_id,
+                              pr.r0, pr.r1, pr.m0, pr.m1, pr.lin_depth, pr.matched_rule,
+                              pr.energy_base, pr.energy_indirect, pr.energy_spec, pr.energy_atmo, pr.energy_final,
+                              pr.probe_ao, pr.probe_wet);
+                ImGui::SetClipboardText(buf);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("清除", "Clear"))) {
+                pbr_probe_clear();
+                pbr_deep_pick_clear();
+            }
+        } else {
+            ImGui::TextDisabled("%s", tr("尚未取样", "No sample yet"));
+        }
+
+        // Deep Pick Penetration Layer List + Full Bound Texture Table
+        ImGui::Separator();
+        if (dp.pending) {
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.35f, 1.0f), "%s (req #%u)...",
+                               tr("Deep Pick: 单帧硬件探测中", "Deep Pick: hardware probing"), dp.request_id);
+        }
+        if (dp.valid) {
+            ImGui::TextColored(ImVec4(0.55f, 0.96f, 0.68f, 1.0f),
+                               "%s: %u %s [%s]",
+                               tr("Deep Pick 穿透列表", "Deep Pick Layers"), dp.hit_count,
+                               tr("层命中", "hits"), dp.status);
+            if (dp.hit_count > 0) {
+                pui.selected_layer = std::clamp(pui.selected_layer, 0, static_cast<int>(dp.hit_count) - 1);
+                for (uint32_t i = 0; i < dp.hit_count; ++i) {
+                    const PbrDeepPickDraw& d = dp.hits[i];
+                    char row[160];
+                    std::snprintf(row, sizeof row, "#%u [%s] draw#%u | fs %.8s (%s %u) | %u tex##dp_%u",
+                                  i, deep_pass_kind_label(d.pass_kind), d.draw_index,
+                                  d.fs_hash[0] ? d.fs_hash : "-", tr("波及", "uses"), d.fs_frame_uses, d.tex_count, i);
+                    if (ImGui::Selectable(row, pui.selected_layer == static_cast<int>(i))) {
+                        pui.selected_layer = static_cast<int>(i);
+                    }
+                }
+                const PbrDeepPickDraw& sel = dp.hits[pui.selected_layer];
+                ImGui::Separator();
+                ImGui::Text("%s #%d [%s] draw#%u | RT %ux%u (ncolor=%u, blend=%d, depth T=%d/W=%d)",
+                            tr("选中层", "Layer"), pui.selected_layer, deep_pass_kind_label(sel.pass_kind), sel.draw_index,
+                            sel.rt_w, sel.rt_h, sel.ncolor, sel.blend_enabled ? 1 : 0,
+                            sel.depth_test ? 1 : 0, sel.depth_write ? 1 : 0);
+                ImGui::Text("VS: %s | FS: %s (%s %u draws)",
+                            sel.vs_hash[0] ? sel.vs_hash : "-",
+                            sel.fs_hash[0] ? sel.fs_hash : "-",
+                            tr("本帧共用", "frame uses"), sel.fs_frame_uses);
+                if (sel.tex_count == 0) {
+                    ImGui::TextDisabled("  %s", tr("(无采样纹理绑定)", "(no sampled textures)"));
+                } else {
+                    ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s",
+                                       tr("提示：法线/Gloss/AO/BC4 蒙版单张品红无明显紫红效果，请优先高亮颜色(Albedo)贴图或使用本地工作台自动联动高亮。",
+                                          "Tip: Normal/Gloss/AO/BC4 mask textures won't turn magenta alone; highlight Albedo or use Live Workbench."));
+                    for (uint32_t ti = 0; ti < sel.tex_count; ++ti) {
+                        const PbrDeepPickTex& t = sel.tex[ti];
+                        if (t.is_rt) {
+                            ImGui::TextDisabled("  s%ub%u | t%-5u | %ux%u | %-14s | [RT] | %s %u",
+                                                t.set, t.binding, t.tex_id, t.width, t.height, t.fmt, tr("波及", "uses"), t.frame_uses);
+                        } else {
+                            ImGui::PushID(static_cast<int>(ti));
+                            if (ImGui::SmallButton(tr("导出PNG", "Export"))) {
+                                pbr_request_tex_export(t.tex_id, t.content_hash);
+                            }
+                            ImGui::SameLine();
+                            const bool is_hl = (t.content_hash != 0 && pbr_tex_highlight_hash() == t.content_hash);
+                            if (ImGui::SmallButton(is_hl ? tr("取消高亮", "Unhighlight") : tr("高亮", "Highlight"))) {
+                                pbr_tex_highlight_set(is_hl ? 0ull : t.content_hash);
+                            }
+                            ImGui::SameLine();
+                            ImGui::Text("s%ub%u | t%-5u | %ux%u | %-12s | %016llx | %s %u",
+                                        t.set, t.binding, t.tex_id, t.width, t.height, t.fmt,
+                                        static_cast<unsigned long long>(t.content_hash), tr("波及", "uses"), t.frame_uses);
+                            ImGui::PopID();
+                        }
+                    }
+                }
+                const TexExportStatus exp_st = pbr_tex_export_status();
+                if (exp_st.pending) {
+                    if (exp_st.queued_remaining > 0) {
+                        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s: t%u ... (%s %u)",
+                                           tr("正在导出贴图", "Exporting texture"), exp_st.tex_id,
+                                           tr("队列剩余", "queued"), exp_st.queued_remaining);
+                    } else {
+                        ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s: t%u ...", tr("正在导出贴图", "Exporting texture"), exp_st.tex_id);
+                    }
+                } else if (exp_st.message[0]) {
+                    ImGui::TextColored(exp_st.ok ? ImVec4(0.42f, 0.92f, 0.56f, 1.0f) : ImVec4(1.0f, 0.45f, 0.35f, 1.0f),
+                                       "%s: %s%s%s", tr("导出状态", "Export"), exp_st.message,
+                                       exp_st.path[0] ? " -> " : "", exp_st.path);
+                }
+                if (ImGui::Button(tr("复制此层详情", "Copy Layer Info"))) {
+                    std::ostringstream oss;
+                    oss << "map=" << dp.map_id << "(" << dp.map_name << "/" << dp.map_res << ") weather=" << dp.weather_id
+                        << " layer=#" << pui.selected_layer << " [" << deep_pass_kind_label(sel.pass_kind) << "]"
+                        << " draw#" << sel.draw_index << " vs=" << sel.vs_hash
+                        << " fs=" << sel.fs_hash << " (uses=" << sel.fs_frame_uses << ")"
+                        << " rt=" << sel.rt_w << "x" << sel.rt_h << " ncolor=" << static_cast<unsigned>(sel.ncolor)
+                        << " blend=" << (sel.blend_enabled ? 1 : 0) << "\n";
+                    for (uint32_t ti = 0; ti < sel.tex_count; ++ti) {
+                        const PbrDeepPickTex& t = sel.tex[ti];
+                        char tbuf[192];
+                        std::snprintf(tbuf, sizeof tbuf, "  s%ub%u t%u %ux%u %s hash=%016llx uses=%u%s\n",
+                                      t.set, t.binding, t.tex_id, t.width, t.height, t.fmt,
+                                      static_cast<unsigned long long>(t.content_hash), t.frame_uses,
+                                      t.is_rt ? " [RT]" : "");
+                        oss << tbuf;
+                    }
+                    ImGui::SetClipboardText(oss.str().c_str());
+                }
+                if (sel.tex_count > 0) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(tr("一键导出此层PNG", "Export Layer PNGs"))) {
+                        auto is_pow2 = [](uint32_t v) { return v >= 16 && (v & (v - 1)) == 0; };
+                        uint32_t queued = 0;
+                        for (uint32_t ti = 0; ti < sel.tex_count; ++ti) {
+                            const PbrDeepPickTex& t = sel.tex[ti];
+                            if (t.is_rt) continue;
+                            if (!is_pow2(t.width) || !is_pow2(t.height)) continue;
+                            pbr_request_tex_export(t.tex_id, t.content_hash);
+                            ++queued;
+                        }
+                        if (queued == 0) {
+                            for (uint32_t ti = 0; ti < sel.tex_count; ++ti) {
+                                const PbrDeepPickTex& t = sel.tex[ti];
+                                if (!t.is_rt) pbr_request_tex_export(t.tex_id, t.content_hash);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (!dp.pending && dp.status[0]) {
+            ImGui::TextColored(ImVec4(1.0f, 0.58f, 0.25f, 1.0f), "Deep Pick %s: %s", tr("状态", "status"), dp.status);
+        }
+
+        // T3 Hash Texture Hot-Replace Control Bar (work/tex_override/[pack/]<16-hex-hash>*.{dds,png})
+        ImGui::Separator();
+        {
+            const TexOverrideStats ost = pbr_tex_override_stats();
+            bool ovr_en = pbr_tex_override_enabled();
+            if (ImGui::Checkbox(tr("启用贴图热替换 (T3)", "Enable Texture Hot-Replace (T3)"), &ovr_en)) {
+                pbr_tex_override_set_enabled(ovr_en);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("热重载材质", "Hot Reload Textures"))) {
+                if (!pbr_tex_override_enabled()) pbr_tex_override_set_enabled(true);
+                pbr_tex_override_request_reload();
+            }
+            ImGui::TextDisabled("%s: %u (DDS:%u PNG:%u %s:%u) | GPU: %u (%.1f MB) | %s: %u  (%s)",
+                                tr("已索引", "Indexed"), ost.scanned_files,
+                                ost.scanned_dds, ost.scanned_png,
+                                tr("包", "Packs"), ost.pack_count,
+                                ost.loaded_gpu, static_cast<double>(ost.vram_bytes) / (1024.0 * 1024.0),
+                                tr("当前命中", "Active hits"), ost.active_hits,
+                                ost.dir[0] ? ost.dir : "work/tex_override");
+        }
+
+        // T1.5 Single-Frame Scene Scanner & Instant Full-Group Magenta Highlight
+        ImGui::Separator();
+        {
+            struct HashDictCache {
+                bool attempted = false;
+                std::unordered_map<uint64_t, std::string> entries;
+                std::string loaded_path;
+
+                void load(const char* scan_json_path) {
+                    attempted = true;
+                    entries.clear();
+                    loaded_path.clear();
+                    std::vector<std::filesystem::path> cands;
+                    if (scan_json_path && scan_json_path[0]) {
+                        cands.push_back(std::filesystem::path(scan_json_path).parent_path() / "hash_dict.json");
+                    }
+                    const std::string save_dir = config_get_str("fs", "save_dir", "");
+                    if (!save_dir.empty()) {
+                        cands.push_back(std::filesystem::path(save_dir).parent_path() / "scene_scan" / "hash_dict.json");
+                    }
+                    cands.push_back(std::filesystem::path("work") / "scene_scan" / "hash_dict.json");
+                    std::filesystem::path found;
+                    std::error_code ec;
+                    for (const auto& c : cands) {
+                        if (std::filesystem::is_regular_file(c, ec)) { found = c; break; }
+                    }
+                    if (found.empty()) return;
+                    std::ifstream ifs(found, std::ios::binary);
+                    if (!ifs) return;
+                    std::string buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    size_t pos = buf.find("\"hashes\"");
+                    if (pos == std::string::npos) pos = 0;
+                    const size_t n = buf.size();
+                    auto is_hex16 = [&](size_t q) {
+                        if (q + 17 >= n || buf[q + 17] != '"') return false;
+                        for (size_t i = 1; i <= 16; ++i) {
+                            const unsigned char c = static_cast<unsigned char>(buf[q + i]);
+                            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+                        }
+                        return true;
+                    };
+                    while (pos < n) {
+                        const size_t q = buf.find('"', pos);
+                        if (q == std::string::npos) break;
+                        if (is_hex16(q)) {
+                            size_t after = q + 18;
+                            while (after < n && (buf[after] == ' ' || buf[after] == '\t' || buf[after] == '\r' || buf[after] == '\n')) ++after;
+                            if (after < n && buf[after] == ':') {
+                                const size_t brace = buf.find('{', after);
+                                const size_t end_brace = (brace != std::string::npos) ? buf.find('}', brace) : std::string::npos;
+                                if (brace != std::string::npos && end_brace != std::string::npos) {
+                                    const size_t nk = buf.find("\"name\"", brace);
+                                    if (nk != std::string::npos && nk < end_brace) {
+                                        const size_t colon = buf.find(':', nk + 6);
+                                        const size_t vq1 = (colon != std::string::npos && colon < end_brace) ? buf.find('"', colon + 1) : std::string::npos;
+                                        const size_t vq2 = (vq1 != std::string::npos && vq1 + 1 < end_brace) ? buf.find('"', vq1 + 1) : std::string::npos;
+                                        if (vq2 != std::string::npos && vq2 > vq1 + 1) {
+                                            char hbuf[17];
+                                            std::memcpy(hbuf, buf.data() + q + 1, 16);
+                                            hbuf[16] = '\0';
+                                            const uint64_t hv = std::strtoull(hbuf, nullptr, 16);
+                                            if (hv != 0) {
+                                                entries.emplace(hv, buf.substr(vq1 + 1, vq2 - vq1 - 1));
+                                            }
+                                        }
+                                    }
+                                    pos = end_brace + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        pos = q + 1;
+                    }
+                    loaded_path = found.string();
+                }
+
+                static const char* category_tag(const std::string& raw, bool zh) {
+                    std::string u;
+                    u.reserve(raw.size());
+                    for (unsigned char c : raw) u.push_back(static_cast<char>(std::toupper(c)));
+                    auto has = [&](const char* tok) { return u.find(tok) != std::string::npos; };
+                    if (has("SMPAC")) return zh ? "[复合PBR] " : "[Packed PBR] ";
+                    if (has("BODY")) return zh ? "[巨神兽本体] " : "[Titan Body] ";
+                    if (has("LAWN") || has("GRASS") || has("GRDGR")) return zh ? "[草地] " : "[Grass] ";
+                    if (has("BARK") || has("TRUNK") || has("TREE")) return zh ? "[树干] " : "[Bark/Trunk] ";
+                    if (has("LEAF") || has("FLOWER") || has("PLNT")) return zh ? "[植被] " : "[Foliage] ";
+                    if (has("MOSS")) return zh ? "[苔藓] " : "[Moss] ";
+                    if (has("ROK") || has("ROCK") || has("CLF") || has("CLIFF") || has("CAVE")) return zh ? "[岩壁] " : "[Rock/Cliff] ";
+                    if (has("SOIL") || has("GRDSO") || has("MUD") || has("SAND")) return zh ? "[泥土] " : "[Soil/Mud] ";
+                    if (has("GRDVI") || has("VINE")) return zh ? "[藤蔓] " : "[Vine] ";
+                    if (has("WAT") || has("PUDDLE") || has("LAKE") || has("FALL") || has("RIVER")) return zh ? "[水面] " : "[Water] ";
+                    if (has("CLOUD") || has("SKY") || has("SUN") || has("MOON")) return zh ? "[天空/云海] " : "[Sky/Cloud] ";
+                    if (has("WALL") || has("ROOF") || has("FLOOR") || has("BRIDGE") || has("DECK") ||
+                        has("WOOD") || has("HOUSE") || has("WINDOW") || has("RUI") || has("BU0")) return zh ? "[建筑/遗迹] " : "[Building/Ruin] ";
+                    if (has("META") || has("IRON") || has("BRASS") || has("SHIP") || has("TANK") || has("FENCE")) return zh ? "[金属/船体] " : "[Metal/Ship] ";
+                    if (has("PC0") || has("BL0") || has("FACE") || has("HAIR") || has("EYE")) return zh ? "[角色/异刃] " : "[Char/Blade] ";
+                    if (has("OB0") || has("OJ")) return zh ? "[场景物件] " : "[Prop] ";
+                    if (has("BASE0")) return zh ? "[地形基底] " : "[Terrain Base] ";
+                    return "";
+                }
+
+                std::string format_name(uint64_t h, bool zh) const {
+                    auto it = entries.find(h);
+                    if (it == entries.end() || it->second.empty()) return {};
+                    const char* tag = category_tag(it->second, zh);
+                    return tag[0] ? (std::string(tag) + it->second) : it->second;
+                }
+
+                std::string group_primary_label(const SceneScanGroup& g, bool zh) const {
+                    std::string fallback;
+                    uint32_t best_dim = 0;
+                    std::string best;
+                    for (uint32_t i = 0; i < g.tex_count; ++i) {
+                        auto it = entries.find(g.tex[i].content_hash);
+                        if (it == entries.end() || it->second.empty()) continue;
+                        if (fallback.empty()) fallback = it->second;
+                        const bool is_pack = (it->second.find("smpac") != std::string::npos || it->second.find("SMPAC") != std::string::npos);
+                        const uint32_t dim = std::max(g.tex[i].width, g.tex[i].height);
+                        if (!is_pack && dim >= best_dim) {
+                            best_dim = dim;
+                            best = it->second;
+                        }
+                    }
+                    const std::string& pick = !best.empty() ? best : fallback;
+                    if (pick.empty()) return {};
+                    const char* tag = category_tag(pick, zh);
+                    return tag[0] ? (std::string(tag) + pick) : pick;
+                }
+            };
+            static HashDictCache s_hdict;
+            static int s_scan_sel = 0;
+            static bool s_auto_hl_group = true;
+            const SceneScanResult ss = pbr_scene_scan_result();
+            if (!s_hdict.attempted && (ss.valid || ss.json_path[0])) {
+                s_hdict.load(ss.json_path);
+            }
+            if (ImGui::Button(tr("扫描当前场景 (T1.5)", "Scan Scene (T1.5)"))) {
+                pbr_scene_scan_request();
+                s_scan_sel = 0;
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton(tr("重载字典", "Reload Dict"))) {
+                s_hdict.load(ss.json_path);
+            }
+            const TexHighlightState hl = pbr_tex_highlight_state();
+            if (hl.active) {
+                ImGui::SameLine();
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.88f, 0.08f, 0.78f, 0.95f));
+                if (ImGui::Button(tr("关闭品红高亮", "Clear Magenta HL"))) {
+                    pbr_tex_highlight_clear();
+                }
+                ImGui::PopStyleColor();
+            }
+            if (!s_hdict.entries.empty()) {
+                ImGui::TextDisabled("%s: %zu %s", tr("离线资产字典", "Hash Dict"), s_hdict.entries.size(), tr("条", "entries"));
+            }
+            if (ss.pending) {
+                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.35f, 1.0f), "%s", tr("正在抓拍单帧场景资产...", "Scanning single frame..."));
+            } else if (ss.valid && ss.group_count > 0) {
+                ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.60f, 1.0f), "%s: %s (%s) | %u %s / %u draws",
+                                   tr("场景扫描", "Scene Scan"),
+                                   ss.map_name[0] ? ss.map_name : ss.map_res, ss.map_res,
+                                   ss.total_groups, tr("组", "groups"), ss.total_draws);
+                if (ss.json_path[0]) {
+                    ImGui::TextDisabled("JSON: %s", ss.json_path);
+                }
+                ImGui::Checkbox(tr("点击组时整组即时变品红", "Auto Magenta Highlight on Group Click"), &s_auto_hl_group);
+                auto hl_group_now = [](const SceneScanGroup& g) {
+                    uint64_t hs[PbrDeepPickDraw::kMaxTex] = {};
+                    uint32_t hn = 0;
+                    for (uint32_t i = 0; i < g.tex_count && i < PbrDeepPickDraw::kMaxTex; ++i) {
+                        if (g.tex[i].content_hash != 0) hs[hn++] = g.tex[i].content_hash;
+                    }
+                    pbr_tex_highlight_set_group(g.fs_hash, hs, hn);
+                };
+                const bool zh = lang_zh();
+                if (s_scan_sel >= static_cast<int>(ss.group_count)) s_scan_sel = 0;
+                if (ImGui::BeginChild("##scene_scan_list", ImVec2(0.0f, 165.0f), ImGuiChildFlags_Borders)) {
+                    for (uint32_t gi = 0; gi < ss.group_count; ++gi) {
+                        const SceneScanGroup& g = ss.groups[gi];
+                        const std::string glabel = s_hdict.group_primary_label(g, zh);
+                        char row[256];
+                        if (!glabel.empty()) {
+                            std::snprintf(row, sizeof row, "#%u [%s] %s | %ud %ut##ss_%u",
+                                          gi + 1, deep_pass_kind_label(g.pass_kind), glabel.c_str(), g.draw_count, g.tex_count, gi);
+                        } else {
+                            std::snprintf(row, sizeof row, "#%u [%s] fs %.8s | %u draws | %u tex##ss_%u",
+                                          gi + 1, deep_pass_kind_label(g.pass_kind), g.fs_hash, g.draw_count, g.tex_count, gi);
+                        }
+                        if (ImGui::Selectable(row, s_scan_sel == static_cast<int>(gi))) {
+                            s_scan_sel = static_cast<int>(gi);
+                            if (s_auto_hl_group || (hl.active && hl.fs_hash[0] != '\0')) {
+                                hl_group_now(g);
+                            }
+                        }
+                    }
+                }
+                ImGui::EndChild();
+                const SceneScanGroup& sg = ss.groups[s_scan_sel];
+                ImGui::Text("FS: %s | %u draws | %u tex", sg.fs_hash, sg.draw_count, sg.tex_count);
+                const bool is_grp_hl = hl.active && hl.fs_hash[0] != '\0' && std::strcmp(hl.fs_hash, sg.fs_hash) == 0;
+                ImGui::PushStyleColor(ImGuiCol_Button, is_grp_hl ? ImVec4(0.88f, 0.08f, 0.78f, 0.95f) : ImVec4(0.45f, 0.14f, 0.42f, 0.85f));
+                if (ImGui::SmallButton(is_grp_hl ? tr("取消整组品红", "Off Group HL") : tr("整组变品红", "Highlight Group"))) {
+                    if (is_grp_hl) pbr_tex_highlight_clear();
+                    else hl_group_now(sg);
+                }
+                ImGui::PopStyleColor();
+                ImGui::SameLine();
+                if (ImGui::SmallButton(tr("一键导出此组PNG", "Export Group PNGs"))) {
+                    for (uint32_t ti = 0; ti < sg.tex_count; ++ti) {
+                        pbr_request_tex_export(sg.tex[ti].tex_id, sg.tex[ti].content_hash);
+                    }
+                }
+                ImGui::TextDisabled("%s", tr("注：单张高亮法线/标量/BC4蒙版不会呈紫红色，属正常现象；整组高亮或高亮 Albedo 可见明显品红。",
+                                             "Note: Highlighting Normal/Scalar/BC4 alone will not show magenta; use Group HL or Albedo."));
+                const uint64_t hl_single = pbr_tex_highlight_hash();
+                for (uint32_t ti = 0; ti < sg.tex_count; ++ti) {
+                    const PbrDeepPickTex& t = sg.tex[ti];
+                    ImGui::PushID(1000 + static_cast<int>(ti));
+                    const bool is_hl = (t.content_hash != 0 && hl_single == t.content_hash);
+                    if (ImGui::SmallButton(is_hl ? tr("取消", "Off") : tr("单张品红", "HL"))) {
+                        pbr_tex_highlight_set(is_hl ? 0ull : t.content_hash);
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton(tr("导出", "Exp"))) {
+                        pbr_request_tex_export(t.tex_id, t.content_hash);
+                    }
+                    ImGui::SameLine();
+                    const std::string tlabel = s_hdict.format_name(t.content_hash, zh);
+                    if (!tlabel.empty()) {
+                        ImGui::Text("s%ub%u | %ux%u | %016llx | %s (%s %u)",
+                                    t.set, t.binding, t.width, t.height,
+                                    static_cast<unsigned long long>(t.content_hash),
+                                    tlabel.c_str(), tr("波及", "uses"), t.frame_uses);
+                    } else {
+                        ImGui::Text("s%ub%u | %ux%u | %016llx | %s %u",
+                                    t.set, t.binding, t.width, t.height,
+                                    static_cast<unsigned long long>(t.content_hash),
+                                    tr("波及", "uses"), t.frame_uses);
+                    }
+                    ImGui::PopID();
+                }
+            }
+        }
+
+        // Visual Multi-Pin Sampling Board
+        if (!pui.pins.empty()) {
+            ImGui::Separator();
+            ImGui::Text("%s: %zu / 16", tr("多点采样板 (已保存)", "Pinned Samples"), pui.pins.size());
+            for (int pi = 0; pi < static_cast<int>(pui.pins.size()); ++pi) {
+                const SavedProbeEntry& pe = pui.pins[pi];
+                char line[192];
+                const char* mlabel = pe.probe.map_name[0] ? pe.probe.map_name : (pe.probe.map_res[0] ? pe.probe.map_res : "#");
+                std::snprintf(line, sizeof line, "#%u %s | B=%u mat=%u r0=%.2f | %s##pin_%d",
+                              pe.id, mlabel, pe.probe.etc_b, pe.probe.mat_id, pe.probe.r0,
+                              pe.has_deep ? pe.selected_draw.fs_hash : "GBuf-only", pi);
+                if (ImGui::Selectable(line, pui.selected_pin == pi)) {
+                    pui.selected_pin = pi;
+                }
+            }
+            if (pui.selected_pin >= 0 && pui.selected_pin < static_cast<int>(pui.pins.size())) {
+                const SavedProbeEntry& selp = pui.pins[pui.selected_pin];
+                ImGui::TextDisabled("  #%u: (%u,%u) flags=0x%02X B=%u r0=%.3f m0=%.3f Y=%.3f%s",
+                                    selp.id, selp.probe.scene_x, selp.probe.scene_y, selp.probe.flags, selp.probe.etc_b,
+                                    selp.probe.r0, selp.probe.m0, selp.probe.energy_final,
+                                    selp.has_deep ? " [+Deep]" : "");
+            }
+            if (ImGui::Button(tr("复制全部 JSON", "Copy All JSON"))) {
+                const std::string js = format_probe_notes_json(pui.pins);
+                ImGui::SetClipboardText(js.c_str());
+                std::snprintf(pui.export_status, sizeof pui.export_status, "%s (%zu)", tr("已复制 JSON 到剪贴板", "Copied JSON"), pui.pins.size());
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("导出 work/probe_notes.json", "Export probe_notes.json"))) {
+                std::error_code ec;
+                std::filesystem::create_directories("work", ec);
+                std::ofstream ofs("work/probe_notes.json", std::ios::binary | std::ios::trunc);
+                if (ofs) {
+                    const std::string js = format_probe_notes_json(pui.pins);
+                    ofs.write(js.data(), static_cast<std::streamsize>(js.size()));
+                    std::snprintf(pui.export_status, sizeof pui.export_status, "%s (%zu)", tr("已写入 work/probe_notes.json", "Saved work/probe_notes.json"), pui.pins.size());
+                } else {
+                    std::snprintf(pui.export_status, sizeof pui.export_status, "%s", tr("写入失败", "Write failed"));
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("清空采样板", "Clear Pins"))) {
+                pui.pins.clear();
+                pui.selected_pin = -1;
+                pui.export_status[0] = '\0';
+            }
+            if (pui.export_status[0]) {
+                ImGui::TextDisabled("%s", pui.export_status);
+            }
+        }
     }
     ue_card_end();
 
@@ -1287,6 +3423,7 @@ void draw_tab_debug(PbrDebugLive& dbg, bool& dbg_chg, const PbrDiagSnapshot& dia
 }  // namespace
 
 void pbr_overlay_tick_hotreload() {
+    workbench_launch_step();
     PresetState& ps = pst();
     const auto now = std::chrono::steady_clock::now();
     {
@@ -1316,8 +3453,9 @@ void pbr_overlay_tick_hotreload() {
     if (!should_load) return;
 
     PbrLookDevLive cur = pbr_lookdev_live();
+    const auto before = cur;
     if (read_preset_file(p, cur)) {
-        set_pbr_lookdev_live(cur);
+        set_pbr_lookdev_live(cur, &before);
         NXLOG_I(kTag, "hot-reloaded LookDev preset from %s", p.string().c_str());
     }
 }
@@ -1328,7 +3466,7 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
     const float s = ui_scale();
     const float W = static_cast<float>(std::max(1u, viewport_w));
     const float H = static_cast<float>(std::max(1u, viewport_h));
-    const float win_w = std::clamp(W * 0.24f, 380.0f * s, 460.0f * s);
+    const float win_w = std::clamp(W * 0.28f, 440.0f * s, 540.0f * s);
     const float win_h = std::min(H - 48.0f * s, 840.0f * s);
 
     ImGui::SetNextWindowPos(ImVec2(W - win_w - 16.0f * s, 24.0f * s), ImGuiCond_FirstUseEver);
@@ -1354,43 +3492,60 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
 
     bool keep_open = open ? *open : true;
     const ImGuiWindowFlags wflags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse;
-    if (ImGui::Begin("画面增强与实时调光  [End]###pbr_tuner_overlay", &keep_open, wflags)) {
+    if (ImGui::Begin(tr("画面增强与实时调光  [End]###pbr_tuner_overlay", "Graphics Tuner  [End]###pbr_tuner_overlay"), &keep_open, wflags)) {
         PbrLookDevLive look = pbr_lookdev_live();
         WorldOverrideLive world = world_override_live();
+        const auto before_look = look;
+        const auto before_world = world;
+        const WorldTuning tuning_before = world_tuning();
         PbrDebugLive dbg = pbr_debug_live();
+        PbrGen2MaterialLive mat = pbr_gen2_material_live();
+        PbrGen2LightingLive g2lt = pbr_gen2_lighting_live();
+        PbrGen2CharacterLive g2ch = pbr_gen2_character_live();
+        PbrGen2WorldLive g2wd = pbr_gen2_world_live();
         const PbrDiagSnapshot diag = pbr_diag_snapshot();
         bool look_chg = false;
         bool world_chg = false;
         bool dbg_chg = false;
+        bool mat_chg = false;
+        bool g2lt_chg = false;
+        bool g2ch_chg = false;
+        bool g2wd_chg = false;
 
-        // Compact top bar line 1: runtime status + panel alpha
+        // Compact top bar line 1: runtime status + EN/中文 toggle + panel alpha
         const char* cam_name = diag.cam_source == 2 ? "GfInfo" : diag.cam_source == 1 ? "UBO" : "Fallback";
         ImGui::AlignTextToFramePadding();
         ImGui::TextColored(look.enabled ? ImVec4(0.35f, 0.92f, 0.75f, 1.0f) : ImVec4(0.65f, 0.68f, 0.74f, 1.0f),
-                           "%s", look.enabled ? "● 运行" : "○ 暂停");
+                           "%s", look.enabled ? tr("● 运行", "● Active") : tr("○ 暂停", "○ Paused"));
         ImGui::SameLine();
         ImGui::TextDisabled("| %ux%u | %.0ffps | %s",
                             diag.scene_w ? diag.scene_w : viewport_w,
                             diag.scene_h ? diag.scene_h : viewport_h,
                             fps, cam_name);
         {
+            const float lang_w = 72.0f * s;
             const float aw = 78.0f * s;
+            const float gap = 6.0f * s;
             ImGui::SameLine(0.0f, 0.0f);
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - aw));
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - (lang_w + gap + aw)));
+            if (ImGui::Button(lang_zh() ? "EN / 中文##pbr_lang" : "中文 / EN##pbr_lang", ImVec2(lang_w, 0.0f))) {
+                g_lang_zh.store(!lang_zh(), std::memory_order_relaxed);
+            }
+            ImGui::SameLine(0.0f, gap);
             ImGui::SetNextItemWidth(aw);
-            ImGui::SliderFloat("##bg_a", &ps.bg_alpha, 0.25f, 0.95f, "透明 %.2f", ImGuiSliderFlags_AlwaysClamp);
+            ImGui::SliderFloat("##bg_a", &ps.bg_alpha, 0.25f, 0.95f, tr("透明 %.2f", "Alpha %.2f"), ImGuiSliderFlags_AlwaysClamp);
         }
 
         // Compact top bar line 2: PBR master toggle + quick A/B split
-        if (ue_toggle("m_enable", "PBR 渲染管线总开关", &look.enabled)) look_chg = true;
+        if (ue_toggle("m_enable", tr("PBR 渲染管线总开关", "PBR Pipeline Master Switch"), &look.enabled)) look_chg = true;
         {
             const float avail = ImGui::GetContentRegionAvail().x;
-            const float bw = 58.0f * s;
-            if (ImGui::Button("原版 0%", ImVec2(bw, 0))) { dbg.split_x = 0.0f; dbg_chg = true; }
+            const float bw = 64.0f * s;
+            if (ImGui::Button(tr("原版 0%", "Stock 0%"), ImVec2(bw, 0))) { dbg.split_x = 0.0f; dbg_chg = true; }
             ImGui::SameLine();
-            if (ImGui::Button("对半 50%", ImVec2(bw, 0))) { dbg.split_x = 0.5f; dbg_chg = true; }
+            if (ImGui::Button(tr("对半 50%", "Split 50%"), ImVec2(bw, 0))) { dbg.split_x = 0.5f; dbg_chg = true; }
             ImGui::SameLine();
-            if (ImGui::Button("增强 100%", ImVec2(bw, 0))) { dbg.split_x = 1.0f; dbg_chg = true; }
+            if (ImGui::Button(tr("增强 100%", "PBR 100%"), ImVec2(bw, 0))) { dbg.split_x = 1.0f; dbg_chg = true; }
             ImGui::SameLine();
             const float sl_w = std::max(60.0f * s, avail - bw * 3.0f - 18.0f * s);
             ImGui::SetNextItemWidth(sl_w);
@@ -1410,32 +3565,149 @@ void pbr_overlay_draw(bool* open, uint32_t viewport_w, uint32_t viewport_h, floa
                 ImGui::EndTabItem();
             };
 
-            if (ImGui::BeginTabItem("概览与预设")) {
-                tab_body("##pane_ov", [&] { draw_tab_overview(look, look_chg, ps, s, ps.bg_alpha); });
+            if (ImGui::BeginTabItem(tr("概览与预设###tab_ov", "Overview & Presets###tab_ov"))) {
+                tab_body("##pane_ov", [&] { draw_tab_overview(look, look_chg, mat, mat_chg, g2lt, g2lt_chg, g2ch, g2ch_chg, g2wd, g2wd_chg, ps, s, ps.bg_alpha); });
             }
-            if (ImGui::BeginTabItem("光影与大气")) {
-                tab_body("##pane_lt", [&] { draw_tab_lighting(look, look_chg, s, ps.bg_alpha); });
+            if (ImGui::BeginTabItem(tr("光影与大气###tab_lt", "Lighting & Atmo###tab_lt"))) {
+                tab_body("##pane_lt", [&] { draw_tab_lighting(look, look_chg, g2lt, g2lt_chg, g2wd, g2wd_chg, s, ps.bg_alpha); });
             }
-            if (ImGui::BeginTabItem("角色与二次元")) {
-                tab_body("##pane_ch", [&] { draw_tab_character(look, look_chg, s, ps.bg_alpha); });
+            if (ImGui::BeginTabItem(tr("角色与二次元###tab_ch", "Characters & Toon###tab_ch"))) {
+                tab_body("##pane_ch", [&] { draw_tab_character(look, look_chg, g2ch, g2ch_chg, s, ps.bg_alpha); });
             }
-            if (ImGui::BeginTabItem("世界与阴影")) {
-                tab_body("##pane_wd", [&] { draw_tab_world(world, world_chg, s, ps.bg_alpha); });
+            if (ImGui::BeginTabItem(tr("世界与阴影###tab_wd", "World & Shadows###tab_wd"))) {
+                tab_body("##pane_wd", [&] { draw_tab_world(world, world_chg, mat, mat_chg, s, ps.bg_alpha); });
             }
-            if (ImGui::BeginTabItem("诊断与实验")) {
-                tab_body("##pane_db", [&] { draw_tab_debug(dbg, dbg_chg, diag, s, ps.bg_alpha); });
+            if (ImGui::BeginTabItem(tr("诊断与实验###tab_db", "Diagnostics & Lab###tab_db"))) {
+                tab_body("##pane_db", [&] { draw_tab_debug(dbg, dbg_chg, mat, mat_chg, diag, look, s, ps.bg_alpha); });
             }
             ImGui::EndTabBar();
         }
 
         ImGui::Separator();
-        ImGui::TextDisabled("拖拽加宽自动双列 · 右键滑块重置 · Ctrl+点击输数字 · End 收起");
+        ImGui::TextDisabled("%s", tr("拖拽加宽自动双列 · 右键滑块重置 · Ctrl+点击输数字 · End 收起",
+                                     "Drag wider for 2-col · Right-click slider to reset · Ctrl+Click to type · End to close"));
 
-        if (look_chg) set_pbr_lookdev_live(clamped_lookdev(look));
-        if (world_chg) set_world_override_live(clamped_world(world));
+        if (look_chg) set_pbr_lookdev_live(clamped_lookdev(look), &before_look);
+        if (world_chg) set_world_override_live(clamped_world(world), &before_world);
         if (dbg_chg) set_pbr_debug_live(clamped_debug(dbg));
+        if (mat_chg) set_pbr_gen2_material_live(mat);
+        if (g2lt_chg) set_pbr_gen2_lighting_live(g2lt);
+        if (g2ch_chg) set_pbr_gen2_character_live(g2ch);
+        if (g2wd_chg) set_pbr_gen2_world_live(g2wd);
+
+        // The settings F1 also shows are saved once the slider is released. A failed save stays on screen until a retry
+        // or the next change saves them.
+        static bool s_save_due = false;
+        static std::string s_save_err;
+        const WorldTuning now = world_tuning();
+        if (world_chg && (now.grass != tuning_before.grass ||
+                          now.shadow != tuning_before.shadow ||
+                          now.shadow_res != tuning_before.shadow_res)) {
+            s_save_due = true;
+        }
+        if (!s_save_err.empty()) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f), "%s%s",
+                               tr("无法保存世界设置：", "Could not save the World settings: "), s_save_err.c_str());
+            ImGui::PopTextWrapPos();
+            if (ImGui::Button(tr("重试保存", "Retry save"))) s_save_due = true;
+        }
+        if (s_save_due && !ImGui::IsAnyItemActive()) {
+            s_save_due = false;
+            std::string err;
+            if (set_world_tuning(now, &err)) {
+                s_save_err.clear();
+            } else {
+                s_save_err = err.empty() ? "unknown error" : err;
+                NXLOG_W(kTag, "World settings not saved: %s", s_save_err.c_str());
+            }
+        }
     }
     ImGui::End();
+
+    // Handle click-to-pick outside the End panel when the read-only probe is armed.
+    {
+        ProbeUiState& pui = probe_ui();
+        if (!keep_open) {
+            pui.armed = false;
+            pui.pending_dblclick_hl = false;
+        } else {
+            const ImGuiIO& io = ImGui::GetIO();
+            auto apply_first_layer_hl = [](const PbrDeepPickResult& dp_res) -> bool {
+                if (!dp_res.valid || dp_res.hit_count == 0) return false;
+                for (uint32_t li = 0; li < dp_res.hit_count; ++li) {
+                    const PbrDeepPickDraw& d = dp_res.hits[li];
+                    uint64_t hs[PbrDeepPickDraw::kMaxTex] = {};
+                    uint32_t hn = 0;
+                    for (uint32_t ti = 0; ti < d.tex_count && ti < PbrDeepPickDraw::kMaxTex; ++ti) {
+                        if (!d.tex[ti].is_rt && d.tex[ti].content_hash != 0) {
+                            hs[hn++] = d.tex[ti].content_hash;
+                        }
+                    }
+                    if (hn > 0) {
+                        pbr_tex_highlight_set_group(nullptr, hs, hn);
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            if (pui.pending_dblclick_hl) {
+                const PbrDeepPickResult dp_now = pbr_deep_pick_result();
+                if (!dp_now.pending && dp_now.valid && dp_now.hit_count > 0) {
+                    apply_first_layer_hl(dp_now);
+                    pui.pending_dblclick_hl = false;
+                }
+            }
+
+            if (pui.armed && !io.WantCaptureMouse) {
+                const bool is_dbl = ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
+                const bool is_clk = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+                if (is_dbl) {
+                    if (pbr_tex_highlight_state().active) {
+                        pbr_tex_highlight_clear();
+                        pui.pending_dblclick_hl = false;
+                    } else {
+                        const PbrDeepPickResult dp_now = pbr_deep_pick_result();
+                        if (!dp_now.pending && dp_now.valid && dp_now.hit_count > 0) {
+                            apply_first_layer_hl(dp_now);
+                            pui.pending_dblclick_hl = false;
+                        } else {
+                            pui.pending_dblclick_hl = true;
+                        }
+                    }
+                } else if (is_clk) {
+                    const float dw = io.DisplaySize.x > 0.0f ? io.DisplaySize.x : static_cast<float>(viewport_w);
+                    const float dh = io.DisplaySize.y > 0.0f ? io.DisplaySize.y : static_cast<float>(viewport_h);
+                    if (dw > 1.0f && dh > 1.0f) {
+                        const float qx = io.MousePos.x / dw;
+                        const float qy = io.MousePos.y / dh;
+                        if (qx >= 0.0f && qx < 1.0f && qy >= 0.0f && qy < 1.0f) {
+                            pbr_probe_request(qx, qy);
+                            if (pui.auto_deep_pick) {
+                                pbr_deep_pick_request(qx, qy);
+                            }
+                        }
+                    }
+                }
+            }
+            const PbrProbeResult pr = pbr_probe_result();
+            if (pr.valid || pr.pending) {
+                const float dw = io.DisplaySize.x > 0.0f ? io.DisplaySize.x : static_cast<float>(viewport_w);
+                const float dh = io.DisplaySize.y > 0.0f ? io.DisplaySize.y : static_cast<float>(viewport_h);
+                const ImVec2 pt(pr.qx * dw, pr.qy * dh);
+                ImDrawList* bg = ImGui::GetBackgroundDrawList();
+                const ImU32 col = pr.pending ? IM_COL32(255, 220, 80, 220) : IM_COL32(80, 240, 255, 235);
+                const ImU32 out = IM_COL32(0, 0, 0, 200);
+                bg->AddCircle(pt, 7.0f * s, out, 16, 2.5f);
+                bg->AddCircle(pt, 7.0f * s, col, 16, 1.5f);
+                bg->AddLine(ImVec2(pt.x - 11.0f * s, pt.y), ImVec2(pt.x + 11.0f * s, pt.y), out, 2.5f);
+                bg->AddLine(ImVec2(pt.x, pt.y - 11.0f * s), ImVec2(pt.x, pt.y + 11.0f * s), out, 2.5f);
+                bg->AddLine(ImVec2(pt.x - 11.0f * s, pt.y), ImVec2(pt.x + 11.0f * s, pt.y), col, 1.2f);
+                bg->AddLine(ImVec2(pt.x, pt.y - 11.0f * s), ImVec2(pt.x, pt.y + 11.0f * s), col, 1.2f);
+            }
+        }
+    }
 
     ImGui::PopStyleColor(11);
     ImGui::PopStyleVar(4);
@@ -1563,6 +3835,10 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         "    \"csm_d32_depth\": %s,\n"
         "    \"shadow_soft_filter\": %s,\n"
         "    \"shadow_soft_radius\": %.2f,\n"
+        "    \"shadow_pcss_enable\": %s,\n"
+        "    \"shadow_pcss_light_size\": %.2f,\n"
+        "    \"shadow_csm_blend\": %.2f,\n"
+        "    \"shadow_far_fade\": %.2f,\n"
         "    \"csm_res_scale\": %.2f,\n"
         "    \"csm_char_dist\": %.1f,\n"
         "    \"csm_true_sun_angle\": %s,\n"
@@ -1620,6 +3896,8 @@ void write_diag_pack_meta(const std::filesystem::path& dir, const char* ts_str,
         wcfg.lod_enable ? "true" : "false", wcfg.grass_dist_scale, wcfg.world_lod_scale,
         wcfg.csm_enable ? "true" : "false", wcfg.csm_d32_depth ? "true" : "false",
         wcfg.shadow_soft_filter ? "true" : "false", wcfg.shadow_soft_radius,
+        wcfg.shadow_pcss_enable ? "true" : "false", wcfg.shadow_pcss_light_size,
+        wcfg.shadow_csm_blend, wcfg.shadow_far_fade,
         wcfg.csm_res_scale, wcfg.csm_char_dist,
         wcfg.csm_true_sun_angle ? "true" : "false", wcfg.csm_min_sun_pitch,
         wcfg.sun_smooth_time,
@@ -1753,6 +4031,13 @@ bool pbr_diag_pack_tick(bool capture_busy, std::string* out_shot_path, std::stri
         return true;
     }
     return false;
+}
+
+void pbr_overlay_set_lang_zh(bool zh) {
+    static std::atomic<int> s_menu_zh{-1};   // only a change of the menu language resets the top bar choice
+    if (s_menu_zh.exchange(zh ? 1 : 0, std::memory_order_relaxed) != (zh ? 1 : 0)) {
+        g_lang_zh.store(zh, std::memory_order_relaxed);
+    }
 }
 
 }  // namespace nxrt::extras

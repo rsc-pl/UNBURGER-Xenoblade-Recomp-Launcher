@@ -352,6 +352,10 @@ void present_on_render_thread(Window* w, int index, bool again) {
             const bool dflip = (window_origin_mode() == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT);
             rend->set_scene_depth(dv, dlay, dflip, dmode);
         }
+        float scene_vp[16] = {};
+        if (take_scene_camera(scene_vp, !again)) {
+            rend->set_scene_camera(scene_vp);
+        }
     }
     // pre carries the wait for the frame's own submission when it was not merged (see take_batch_for_present)
     { NXFT("present.end"); nxrt::HitchTimer ht(nxrt::kHpRenderPresentEnd); rend->end_frame(&pre); }

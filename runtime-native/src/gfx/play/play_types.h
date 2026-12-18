@@ -240,7 +240,7 @@ struct FpsSettings {
     Corner corner = Corner::TopLeft;                     // [fps] corner
     int detail = 1;                                      // [fps] detail: 0 frame rate only, 1 frame rate and frame time, 2 also the 1% low and the worst frame
     bool in_screenshots = false;                         // [fps] in_screenshots: the counter is drawn into screenshots too (test tooling asks for this)
-    std::string menu_lang = "zh";                        // [fps] menu_lang: "zh" (Simplified Chinese) or "en" (English)
+    std::string menu_lang = "en";                        // [fps] menu_lang: "en" (English, the default) or "zh" (Simplified Chinese); an explicit "zh" stays
 };
 
 // ---- 3D game resolution & upscaler (synced with nxrt.ini: [am], [xc2], [dlss], [upscale], [nvn]) ----
@@ -347,6 +347,7 @@ struct GameToggle {
     const char* off_notice_zh = nullptr;  // optional toast when turned off
     const char* off_notice_en = nullptr;  // optional toast when turned off
     bool experimental = true;             // true = gameplay-altering / experimental; false = read-only UX enhancement
+    void (*draw_custom)(bool lang_zh) = nullptr;  // optional custom ImGui block rendered indented under the toggle while on
 };
 
 // One value of a GameChoice row.
@@ -468,6 +469,7 @@ const char* key_alt_sens();
 //   [tweaks]   skip_intro skip_boot_logos fast_menus (1/0) menu_speed (1..4)   (play_fastboot.h)
 //              glow_color (off | R,G,B) suit_glow ball_glow gun_glow (auto | off | R,G,B)   (play_tweaks.h)
 //   [fps]      show (1/0) key (a keyboard key, F2) corner (top_left top_right bottom_left bottom_right) detail (0..2) in_screenshots (1/0)
+//              menu_lang (en zh; English when absent; an explicit zh is kept)
 //   [padmap]   <south east west north left_shoulder right_shoulder left_trigger right_trigger start back left_stick right_stick dpad_up dpad_down
 //              dpad_left dpad_right> = default | none | <Switch buttons joined by '+', e.g. A or ZL+L>   (the pad button presses those Switch buttons)
 //   [switch]   <action> = <output>      e.g.  fire = ZR    beam_1 = X+UP    (missing actions keep the default)

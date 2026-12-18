@@ -12,7 +12,7 @@
 //!   player's install root through `XC2_INSTALL` and writes only `xc2_boot`, `build/native/` and
 //!   `work/native/`.
 //! * [`write_native_manifest`] recomputes the lift fingerprints and refuses to write unless they
-//!   equal the Windows manifest's `lift` entry. It then writes
+//!   equal the shared legacy `build/install-manifest.json` `lift` entry. It then writes
 //!   `<install>/build/native/install-manifest.json` with a string `link`, the native ABI
 //!   signature (NXRECOMP_ABI_VERSION + the `nxrecomp` headers), the stub hash and the ELF
 //!   identity. No PE export table is read and no `runtime_dlls` key is fabricated.
@@ -198,8 +198,28 @@ pub(crate) fn packaged_runtime_roots(exe_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Derive the `runtime-native` source root from the build script location the same way Setup
+/// does: `<root>/runtime-native/targets/xc2ns2/native/build_native_boot.sh` belongs to
+/// `<root>/runtime-native`.
+pub fn runtime_native_root_for_script(script: &Path) -> Option<PathBuf> {
+    script
+        .ancestors()
+        .find(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("runtime-native"))
+        .map(Path::to_path_buf)
+}
+
+/// Resolve the `runtime-native` source root used for the last native build. The resolution order
+/// matches Setup: `XC2_NATIVE_BUILD_SCRIPT` when set, else the repository, working directory or
+/// packaged launcher source closure. The runtime reads `XC2_RUNTIME_NATIVE_DIR` to find
+/// `tools/pbr` when no launcher environment is inherited from the AppImage mount.
+pub fn resolve_runtime_native_root() -> Option<PathBuf> {
+    let explicit = std::env::var_os("XC2_NATIVE_BUILD_SCRIPT").map(PathBuf::from);
+    let script = resolve_build_script(explicit.as_deref(), None)?;
+    runtime_native_root_for_script(&script)
+}
+
 /// Probe the real prerequisites, in the order the player sees them: host, script, lift,
-/// resolved ExeFS input, Windows lift evidence.
+/// resolved ExeFS input and the shared legacy lift entry.
 pub fn probe_native_build(
     host_is_linux: bool,
     install_root: &Path,
@@ -300,7 +320,7 @@ pub fn run_native_build(
     Ok(output)
 }
 
-/// Result of a manifest write. The caller can display exactly what was proven.
+/// Published native manifest and artifact identities.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeManifestOutcome {
     pub manifest: PathBuf,
@@ -312,8 +332,8 @@ pub struct NativeManifestOutcome {
     pub artifact_size: u64,
 }
 
-/// Read the Windows manifest's `lift` object. A missing/invalid value is an error: the native
-/// build must prove it compiled the same inputs, not merely that some file exists.
+/// Read the `lift` object from the shared legacy `build/install-manifest.json`. A missing or
+/// invalid value is an error: the native build must prove it compiled the same inputs.
 pub fn windows_lift(install_root: &Path) -> Result<Value, String> {
     let path = install_root.join("build").join("install-manifest.json");
     let bytes =
@@ -557,9 +577,10 @@ pub fn nav_patch_payload(runtime_native: &Path) -> Value {
         Err(_) => json!({}),
     }
 }
+/// Serialize `value` like Python's `json.dumps(sort_keys=True)` with default separators.
 ///
-/// The pinned Python manifest writer uses that exact call for the link hash. Matching it keeps
-/// the Rust writer and the standalone `write_native_manifest.py` in agreement for the same
+/// The pinned Python manifest writer uses the same serialization for the link hash. Matching it
+/// keeps the Rust writer and the standalone `write_native_manifest.py` in agreement for the same
 /// inputs instead of silently producing a different `link` string.
 pub fn python_json_sorted(value: &Value) -> String {
     fn write(value: &Value, out: &mut String) {
@@ -619,9 +640,9 @@ fn sort_keys(value: &mut Value) {
 /// SHA-256, normalized `--version`, target triple and ISA/ABI macro digest, plus the digest over
 /// that object. It never embeds raw version text or paths in the manifest.
 fn compiler_output(args: &[&str], cxx: &str) -> Option<(i32, String)> {
-    let output = std::process::Command::new(cxx)
-        .args(args)
-        .env("LC_ALL", "C")
+    let mut command = std::process::Command::new(cxx);
+    command.args(args).env("LC_ALL", "C");
+    let output = crate::platform::process::quiet_command(&mut command)
         .output()
         .ok()?;
     let code = output.status.code().unwrap_or(127);
@@ -785,8 +806,8 @@ pub fn native_link_hash(
     hex_bytes(text.as_bytes())
 }
 
-/// The XB3 `link` hash: [`native_link_hash`]'s payload plus the runtime closure fingerprint and
-/// compiler identity.
+/// The link hash for native targets with a runtime closure (XB3, XB1 DE and XBX): the shared
+/// `{abi, cpu, stub, closure, lift, compiler}` payload serialized like the Python writer.
 pub fn native_link_hash_with_closure(
     abi: &Value,
     stub: &str,
@@ -806,10 +827,11 @@ pub fn native_link_hash_with_closure(
     hex_bytes(text.as_bytes())
 }
 
-/// The directory the shared runtime archives are linked from. It is the same directory the
-/// preparation script configures and builds: `$NXRT_GFX_BUILD` when set, otherwise the per-user
-/// managed cache. The `runtime_native` argument is unused: the build directory is shared by every
-/// checkout and deliberately lives outside the source tree.
+/// The directory the shared runtime archives are linked from: `$NXRT_GFX_BUILD` when set,
+/// otherwise the shared per-user managed cache
+/// (`$XDG_CACHE_HOME/xenoblade-launcher/runtime-build` or
+/// `$HOME/.cache/xenoblade-launcher/runtime-build`). The `runtime_native` argument is unused
+/// because the directory is shared across checkouts and is not derived from a source tree.
 pub fn native_runtime_build_dir(_runtime_native: &Path) -> Option<PathBuf> {
     super::native_runtime::runtime_build_dir()
 }
@@ -991,11 +1013,10 @@ impl Xb2LinkIdentity {
 
 /// Whether the caller could prove a link is current, and what a missing proof means.
 ///
-/// The old `Option<Identity>` conflated two very different situations: a **packaged deploy** that
-/// ships no launcher sources (the executable and its manifest are the only evidence there is, so
-/// they stay authoritative) and a **source-backed install** whose build script or source trees are
-/// present but unreadable (the current identity is obtainable, so an executable that cannot be
-/// proven current must be relinked). Silently accepting the second was the stale-reuse hole.
+/// A packaged deploy ships no launcher sources: the executable and its manifest are the only
+/// evidence available, so they remain authoritative. A source-backed install whose build script
+/// or source trees are present but unreadable cannot recompute the current identity, so an
+/// executable that cannot be proven current must be relinked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkIdentityState<T> {
     /// Recomputed from the current sources: reuse only while the recorded manifest agrees.
@@ -1055,10 +1076,10 @@ fn read_native_manifest_field(install_root: &Path, key: &str) -> Option<Value> {
 /// True when the `lift` object in the native manifest still describes the current patched ExeFS,
 /// sites and installed lifter.
 ///
-/// The Windows `lift` entry and the native manifest are written by different programs. A lift
-/// that ran after the Windows entry was updated has a fresh `build/install-manifest.json` but the
-/// previous `build/native/install-manifest.json`; accepting that manifest would reuse an ELF that
-/// was linked from the older lifted code. Read-only.
+/// The shared legacy `build/install-manifest.json` `lift` entry and the native manifest are
+/// written by different programs. A lift that ran after that entry was updated has a fresh
+/// `build/install-manifest.json` but the previous `build/native/install-manifest.json`; accepting
+/// that manifest would reuse an ELF that was linked from the older lifted code. Read-only.
 pub fn native_manifest_lift_current(install_root: &Path) -> bool {
     let Some(recorded) = read_native_manifest_field(install_root, "lift") else {
         return false;
@@ -1149,7 +1170,7 @@ pub fn elf_identity(exe: &Path) -> Result<Value, String> {
 }
 
 /// As [`elf_identity`], with an explicit artifact name. The native target writes `xc3_boot`, so the
-/// XB3 manifest must not claim a `xc2_boot` path; everything else (ELF class, type, machine, size,
+/// XB3 manifest must not record a `xc2_boot` path; everything else (ELF class, type, machine, size,
 /// SHA-256, GNU Build ID) is read from the file and never guessed.
 pub fn elf_identity_named(exe: &Path, path_label: &str) -> Result<Value, String> {
     let bytes =
@@ -1229,11 +1250,12 @@ pub fn elf_identity_named(exe: &Path, path_label: &str) -> Result<Value, String>
     }))
 }
 
-/// Write `<install>/build/native/install-manifest.json` after proving the lift matches the
-/// Windows manifest and the artifact is an ELF.
+/// Write `<install>/build/native/install-manifest.json` after verifying the lift matches the
+/// shared legacy `build/install-manifest.json` entry and the artifact is an ELF.
 ///
-/// The write is atomic (`*.json.tmp` then rename) and preserves the `version: 1` schema. Nothing
-/// outside `build/native/` is modified.
+/// Write to a unique temporary file and replace the destination atomically, retrying on Windows
+/// if a reader holds the file open. The
+/// `version: 1` schema is preserved. Nothing outside `build/native/` is modified.
 pub fn write_native_manifest(
     install_root: &Path,
     runtime_native: &Path,
@@ -1260,7 +1282,7 @@ pub fn write_native_manifest_in(
     let computed = serde_json::to_value(&lift).expect("lift serializes");
     if computed != previous {
         return Err(format!(
-            "lift mismatch: the Windows manifest does not match the current patched ExeFS/lifter; refusing to claim a native link. manifest={previous} recomputed={computed}"
+            "Native link verification failed: the recorded lift does not match the current patched ExeFS, sites or lifter. Native link cannot be verified or reused; run the lift step again. Recorded (build/install-manifest.json): {previous}; current: {computed}"
         ));
     }
 
@@ -1300,8 +1322,8 @@ pub fn write_native_manifest_in(
     // The build script writes the manifest immediately after its link. If the shared archives
     // were replaced between that write and this one (a concurrent cmake/ninja rebuild, a second
     // Setup), the recomputed closure no longer describes the linked libraries. Refuse to write a
-    // manifest that would claim the executable contains them; the caller relinks instead. An
-    // older manifest without `closure` is simply replaced.
+    // manifest for an executable whose linked archives do not match the current closure; the
+    // caller relinks instead. A manifest without `closure` is replaced.
     let manifest = install_root.join(NATIVE_MANIFEST_REL);
     if let Ok(bytes) = fs::read(&manifest) {
         if let Ok(existing) = serde_json::from_slice::<Value>(&bytes) {
@@ -1351,20 +1373,13 @@ pub fn write_native_manifest_in(
         .as_object_mut()
         .expect("manifest is an object")
         .insert("compiler".into(), compiler);
-    if let Some(parent) = manifest.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
-    }
-    let mut pretty = serde_json::to_string_pretty(&document)
-        .map_err(|error| format!("could not serialize the native manifest: {error}"))?;
-    pretty.push('\n');
-    if fs::read(&manifest).ok().as_deref() != Some(pretty.as_bytes()) {
-        let temporary = manifest.with_extension("json.tmp");
-        fs::write(&temporary, pretty)
-            .map_err(|error| format!("could not write {}: {error}", temporary.display()))?;
-        fs::rename(&temporary, &manifest)
-            .map_err(|error| format!("could not replace {}: {error}", manifest.display()))?;
-    }
+    // Unique temporary sibling plus the host's atomic replacement; on Windows the replace
+    // retries while a reader holds the manifest open.
+    let store = crate::platform::persistence::JsonStore::new(
+        std::sync::Arc::new(crate::platform::fs::SystemHostFs),
+        &manifest,
+    );
+    store.write(&document).map_err(|error| error.to_string())?;
 
     Ok(NativeManifestOutcome {
         manifest,
@@ -1459,7 +1474,7 @@ mod tests {
         fs::write(path, bytes).unwrap();
     }
 
-    /// A minimal lift + patched ExeFS + Windows manifest + runtime headers.
+    /// A minimal lift, patched ExeFS, shared legacy manifest and runtime headers.
     fn fixture(root: &Path) -> (PathBuf, PathBuf, LiftInputs) {
         let payload = root.join("app");
         let nx = payload
@@ -1606,13 +1621,18 @@ mod tests {
         assert_eq!(manifest["artifact"]["build_id"], "616263313233");
         assert!(manifest.get("runtime_dlls").is_none());
 
-        // A changed patched ExeFS no longer matches the Windows manifest.
+        // A changed patched ExeFS no longer matches the recorded lift.
         write(
             &root.path().join("build/exefs-patched/main"),
             b"changed-main",
         );
         let error = write_manifest(root.path(), &runtime_native, &upstream).unwrap_err();
-        assert!(error.contains("lift mismatch"), "{error}");
+        assert!(error.contains("Native link verification failed"), "{error}");
+        assert!(
+            error.contains("Recorded (build/install-manifest.json):"),
+            "{error}"
+        );
+        assert!(error.contains("current:"), "{error}");
     }
 
     #[test]
@@ -1668,8 +1688,8 @@ mod tests {
         assert!(payload.is_dir());
         assert!(!root.path().join(".migrating").exists());
 
-        // Setup sees a stale lift and runs only that step. The upstream lift rewrites the
-        // Windows manifest's `lift` entry after it re-lifts the stale module.
+        // Setup sees a stale lift and runs only that step. The upstream lift rewrites the shared
+        // legacy manifest's `lift` entry after it re-lifts the stale module.
         let refreshed = lift_inputs_hash(&payload, &exefs, &sites);
         write(
             &root.path().join("build/install-manifest.json"),
@@ -1791,8 +1811,8 @@ mod tests {
         );
     }
 
-    /// The published Original-install failure: a valid lift and a complete original ExeFS,
-    /// with no `mods/` and no `build/exefs-patched`. The native link must accept it.
+    /// A valid lift and a complete original ExeFS, with no `mods/` and no
+    /// `build/exefs-patched`, are accepted as native link input.
     #[test]
     fn an_original_exefs_without_patched_staging_is_a_valid_native_link_input() {
         let root = TempDir::new("original-input");
@@ -1834,7 +1854,7 @@ mod tests {
         ));
     }
 
-    /// Recompute and record the Windows lift entry for one explicit ExeFS tree.
+    /// Recompute and record the shared legacy lift entry for one explicit ExeFS tree.
     fn record_windows_lift(root: &Path, exefs: &Path) -> LiftInputs {
         let payload = root.join("app");
         let sites = payload.join("xc2/sites");

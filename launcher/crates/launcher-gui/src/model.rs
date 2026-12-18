@@ -33,6 +33,9 @@ use launcher_core::setup::{
     NativeLinkProbe, NativeLinkReason, NupIdentity, SetupMode, SetupRequest, SetupStepSpec,
 };
 use launcher_core::storage::StorageLayout;
+use launcher_core::texture_packs::{
+    TexturePack, TexturePackPaths, TexturePackSnapshot, TexturePacksManager,
+};
 use launcher_core::updates::{
     LauncherMode, LauncherPaths, LauncherRelease, LauncherReleaseRunState, LauncherReleaseSnapshot,
     ReleaseSourceConfig, LAUNCHER_VERSION, RELEASE_INDEX_ENV,
@@ -49,8 +52,8 @@ use crate::nav::Tab;
 // Actions
 // ---------------------------------------------------------------------------------------------
 
-/// Whether a control is wired. A disabled action always carries the user-visible reason; no
-/// button is rendered as "success" when the backend behind it does not exist.
+/// Whether a control is enabled. A disabled action always carries the user-visible reason; an
+/// action whose backend is absent is never shown as available.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActionState {
     Enabled,
@@ -96,33 +99,29 @@ impl Action {
 }
 
 pub const LAUNCH_REASON: &str =
-    "Play needs an available execution backend, an existing xc2_boot.exe, and an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker).";
+    "To play, choose an installation folder (or set XC2_INSTALL_ROOT), select an available backend and run Setup if the game executable is missing.";
+/// Shown when Play is unavailable because no install root was selected explicitly.
 pub const PLAY_CONSENT_REASON: &str =
-    "Play needs an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker); the current directory is not consent.";
+    "Choose a game installation folder before starting Play; Play needs an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker).";
 /// Shown only when the default (headless) action list is rendered. The live Setup tab uses
 /// [`SetupAvailability`], which names the exact missing prerequisite.
 pub const SETUP_REASON: &str =
-    "Setup needs an explicitly chosen install root and a game dump, ExeFS+RomFS pair, or an existing installation to import.";
+    "Choose an installation folder before starting Setup; Setup needs an explicitly chosen install root and a game dump, ExeFS+RomFS pair, or an existing installation to import.";
 pub const SETUP_CONSENT_REASON: &str =
-    "Setup needs an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker); the current directory is not consent.";
+    "Choose an installation folder before starting Setup; Setup needs an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker).";
 pub const SETUP_INPUT_REASON: &str =
     "Choose both an ExeFS and a RomFS folder, a game dump folder, or accept the existing-installation import before starting Setup.";
 pub const SETUP_IMPORT_REASON: &str =
-    "Import needs an existing xc2_boot.exe or payload under an explicitly chosen install root.";
+    "Import needs an existing built game executable or payload under an explicitly chosen install root.";
 pub const SETUP_RUNNING_REASON: &str =
     "Setup is already running; Pause or Cancel stops the in-flight step before starting again.";
 pub const VOICE_CONSENT_REASON: &str =
-    "Voice subtitle changes need an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker).";
-pub const MODS_REASON: &str =
-    "UNBURGER install/enable/update mutates the install; this page shows the read-only model only.";
-pub const UPDATE_REASON: &str =
-    "Network update checks and payload replacement belong to the updates layer, not the GUI.";
-pub const OPEN_REASON: &str =
-    "Opening a file manager or URL would spawn a process; disabled by the GUI boundary.";
+    "Choose a game installation before changing voice subtitles; voice subtitle changes need an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker).";
+pub const OPEN_REASON: &str = "Open the folder or link directly using the path shown on this page.";
 pub const COMPAT_REASON: &str =
-    "Compatibility re-validation needs the provider archive probe; it is not wired.";
+    "Compatibility is revalidated by Setup or by Refresh on the Overview and Play pages.";
 pub const PROTON_CONSENT_REASON: &str =
-    "Managed GE-Proton discovery and install need an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker); the current directory is not consent.";
+    "Choose a game installation before managing Proton; managed GE-Proton discovery and install need an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker).";
 pub const PROTON_NETWORK_REASON: &str =
     "GE-Proton discovery and install require network access; the launcher was started offline (XC2_OFFLINE).";
 pub const PROTON_RUNNING_REASON: &str =
@@ -132,7 +131,7 @@ pub const PROTON_GAME_REASON: &str =
 pub const PROTON_CATALOG_REASON: &str =
     "Fetch the official GE-Proton catalog first, then choose a stable release to install.";
 pub const UNBURGER_CONSENT_REASON: &str =
-    "UNBURGER installs need an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker); the current directory is not consent.";
+    "Choose a game installation before installing UNBURGER; UNBURGER installs need an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker).";
 pub const UNBURGER_NETWORK_REASON: &str =
     "UNBURGER release discovery and download require network access; the launcher was started offline (XC2_OFFLINE).";
 pub const UNBURGER_RUNNING_REASON: &str =
@@ -157,16 +156,16 @@ pub fn force_update_needs_confirmation(policy: &launcher_unburger::UpdatePolicy)
     )
 }
 
-/// User-facing names. The internal crate/provider name stays `launcher-unburger`; every label
-/// shown to a player uses these two names.
+/// User-facing names for the re-translation mod and its English voice-subtitle pack. Every label
+/// shown to a player uses these names.
 pub const UNBURGER_MOD_NAME: &str = "UNBURGER Re-translation Mod";
 pub const UNBURGER_VOICE_NAME: &str = "UNBURGER English Voice Subtitles";
 /// The only standalone voice pack stem the official download may install.
 pub const UNBURGER_VOICE_STEM: &str = "unburger_en";
 
-/// Dynamic Play control state. The Play action stops being a static "not wired" button: it is
-/// enabled only when the backend is available, the executable exists and the install root was
-/// chosen explicitly. Running a game disables a second launch and offers Stop.
+/// Dynamic Play control state. Play is enabled only when the backend is available, the executable
+/// exists and the install root was chosen explicitly. Running a game disables a second launch and
+/// offers Stop.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayAvailability {
     pub enabled: bool,
@@ -196,7 +195,7 @@ impl PlayAvailability {
 
     /// Evaluate the hard prerequisites and the running state. Pure; no filesystem access beyond
     /// the caller-provided `entry` check. `entry_label` names it in the refusal (for example
-    /// `xc2_boot.exe` or `the developer launch script`).
+    /// `xc3_boot` or `the developer launch script`).
     pub fn evaluate(
         backend_available: bool,
         backend_reason: Option<&str>,
@@ -793,9 +792,10 @@ impl UnburgerUpdateView {
     }
 }
 
-/// Actions shown on a page. The set is small: only actions that are pure view-state changes (or
-/// clipboard writes) are enabled, except `play.launch`, which is enabled through
-/// [`PlayAvailability`] when the service can really start the plan.
+/// Static actions for a page without a live `App`. Entries whose availability depends on the
+/// running shell are replaced by [`page_actions_with_downloads`] or by the live view. The remaining
+/// enabled entries have handlers in `App::perform_action`; disabled entries carry a reason that
+/// tells the player what is unavailable or where the action is offered instead.
 pub fn page_actions(tab: Tab) -> Vec<Action> {
     page_actions_with(tab, &PlayAvailability::unavailable(LAUNCH_REASON))
 }
@@ -922,8 +922,9 @@ pub fn page_actions_with_setup(
 }
 
 /// Page actions with the live Play, Setup, import and download availability substituted in. This
-/// is the function the shell renders. The static list keeps every disabled reason; the live list
-/// additionally enables the Proton and UNBURGER download controls when consent and inputs allow.
+/// is the list the shell renders before the view substitutes the live restart state. The static
+/// list keeps a disabled reason for actions without a handler; the live list enables the Proton
+/// and UNBURGER download controls when consent and inputs allow.
 pub fn page_actions_with_downloads(
     tab: Tab,
     play: &PlayAvailability,
@@ -1204,7 +1205,7 @@ fn page_actions_static(tab: Tab) -> Vec<Action> {
             Action::disabled(
                 "compat.proton_switch",
                 "Switch active Proton",
-                PROTON_MUTATION_REASON,
+                "Switching the active Proton version is not available in this session.",
             ),
         ],
         Tab::Updates => vec![
@@ -1229,12 +1230,12 @@ fn page_actions_static(tab: Tab) -> Vec<Action> {
             Action::disabled(
                 "updates.proton_rollback",
                 "Roll back Proton",
-                PROTON_MUTATION_REASON,
+                "Rolling back the previous Proton version is not available in this session.",
             ),
             Action::disabled(
                 "updates.proton_remove",
                 "Remove unused Proton versions",
-                PROTON_MUTATION_REASON,
+                "Removing unused Proton versions is not available in this session.",
             ),
         ],
         Tab::Diagnostics => vec![
@@ -1612,8 +1613,8 @@ pub fn nup_import_plan(selected: GameKind, identity: &NupIdentity) -> NupImportP
     }
 }
 
-/// The known UNBURGER facts for one profile. Selection is per game; both providers are wired, and a
-/// profile that is not (`install_wired == false`) is shown with that exact reason.
+/// The known UNBURGER facts for one profile. Selection is per game; each title has its own
+/// provider, and `install_wired == false` means no provider can install that profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnburgerGameView {
     pub game: GameKind,
@@ -1631,10 +1632,9 @@ pub struct UnburgerGameView {
 }
 
 impl UnburgerGameView {
-    /// The concrete GitHub release tag when the profile records one (`v0.5.0` for XB3,
-    /// `V0.2.0` for XB1 DE), or `None` when the selection is "latest compatible" (XB2). A
-    /// recorded tag can be remembered by the shell; `install_wired == false` still means no
-    /// provider can install it.
+    /// The concrete GitHub release tag when the profile records one (for example `v0.5.0` for
+    /// XB3), or `None` when no fixed tag is recorded (XB2). A recorded tag is selectable in the
+    /// shell; `install_wired == false` means no provider can install it.
     pub fn recorded_release_tag(&self) -> Option<&'static str> {
         self.release
             .strip_prefix('v')
@@ -1657,7 +1657,7 @@ pub fn unburger_game_view(game: GameKind) -> UnburgerGameView {
             bdat_files: None,
             support_files: &[],
             install_wired: true,
-            note: "The XB2 provider validates the Switch 2 archive structure and the IPS Build ID before installing anything."
+            note: "Installs the Switch 2 translation (RomFS text and the matching IPS patch). Setup applies the executable patch before recompiling; the translation requires the Japanese text slot."
                 .into(),
         },
         GameKind::Xc1 => UnburgerGameView {
@@ -1672,7 +1672,7 @@ pub fn unburger_game_view(game: GameKind) -> UnburgerGameView {
             bdat_files: Some(60),
             support_files: &[],
             install_wired: true,
-            note: "The XB1 DE provider validates the Switch 2 archive shape and the IPS Build ID, then installs the RomFS override locally; the import already proves the program-zero RomFS. Region and language must be Japanese."
+            note: "Installs the Switch 2 translation (RomFS text and the matching IPS32 patch). Setup applies the executable patch before recompiling; the translation requires the Japanese text slot."
                 .into(),
         },
         GameKind::Xc3 => UnburgerGameView {
@@ -1687,7 +1687,7 @@ pub fn unburger_game_view(game: GameKind) -> UnburgerGameView {
             bdat_files: Some(4200),
             support_files: &["sortkey.bin"],
             install_wired: true,
-            note: "The v0.5.0 Switch 2 archive is installed by the XB3 provider: 4,200 RomFS bdat files plus sortkey.bin and an IPS32 for D93B70BC…, applied before lift. Selection, local-archive picking and installation are wired; the source tree is never modified."
+            note: "Installs the Switch 2 translation (RomFS text, sortkey.bin and the matching IPS32 patch). Setup applies the executable patch before recompiling; the translation requires the Japanese text slot."
                 .into(),
         },
         GameKind::Xcx => UnburgerGameView {
@@ -1702,7 +1702,7 @@ pub fn unburger_game_view(game: GameKind) -> UnburgerGameView {
             bdat_files: Some(1802),
             support_files: &[],
             install_wired: true,
-            note: "The audited V0.5.0 Switch 2 archive is installed by the XBX provider: 1,802 RomFS bdat files plus an IPS for CECD4049…, applied before lift. Setup selects the newest compatible release; the provider stages the text override and the IPS only, and the source tree is never modified."
+            note: "Installs the Switch 2 translation and matching IPS patch. Setup applies the patch before recompiling; the translation requires the Japanese text slot."
                 .into(),
         },
     }
@@ -1714,9 +1714,10 @@ pub fn unburger_game_view(game: GameKind) -> UnburgerGameView {
 pub struct SetupDispatch {
     pub backend: BackendId,
     pub build_target: &'static str,
-    /// `xc2_boot.exe` for Windows-Zig, `xc2_boot` for the native ELF.
+    /// `<title>_boot.exe` for Windows targets, `<title>_boot` for the native ELF.
     pub program: PathBuf,
-    /// `build/install-manifest.json` or the independent `build/native/install-manifest.json`.
+    /// `build/install-manifest.json`, `build/native/install-manifest.json` or the native Windows
+    /// `build/native-windows/install-manifest.json`.
     pub manifest: PathBuf,
     /// User-facing description of the link step; never a fallback.
     pub link_step: String,
@@ -1758,6 +1759,20 @@ impl SetupDispatch {
                 manifest: layout.platform.manifest.clone(),
                 link_step: "native build script -> monolithic ELF; no Windows-Zig/Proton fallback"
                     .into(),
+                proton_section_visible: false,
+            },
+            BackendId::NativeWindows => Self {
+                backend,
+                build_target: match game {
+                    GameKind::Xc2 => "x86_64-pc-windows-native (MSVC ABI -> xc2_boot.exe)",
+                    GameKind::Xc3 => "x86_64-pc-windows-native (MSVC ABI -> xc3_boot.exe)",
+                    GameKind::Xc1 => "x86_64-pc-windows-native (MSVC ABI -> xc1_boot.exe)",
+                    GameKind::Xcx => "x86_64-pc-windows-native (MSVC ABI -> xcx_boot.exe)",
+                },
+                program: layout.platform.executable.clone(),
+                manifest: layout.platform.manifest.clone(),
+                link_step:
+                    "Windows link against the per-title runtime DLL; no Wine/Proton fallback".into(),
                 proton_section_visible: false,
             },
         }
@@ -1921,35 +1936,18 @@ impl SetupEvidence {
         game: GameKind,
     ) -> Self {
         let shared = &layout.shared;
-        let lift = match (game, layout.platform.target) {
-            (GameKind::Xc3, BuildTarget::LinuxGnu) => {
-                launcher_core::setup::xb3::xb3_lift_complete(&shared.root)
-                    && launcher_core::setup::xb3::xb3_lift_current(&shared.root)
-            }
-            (GameKind::Xc3, BuildTarget::WindowsGnu) => {
-                launcher_core::setup::xb3::xb3_lift_complete(&shared.root)
-            }
-            (GameKind::Xc2, BuildTarget::LinuxGnu) => {
-                launcher_core::setup::cache::lift_is_reusable(&shared.root)
-                    && launcher_core::setup::native_build::native_lift_current(&shared.root)
-            }
-            (GameKind::Xc2, BuildTarget::WindowsGnu) => {
-                launcher_core::setup::cache::lift_is_reusable(&shared.root)
-            }
-            (GameKind::Xc1, BuildTarget::LinuxGnu) => {
-                launcher_core::setup::xb1::xb1_patched_exefs_complete(&shared.root)
-                    && launcher_core::setup::xb1::xb1_lift_current(&shared.root)
-            }
-            (GameKind::Xc1, BuildTarget::WindowsGnu) => false,
-            (GameKind::Xcx, BuildTarget::LinuxGnu) => {
-                launcher_core::setup::xcx::xcx_patched_exefs_complete(&shared.root)
-                    && launcher_core::setup::xcx::xcx_lift_current(&shared.root)
-            }
-            (GameKind::Xcx, BuildTarget::WindowsGnu) => false,
-        };
+        let lift =
+            launcher_core::setup::target_lift_ready(&shared.root, game, layout.platform.target);
         let shaders = match layout.platform.target {
             BuildTarget::LinuxGnu => {
                 launcher_core::setup::archive_shaders::native_shaders_ready(game, &shared.root)
+                    .playable()
+            }
+            // The native Windows helper passes the `.exe`, Windows discovery inbox and install-root
+            // working directory to the shared readiness decision, so Play growth and pending
+            // prewarm are observed exactly as on Native Linux.
+            BuildTarget::WindowsNative => {
+                launcher_core::setup::native_windows::shader_readiness(&shared.root, game)
                     .playable()
             }
             BuildTarget::WindowsGnu => {
@@ -1964,40 +1962,32 @@ impl SetupEvidence {
             // artifact tree the layout names (the native build_dir is `build/native`, whose own
             // `lift/` holds the compiled archives, not the lifted C++).
             lift,
-            // Link evidence is the artifact *and* the target's own manifest entry. An exe left
-            // behind without a completed link (or a stale manifest whose exe is gone) is not a
-            // completed step.
-            link: match game {
-                GameKind::Xc3 => launcher_core::setup::xb3::xb3_native_ready(&shared.root),
-                GameKind::Xc1 => launcher_core::setup::xb1::xb1_native_ready(&shared.root),
-                GameKind::Xcx => launcher_core::setup::xcx::xcx_native_ready(&shared.root),
-                GameKind::Xc2 => match layout.platform.target {
-                    // A native `link` is evidence only while the manifest's recorded artifact is
-                    // the executable on disk.
-                    BuildTarget::LinuxGnu => {
-                        launcher_core::setup::native_build::native_ready(&shared.root)
-                    }
-                    BuildTarget::WindowsGnu => {
-                        layout.platform.executable.is_file()
-                            && launcher_core::setup::manifest::link_present(
-                                &layout.platform.manifest,
-                            )
-                    }
-                },
-            },
+            // Link evidence comes from the selected target's authoritative predicate first, then
+            // the title's executable and manifest names.
+            link: launcher_core::setup::target_link_ready(
+                &shared.root,
+                game,
+                layout.platform.target,
+            ),
             shaders,
             done: shared.config.is_file()
-                && match game {
-                    GameKind::Xc3 => launcher_core::setup::xb3::xb3_native_ready(&shared.root),
-                    GameKind::Xc2 => shared.launch_env.is_file(),
-                    GameKind::Xc1 => {
-                        launcher_core::setup::xb1::xb1_native_ready(&shared.root)
-                            && launcher_core::setup::xb1::xb1_lift_current(&shared.root)
+                && match layout.platform.target {
+                    BuildTarget::WindowsNative => {
+                        launcher_core::setup::native_windows::done_complete(&shared.root, game)
                     }
-                    GameKind::Xcx => {
-                        launcher_core::setup::xcx::xcx_native_ready(&shared.root)
-                            && launcher_core::setup::xcx::xcx_lift_current(&shared.root)
-                    }
+                    BuildTarget::LinuxGnu => match game {
+                        GameKind::Xc3 => launcher_core::setup::xb3::xb3_native_ready(&shared.root),
+                        GameKind::Xc2 => shared.launch_env.is_file(),
+                        GameKind::Xc1 => {
+                            launcher_core::setup::xb1::xb1_native_ready(&shared.root)
+                                && launcher_core::setup::xb1::xb1_lift_current(&shared.root)
+                        }
+                        GameKind::Xcx => {
+                            launcher_core::setup::xcx::xcx_native_ready(&shared.root)
+                                && launcher_core::setup::xcx::xcx_lift_current(&shared.root)
+                        }
+                    },
+                    BuildTarget::WindowsGnu => shared.launch_env.is_file(),
                 },
         }
     }
@@ -2177,7 +2167,7 @@ impl ExistingInstallView {
             needs_migration: false,
             verified_steps: Vec::new(),
             lines: vec![
-                "no existing xc2_boot.exe or payload was found; a normal Setup run is required"
+                "no existing game executable or payload was found; a normal Setup run is required"
                     .into(),
             ],
         }
@@ -2186,7 +2176,7 @@ impl ExistingInstallView {
 
 /// Read-only import offer. The player still has to press Start; this function never moves,
 /// links or recompiles anything. `build_target` makes the re-verification match the backend the
-/// player selected, so a Windows `xc2_boot.exe` never counts as a completed native link.
+/// player selected, so a Windows boot executable never counts as a completed native link.
 pub fn existing_install_view(
     install_root: &Path,
     translation: bool,
@@ -2227,9 +2217,9 @@ pub fn existing_install_view(
         lines.push("the previous app/ migration was interrupted (.migrating marker)".into());
     }
     lines.extend(plan.notes.iter().cloned());
-    // The import offer is target-aware. A Windows `xc2_boot.exe` is not a completed native link,
-    // so a Proton install switching to Native still has to run the native link; only the shared
-    // stages (dump, translation, lift, shaders) are reusable.
+    // The import offer is target-aware. A Windows boot executable is not a completed native
+    // link, so a Proton install switching to Native still has to run the native link; only the
+    // shared stages (dump, translation, lift, shaders) are reusable.
     let no_rebuild = match build_target {
         BuildTarget::LinuxGnu => match game {
             GameKind::Xc3 => launcher_core::setup::xb3::xb3_native_ready(install_root),
@@ -2238,6 +2228,9 @@ pub fn existing_install_view(
             GameKind::Xcx => launcher_core::setup::xcx::xcx_native_ready(install_root),
         },
         BuildTarget::WindowsGnu => existing.importable_without_rebuild,
+        BuildTarget::WindowsNative => {
+            launcher_core::setup::native_windows::link_current(install_root, game)
+        }
     };
     let next_step = if build_target == BuildTarget::LinuxGnu {
         if no_rebuild {
@@ -2912,6 +2905,8 @@ pub fn graphics_setting_ids() -> &'static [&'static str] {
         "settings.upscaler",
         "settings.lock_render_size",
         "settings.prep_mode",
+        "settings.mirror_capture",
+        "settings.present_ahead",
         "settings.fsr_dll",
         "settings.frame_gen",
         "settings.present_mode",
@@ -2947,6 +2942,22 @@ pub fn in_game_feature_setting_ids(game: GameKind) -> Vec<&'static str> {
             "settings.voice_subtitles",
             "settings.voice_density",
             "settings.voice_lang",
+        ]);
+    }
+    if game == GameKind::Xc2 {
+        ids.extend([
+            "settings.pbr_world",
+            "settings.pbr_grass_distance",
+            "settings.pbr_shadow_distance",
+            "settings.pbr_shadow_quality",
+            "settings.xc2_lod_dist_mult",
+            "settings.xc2_lod_smart_cap",
+            "settings.xc2_lod_affect_shadow",
+            "settings.xc2_npc_dist_mult",
+            "settings.xc2_npc_pool_guard",
+            "settings.pbr_tex_override",
+            "settings.pbr_tex_override_dir",
+            "settings.pbr_workbench",
         ]);
     }
     ids
@@ -3193,9 +3204,9 @@ pub fn compat_display_rows(compat: Option<&CompatSelection>) -> Vec<(String, Str
 // ---------------------------------------------------------------------------------------------
 
 pub const PROTON_SERVICE_REASON: &str =
-    "Release discovery, download and verification run in launcher-core's Proton Manager, not in the GUI.";
+    "Use Discover GE-Proton releases on the Compatibility page.";
 pub const PROTON_MUTATION_REASON: &str =
-    "Proton install, switch, rollback and removal mutate the managed runner; this page is read-only.";
+    "Use the Compatibility controls to download and install a GE-Proton release.";
 pub const PROTON_EXTERNAL_REASON: &str =
     "External Proton builds are discovered read-only and are never modified by the launcher.";
 
@@ -3411,10 +3422,10 @@ impl ProtonManagerView {
     }
 }
 
-/// Reason shown when the restart action is inspected before it can be used. Restarting is outside
-/// the GUI boundary; the player closes and reopens the launcher to load a new image.
-pub const UPDATE_RESTART_REASON: &str =
-    "Restarting the process is outside the GUI boundary; close and reopen the launcher to load a new image.";
+/// Reason in the static action list for the restart entry. The live Updates page replaces the
+/// action state with `App::restart_unavailable_reason`, which reports whether a composed restart
+/// service can start a new launcher image.
+pub const UPDATE_RESTART_REASON: &str = "Close and reopen the launcher to load a new image.";
 
 // ---------------------------------------------------------------------------------------------
 // Launcher release page
@@ -3648,6 +3659,80 @@ impl ModsPage {
     pub fn has_snapshot(&self) -> bool {
         !self.snapshot.mods_dir.as_os_str().is_empty()
     }
+}
+
+/// Texture-pack state for the Mods page. The folder is resolved at construction without reading
+/// it; a scan only happens on an explicit rescan or when the Mods page is opened for Xenoblade 2
+/// while texture replacement is enabled.
+#[derive(Clone, Debug, Default)]
+pub struct TexturePacksPage {
+    pub loaded: bool,
+    pub enabled: bool,
+    pub dir: PathBuf,
+    pub snapshot: Option<TexturePackSnapshot>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl TexturePacksPage {
+    /// Compute the resolved folder path without touching the filesystem.
+    pub fn idle(install_root: &Path, configured_dir: &str, enabled: bool) -> Self {
+        let paths = TexturePackPaths::for_install_root(install_root, configured_dir);
+        Self {
+            loaded: false,
+            enabled,
+            dir: paths.root,
+            snapshot: None,
+            error: None,
+            notice: None,
+        }
+    }
+
+    /// Scan the folder now. This is the only path that reads the texture tree.
+    pub fn refresh(&mut self, install_root: &Path, configured_dir: &str, enabled: bool) -> String {
+        self.enabled = enabled;
+        let manager = TexturePacksManager::from_install_root(install_root, configured_dir);
+        self.dir = manager.paths().root.clone();
+        let snapshot = manager.snapshot();
+        if let Some(error) = snapshot.order_error.clone() {
+            self.error = Some(error);
+        } else if let Some(error) = snapshot.errors.first().cloned() {
+            self.error = Some(error);
+        } else {
+            self.error = None;
+        }
+        let summary = texture_packs_summary(&snapshot);
+        self.snapshot = Some(snapshot);
+        self.loaded = true;
+        self.notice = Some(summary.clone());
+        summary
+    }
+
+    pub fn pack(&self, folder: &str) -> Option<&TexturePack> {
+        self.snapshot.as_ref()?.pack(folder)
+    }
+
+    pub fn summary(&self) -> String {
+        match &self.snapshot {
+            Some(snapshot) => texture_packs_summary(snapshot),
+            None => "Texture packs have not been scanned yet.".into(),
+        }
+    }
+}
+
+pub fn texture_packs_summary(snapshot: &TexturePackSnapshot) -> String {
+    format!(
+        "{} pack(s): {} enabled, {} disabled, {} conflict(s), {} root loose file(s), {} DDS / {} PNG / {} unique hash(es), {} bytes",
+        snapshot.packs.len(),
+        snapshot.enabled_count(),
+        snapshot.disabled_count(),
+        snapshot.conflict_count(),
+        snapshot.root_loose.len(),
+        snapshot.active_dds_count,
+        snapshot.active_png_count,
+        snapshot.active_unique_hashes,
+        snapshot.active_bytes
+    )
 }
 
 // ---------------------------------------------------------------------------------------------

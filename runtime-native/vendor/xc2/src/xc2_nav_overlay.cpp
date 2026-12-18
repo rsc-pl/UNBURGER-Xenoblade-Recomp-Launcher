@@ -132,7 +132,6 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::WorldOverrideLiv
         float last_csm_res_scale = 1.0f;
 
         bool logged_lod = false;
-        bool logged_shw = false;
         bool logged_shw_sz = false;
     };
     static State st;
@@ -191,12 +190,12 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::WorldOverrideLiv
     const bool eff_shw_enable = cfg.shadow_dist_enable || cfg.csm_enable;
     float eff_shw_scale = 1.0f;
     if (cfg.shadow_dist_enable && cfg.csm_enable) {
-        eff_shw_scale = (std::max)(std::clamp(cfg.shadow_dist_scale, 0.5f, 2.5f),
-                                   std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f));
+        eff_shw_scale = (std::max)(nxrt::extras::clamp_shadow_dist(cfg.shadow_dist_scale),
+                                   nxrt::extras::clamp_shadow_dist(cfg.csm_dist_scale));
     } else if (cfg.csm_enable) {
-        eff_shw_scale = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+        eff_shw_scale = nxrt::extras::clamp_shadow_dist(cfg.csm_dist_scale);
     } else if (cfg.shadow_dist_enable) {
-        eff_shw_scale = std::clamp(cfg.shadow_dist_scale, 0.5f, 2.5f);
+        eff_shw_scale = nxrt::extras::clamp_shadow_dist(cfg.shadow_dist_scale);
     }
     if (eff_shw_enable || st.shw_dirty) {
         const uint64_t tbl_addr = mb + off301::kShadowCheckRangeTbl;
@@ -232,11 +231,8 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::WorldOverrideLiv
                     };
                     safe_write_bytes(tbl_addr, tbl, sizeof tbl);
                     st.shw_dirty = true;
-                    if (!st.logged_shw) {
-                        st.logged_shw = true;
-                        NXLOG_I("xc2-lod", "Shadow cache range override active: %.2fx ([%.1f, %.1f, %.1f])",
-                                sh, tbl[1], tbl[2], tbl[3]);
-                    }
+                    NXLOG_I("xc2-lod", "Shadow cache range override active: %.2fx ([%.1f, %.1f, %.1f])",
+                            sh, tbl[1], tbl[2], tbl[3]);
                 } else {
                     safe_write_bytes(tbl_addr, kVanillaShadowTbl, sizeof kVanillaShadowTbl);
                     st.shw_dirty = false;
@@ -265,7 +261,7 @@ void apply_world_lod_overrides(uint64_t mb, const nxrt::extras::WorldOverrideLiv
             }
         }
         if (st.shw_sz_verified) {
-            const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+            const float rs = nxrt::extras::clamp_shadow_res(cfg.csm_res_scale);
             const bool changed = !st.shw_sz_dirty || (cfg.csm_enable != st.last_csm_enable) ||
                                  (cfg.csm_enable && std::fabs(rs - st.last_csm_res_scale) > 1e-3f);
             if (changed) {
@@ -2113,9 +2109,14 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     draw_toast(c, scale);
     const uint64_t mb_base = g_main_base.load(std::memory_order_relaxed);
     if (mb_base) {
-        const auto world_cfg = nxrt::extras::world_override_live();
-        apply_world_lod_overrides(mb_base, world_cfg);
-        if (nxrt::extras::pbr_lookdev_live().enabled) {
+        static bool s_world_was_on = false;
+        const bool world_on = nxrt::extras::world_any_override_enabled();
+        if (world_on || s_world_was_on) {
+            const auto world_cfg = nxrt::extras::world_override_live();
+            apply_world_lod_overrides(mb_base, world_cfg);
+            s_world_was_on = world_on;
+        }
+        if (nxrt::extras::pbr_lighting_enabled()) {
             float v_pbr[16] = {}, vp_pbr[16] = {};
             if (safe_read_bytes(mb_base + off301::kGfInfoViewMat, v_pbr, sizeof v_pbr) &&
                 safe_read_bytes(mb_base + off301::kGfInfoViewProj, vp_pbr, sizeof vp_pbr)) {
@@ -2130,6 +2131,9 @@ void draw(const nxrt::gfx::HudCanvas& c) {
     if (!mb) return;
 
     // 1. Read camera view-projection matrix + camera pos/target.
+    // Keep kGfInfoViewProj as the initialized-gameplay gate (zero during title / boot / movie),
+    // but prefer the render-thread same-frame G-buffer VP (native render rate, zero frame lag)
+    // so beacons and the 3D ribbon stay locked to the rendered world at 60/90/120 fps.
     float vp[16] = {};
     Vec3 cam_pos{}, cam_tgt{};
     if (!safe_read_bytes(mb + off301::kGfInfoViewProj, vp, sizeof vp)) return;
@@ -2143,6 +2147,14 @@ void draw(const nxrt::gfx::HudCanvas& c) {
         vp_norm += std::fabs(vp[i]);
     }
     if (vp_norm < 1e-3f) return;
+
+    if (c.has_scene_vp) {
+        bool scene_vp_ok = true;
+        for (int i = 0; i < 16; ++i) {
+            if (!std::isfinite(c.scene_vp[i])) { scene_vp_ok = false; break; }
+        }
+        if (scene_vp_ok) std::memcpy(vp, c.scene_vp, sizeof vp);
+    }
 
     // 2. Read current map ID, player 3D position, and combat/cutscene auto-hide state.
     uint32_t map_id = 0;
@@ -2511,6 +2523,33 @@ nxrt::gfx::PickerCallbacks make_picker_callbacks() {
         NXLOG_I(kTag, "custom pin cleared (auto quest tracking restored)");
     };
     return cb;
+}
+
+bool resolve_map_label(uint32_t map_id, char* out_name, size_t name_n, char* out_res, size_t res_n) {
+    if (out_name && name_n > 0) out_name[0] = '\0';
+    if (out_res && res_n > 0) out_res[0] = '\0';
+    const uint64_t mb = g_main_base.load(std::memory_order_relaxed);
+    if (!mb || map_id == 0) return false;
+    uint64_t bdat_mgr = 0, map_tbl = 0, map_msg_tbl = 0;
+    if (!safe_read(mb + off301::kDataBdatSingleton, bdat_mgr) || !bdat_mgr) return false;
+    safe_read(bdat_mgr + 0x10ull + static_cast<uint64_t>(off301::kBdatIdxFldMapList) * 8ull, map_tbl);
+    safe_read(bdat_mgr + 0x10ull + static_cast<uint64_t>(off301::kBdatIdxFldMapInfoMsg) * 8ull, map_msg_tbl);
+    if (!map_tbl) return false;
+    bool got = false;
+    if (out_name && name_n > 1 && map_msg_tbl) {
+        uint32_t map_name_id = 0;
+        if (bdat_read_uint(map_tbl, map_id, "nameID", map_name_id) && map_name_id > 0) {
+            if (bdat_read_string(map_msg_tbl, map_name_id, "name", out_name, name_n) && out_name[0]) {
+                got = true;
+            }
+        }
+    }
+    if (out_res && res_n > 1) {
+        if (read_map_resource_name(mb, map_id, out_res, res_n) && out_res[0]) {
+            got = true;
+        }
+    }
+    return got;
 }
 
 }  // namespace xc2::nav

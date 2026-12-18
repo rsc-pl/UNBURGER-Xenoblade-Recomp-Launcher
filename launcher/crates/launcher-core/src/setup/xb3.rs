@@ -16,12 +16,12 @@
 //! * [`Xb3Paths`] keeps the XB3 install tree separate from an XB2 install: its own install
 //!   root, its own `dump/dlc`, its own `mods/UNBURGER`, its own native manifest.
 //!
-//! Nothing here opens game data, downloads anything or starts a process. The planner only
-//! reads paths (and the ELF magic) so the GUI can explain what is missing before a run.
+//! This module starts no process and downloads nothing. The planner and native target validation
+//! read paths, file presence, NSO headers and the linked ELF identity so the GUI can report
+//! missing prerequisites and the manifest writer can record the link.
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -38,12 +38,14 @@ use crate::setup::GameInput;
 
 /// Native executable written at the install root (no `.exe`, no runtime DLL).
 pub const XB3_EXECUTABLE: &str = "xc3_boot";
-/// The isolated native manifest, separate from the Windows `build/install-manifest.json`.
+/// The isolated native manifest, separate from the shared legacy
+/// `build/install-manifest.json`.
 pub const XB3_NATIVE_MANIFEST_REL: &str = "build/native/install-manifest.json";
 /// The shared shader cache directory. A launcher update reuses it; only a changed translator input
 /// or the explicit Rebuild Shader Cache action discards its translations.
 pub const XB3_SHADER_CACHE_REL: &str = "shader_cache/spirv";
-/// The runtime language slot UNBURGER Switch 2 needs (the Switch name, not `ja`).
+/// The runtime language slot required by the UNBURGER Switch 2 translation (the Switch name,
+/// not `ja`).
 pub const XB3_REQUIRED_LANGUAGE: &str = "Japanese";
 /// The UNBURGER mod folder name. The other providers use the same name.
 pub const XB3_MOD_DIR_NAME: &str = "UNBURGER";
@@ -379,8 +381,8 @@ pub fn xb3_ingest_sources(
     ))
 }
 
-/// Validate the seven XB3 modules and the `main` Build ID. This is identity evidence, not a
-/// guess: a dump for another title is refused before any link is created.
+/// Validate the seven XB3 modules and the `main` Build ID. A dump for another title is refused
+/// before any link is created.
 fn validate_xb3_exefs(exefs: &Path) -> Result<(), String> {
     let profile = GameKind::Xc3.profile();
     for module in profile.modules {
@@ -409,75 +411,6 @@ fn validate_xb3_exefs(exefs: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn link_directory(_target: &Path, _link: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "this host has no directory-link primitive",
-    ))
-}
-
-/// Make `<install>/<name>` a read-only link to `source`. An existing valid link/directory is
-/// kept (the player's own layout wins); an empty directory is replaced; anything else is refused
-/// instead of being deleted. Returns `true` when this call created the link.
-fn ensure_directory_link(
-    install_root: &Path,
-    name: &'static str,
-    source: &Path,
-    valid: impl Fn(&Path) -> bool,
-) -> Result<bool, String> {
-    let link = install_root.join(name);
-    match fs::symlink_metadata(&link) {
-        Ok(meta) => {
-            if valid(&link) {
-                return Ok(false);
-            }
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                let empty = fs::read_dir(&link)
-                    .map(|mut entries| entries.next().is_none())
-                    .unwrap_or(false);
-                if empty {
-                    fs::remove_dir(&link)
-                        .map_err(|error| format!("could not remove {}: {error}", link.display()))?;
-                } else {
-                    return Err(format!(
-                        "{} already exists but does not contain the expected XB3 data; move it aside and run Setup again",
-                        link.display()
-                    ));
-                }
-            } else {
-                return Err(format!(
-                    "{} already exists but is not a usable XB3 {} link; move it aside and run Setup again",
-                    link.display(),
-                    name
-                ));
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("could not inspect {}: {error}", link.display())),
-    }
-    fs::create_dir_all(install_root)
-        .map_err(|error| format!("could not create {}: {error}", install_root.display()))?;
-    link_directory(source, &link).map_err(|error| {
-        format!(
-            "could not link {} -> {}: {error}",
-            link.display(),
-            source.display()
-        )
-    })?;
-    Ok(true)
-}
-
 /// The shared XB3 ingest: prove the profile's ExeFS/RomFS (including `bf3.ard`) and expose them
 /// at `<install>/exefs` and `<install>/romfs` as read-only links. No copy, no re-extraction, no
 /// write to the player's dump. This replaces the upstream XC2 `step_ingest` for XB3, whose
@@ -486,10 +419,22 @@ pub fn xb3_ingest(install_root: &Path, input: &GameInput) -> Result<Xb3IngestRep
     let sources = xb3_ingest_sources(install_root, input)?;
     validate_xb3_exefs(&sources.exefs)?;
     let mut created = Vec::new();
-    if ensure_directory_link(install_root, "exefs", &sources.exefs, exefs_has_main)? {
+    if crate::platform::fs::ensure_directory_link(
+        install_root,
+        "exefs",
+        &sources.exefs,
+        exefs_has_main,
+        "XB3",
+    )? {
         created.push("exefs");
     }
-    if ensure_directory_link(install_root, "romfs", &sources.romfs, romfs_has_archive)? {
+    if crate::platform::fs::ensure_directory_link(
+        install_root,
+        "romfs",
+        &sources.romfs,
+        romfs_has_archive,
+        "XB3",
+    )? {
         created.push("romfs");
     }
     // The effective install-root view is what every later step reads; validate that, not only
@@ -706,12 +651,12 @@ pub fn plan_workflow(install_root: &Path) -> Xb3Workflow {
         );
     }
 
-    // 6. DLC is optional, but the runtime key must exist only when the folder does.
+    // 6. Add-on content is optional; NXRT_AOC_DIR is set only when an add-on directory exists.
     let aoc_dir = paths.aoc_dir();
     if let Some(dlc) = &aoc_dir {
         if !dlc.join("romfs").is_dir() && fs::read_dir(dlc).is_err() {
             notes.push(format!(
-                "{} exists but could not be read; NXRT_AOC_DIR is omitted",
+                "{} exists but could not be read; NXRT_AOC_DIR still points at it",
                 dlc.display()
             ));
         }
@@ -837,7 +782,7 @@ pub fn boot_plan(install_root: &Path, gfx: Xb3Gfx, session_stamp: u64) -> Xb3Boo
         format!("exefs: {} (the tree the lift consumed)", exefs.display()),
     ];
     if workflow.aoc_dir.is_none() {
-        notes.push("no dump/dlc folder: NXRT_AOC_DIR is omitted (DLC is not claimed)".into());
+        notes.push("No add-on directory found at dump/dlc; NXRT_AOC_DIR is unset".into());
     }
 
     Xb3BootPlan {
@@ -896,11 +841,12 @@ pub fn resolve_xb3_build_script(
     None
 }
 
-/// The lift entry this build was compiled from. Prefer the Windows `build/install-manifest.json`
-/// when an upstream/engine step wrote one; otherwise accept the launcher-owned
-/// `build/lift-state.json` (written by the XB3 build script) minus its `provenance` block. The
-/// entry is still the same `{tool, modules}` object recomputed from the current ExeFS input, sites and
-/// installed lifter; the fallback only changes *where the recorded copy lives*.
+/// The lift entry this build was compiled from. Prefer the shared legacy
+/// `build/install-manifest.json` when an upstream or engine step wrote one; otherwise read the
+/// launcher-owned `build/lift-state.json` (written by the XB3 build script) without its
+/// `provenance` block. The entry is the same `{tool, modules}` object recomputed from the current
+/// ExeFS input, sites and installed lifter; the fallback only changes where the recorded copy
+/// lives.
 pub fn xb3_lift_evidence(install_root: &Path) -> Result<(Value, &'static str), String> {
     match windows_lift(install_root) {
         Ok(value) => Ok((value, "build/install-manifest.json")),
@@ -931,8 +877,9 @@ pub fn xb3_lift_evidence(install_root: &Path) -> Result<(Value, &'static str), S
 }
 
 /// True when every module's lifted C++ is present. Unlike [`super::cache::lift_is_reusable`] this
-/// does not require the Windows `build/install-manifest.json`: the XB3 native target proves reuse
-/// from `build/lift-state.json`, and the artifact itself is the module file the linker consumes.
+/// does not require the shared legacy `build/install-manifest.json`; callers that need lift input
+/// identity use [`xb3_lift_current`] and [`xb3_lift_evidence`], and the artifact itself is the
+/// module file the linker consumes.
 pub fn xb3_lift_complete(install_root: &Path) -> bool {
     let lift = install_root.join("build").join("lift");
     GameKind::Xc3.profile().modules.iter().all(|module| {
@@ -1286,9 +1233,10 @@ impl Xb3LinkIdentity {
     }
 }
 
-/// Write `<install>/build/native/install-manifest.json` after proving the lift matches the Windows
-/// manifest and the artifact is an ELF. Mirrors [`crate::setup::native_build::write_native_manifest`]
-/// with the XB3 executable label; nothing outside `build/native/` is written.
+/// Write `<install>/build/native/install-manifest.json` after verifying the lift matches the
+/// recorded lift evidence and the artifact is an ELF. Mirrors
+/// [`crate::setup::native_build::write_native_manifest`] with the XB3 executable label; nothing
+/// outside `build/native/` is written.
 pub fn write_xb3_native_manifest(
     install_root: &Path,
     runtime_native: &Path,
@@ -1315,7 +1263,7 @@ pub fn write_xb3_native_manifest_in(
     let computed = serde_json::to_value(&lift).expect("lift serializes");
     if computed != previous {
         return Err(format!(
-            "lift mismatch: the recorded lift ({reused_from}) does not match the current ExeFS input/lifter; refusing to claim a native link. recorded={previous} recomputed={computed}"
+            "Native link verification failed: recorded lift ({reused_from}) does not match current ExeFS input, sites or lifter. Native link cannot be verified or reused; run the lift step again. Recorded: {previous}; current: {computed}"
         ));
     }
 
@@ -1354,8 +1302,8 @@ pub fn write_xb3_native_manifest_in(
     // The build script writes the manifest immediately after its link and records the closure of
     // the archives it linked. If the archives were replaced between that write and this one (a
     // concurrent cmake/ninja rebuild, a second Setup), the recorded closure and the recomputed
-    // one differ: refuse to write a manifest that would claim the executable contains libraries
-    // it was not linked against. The script itself holds the link lock and re-checks its archive
+    // one differ: refuse to write a manifest for an executable whose linked archives do not match
+    // the current closure. The script itself holds the link lock and re-checks its archive
     // digests; this is the launcher-side half of the same contract.
     let manifest = install_root.join(XB3_NATIVE_MANIFEST_REL);
     if let Ok(bytes) = fs::read(&manifest) {
@@ -1457,8 +1405,8 @@ pub fn xb3_native_ready(install_root: &Path) -> bool {
 /// [`xb3_native_ready`] only proves an executable and a `link` entry exist. A patch the player
 /// enabled after the last link changes `build/exefs-patched`, so the executable was built from
 /// other code. Resume must not reuse that link, and a verified link must not seed
-/// `m3_applied.json` from the newer patch state: the snapshot would claim a rebuild it never did.
-/// This is the same comparison [`write_xb3_native_manifest`] enforces when it writes the
+/// `m3_applied.json` from the newer patch state: the snapshot would record a rebuild that did not
+/// occur. This is the same comparison [`write_xb3_native_manifest`] enforces when it writes the
 /// manifest (`xb3_native_lift` recomputed vs the recorded `lift`). Read-only.
 pub fn xb3_native_link_inputs_current(install_root: &Path) -> bool {
     let manifest = install_root.join(XB3_NATIVE_MANIFEST_REL);
@@ -1856,7 +1804,7 @@ mod tests {
     }
 
     /// A synthetic XB3 install: patched ExeFS + lift + sites + runtime headers + upstream header +
-    /// Windows lift manifest + an ELF identity. Nothing is read from a real dump.
+    /// shared legacy lift manifest + an ELF identity. Nothing is read from a real dump.
     fn native_fixture(root: &Path) -> (PathBuf, PathBuf, LiftInputs) {
         let payload = root.join("app");
         let nx = payload
@@ -1981,17 +1929,20 @@ mod tests {
         assert_eq!(manifest["closure"].as_str().unwrap().len(), 64);
         assert!(xb3_native_ready(root.path()));
 
-        // The Windows manifest and the patched ExeFS must agree, or no native link is claimed.
+        // The recorded lift and the patched ExeFS must agree, or the native link manifest is not
+        // written.
         write(
             &root.path().join("build/exefs-patched/main"),
             b"changed-main",
         );
         let error = write_manifest(root.path(), &runtime_native, &upstream).unwrap_err();
-        assert!(error.contains("lift mismatch"), "{error}");
+        assert!(error.contains("Native link verification failed"), "{error}");
+        assert!(error.contains("Recorded:"), "{error}");
+        assert!(error.contains("current:"), "{error}");
     }
 
     /// A migrated XB3 payload changes one module's sites file. The recorded lift must stop being
-    /// reusable, the link writer must refuse the stale evidence, and a replacement `xc3_boot` must
+    /// reusable, the link writer must reject the stale lift, and a replacement `xc3_boot` must
     /// stay unplayable until a re-lift records the new inputs and the manifest names it again.
     #[test]
     fn a_stale_xb3_lift_blocks_link_reuse_until_the_relift_is_recorded() {
@@ -2142,8 +2093,8 @@ mod tests {
 
     /// The build script records a closure immediately after its link. If a shared archive is
     /// replaced before the launcher writes its own manifest, the executable in the install is no
-    /// longer described by the current closure: the launcher must refuse the claim instead of
-    /// recording a fingerprint for libraries the ELF was not linked against.
+    /// longer described by the current closure: the launcher must reject the stale closure instead
+    /// of recording a fingerprint for libraries the ELF was not linked against.
     #[test]
     fn an_archive_replaced_after_the_script_manifest_is_refused() {
         let root = TempDir::new("xb3-closure-replaced");
@@ -2253,7 +2204,7 @@ mod tests {
     }
 
     /// Turn the XB3 fixture into a clean Original install: different module bytes in `exefs/`,
-    /// no staging copy, and a Windows lift entry computed from the original tree.
+    /// no staging copy, and a shared legacy lift entry computed from the original tree.
     fn make_original(root: &Path) -> LiftInputs {
         let patched = root.join("build/exefs-patched");
         let vanilla = root.join("exefs");
@@ -2527,10 +2478,8 @@ mod tests {
     }
 
     /// The lift entry produced by the standalone `write_native_manifest.py` for the exact same
-    /// synthetic fixture (`scripts/lift_crosscheck.py` in the private reference set). Pinning it
-    /// here means the Rust
-    /// lift and the Python lifter must stay byte-for-byte compatible, so the native manifest can
-    /// never refuse a lift the Windows side actually produced.
+    /// synthetic fixture. Pinning it here keeps the Rust lift and the Python lifter byte-for-byte
+    /// compatible, so the native manifest accepts the lift the Windows side produces.
     const PYTHON_LIFT: &str = r#"{
       "modules": {
         "main": "9b08f057e3f31c48c729af71ac9b2f96012264bbd80bb89900d6c3f31ef9190e",
@@ -2601,8 +2550,8 @@ mod tests {
         assert!(report.created.is_empty());
     }
 
-    /// The old failure string must never come back: an XC2 dump is rejected with an XB3 message
-    /// that names `bf3.ard`, and the error must not tell the player to add `bf2.ard`.
+    /// An XC2 dump is rejected with an XB3 message that names `bf3.ard`, and the error does not
+    /// tell the player to add `bf2.ard`.
     #[test]
     fn xb3_ingest_rejects_a_bf2_only_dump_with_an_xb3_message() {
         let root = TempDir::new("xb3-ingest-bf2");
@@ -2677,5 +2626,31 @@ mod tests {
         assert!(ensure_xb3_nxrt_ini(root.path(), &payload)
             .unwrap()
             .is_none());
+    }
+
+    /// The renderer defaults come from the runtime's title and vendor layer, so a fresh render
+    /// must not pin either key. A value the player wrote survives the path rewrite.
+    #[test]
+    fn xb3_nxrt_ini_leaves_renderer_defaults_to_the_runtime() {
+        let root = TempDir::new("xb3-renderer-defaults");
+        let payload = root.path().join("app");
+        write(
+            &payload.join("engine").join("nxrt.ini.in"),
+            b"[fs]\nexefs = {exefs}\n\n[nvn]\nshader_cache = {shader_cache}\n",
+        );
+        ensure_xb3_nxrt_ini(root.path(), &payload).unwrap();
+        let text = fs::read_to_string(root.path().join("nxrt.ini")).unwrap();
+        assert!(!text.contains("mirror_capture"), "{text}");
+        assert!(!text.contains("present_ahead"), "{text}");
+
+        fs::write(
+            root.path().join("nxrt.ini"),
+            "[nvn]\nmirror_capture = off\npresent_ahead = 0\n",
+        )
+        .unwrap();
+        ensure_xb3_nxrt_ini(root.path(), &payload).unwrap();
+        let text = fs::read_to_string(root.path().join("nxrt.ini")).unwrap();
+        assert!(text.contains("mirror_capture = off"), "{text}");
+        assert!(text.contains("present_ahead = 0"), "{text}");
     }
 }

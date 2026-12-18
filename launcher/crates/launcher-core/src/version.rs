@@ -9,4 +9,4 @@
 //! versions.
 
 /// Current launcher product version.
-pub const LAUNCHER_PRODUCT_VERSION: &str = "0.4.0.3";
+pub const LAUNCHER_PRODUCT_VERSION: &str = "0.4.0.4";

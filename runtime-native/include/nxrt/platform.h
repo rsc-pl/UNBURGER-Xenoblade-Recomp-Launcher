@@ -52,6 +52,9 @@ float display_refresh_hz();                   // refresh rate of the display the
 // Displays (monitors), numbered 1.. in the system's order. display_name is "Name (1920x1080 @ 144 Hz)"-style text for menus, empty for a bad number.
 int display_count();
 bool display_name(int number, char* out, int cap);
+// Desktop display mode size of the primary display in window coordinates; false when SDL has no video
+// display or no desktop mode (the outputs are 0, 0 on failure).
+bool desktop_size(int* w, int* h);
 int window_display();                         // the number of the display the window is on, 0 if unknown
 // Moves the window to the centre of that display, keeping its mode (a fullscreen window leaves fullscreen, moves and goes back).
 bool move_to_display(int number);

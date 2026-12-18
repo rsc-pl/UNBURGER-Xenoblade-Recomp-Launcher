@@ -1256,10 +1256,10 @@ pub fn sources_for(
     game: crate::game::GameKind,
     install_root: &Path,
 ) -> Result<Vec<CensusSource>, String> {
-    if game == crate::game::GameKind::Xc1 {
-        return sources_for_xb1_setup(&install_root.join("romfs"));
-    }
     let layout = super::archive_shaders::ArchiveShaderLayout::resolve_for(game, install_root)?;
+    if game == crate::game::GameKind::Xc1 {
+        return sources_for_xb1_setup(&layout.install_root.join("romfs"));
+    }
     Ok(sources_for_base_archive(&layout.archive))
 }
 

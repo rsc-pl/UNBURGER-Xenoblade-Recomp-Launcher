@@ -141,7 +141,8 @@ bool same_settings(const Settings& a, const Settings& b) {
     if (!(ea.latency.mode == eb.latency.mode && ea.latency.log_timings == eb.latency.log_timings && ea.latency.frames_ahead == eb.latency.frames_ahead)) return false;
     if (a.prompts.style != b.prompts.style || a.prompts.confirm != b.prompts.confirm) return false;
     const FpsSettings &fa = a.fps, &fb = b.fps;
-    if (!(fa.show == fb.show && fa.key == fb.key && fa.corner == fb.corner && fa.detail == fb.detail && fa.in_screenshots == fb.in_screenshots))
+    if (!(fa.show == fb.show && fa.key == fb.key && fa.corner == fb.corner && fa.detail == fb.detail &&
+          fa.in_screenshots == fb.in_screenshots && fa.menu_lang == fb.menu_lang))
         return false;
     for (int i = 0; i < kPadSrcCount; ++i) {
         if (a.pad.remap[i] != b.pad.remap[i]) return false;
@@ -1593,6 +1594,93 @@ NXTEST(fps_key_and_corner_spellings) {
     REQUIRE_MSG(parse_settings("[fps]\nkey = f2\ncorner = Top-Right\n[meta]\ndefaults_rev = 3\n", &s, &err), err);
     CHECK(s.fps.key == key_id(kScancodeF2));
     CHECK(s.fps.corner == Corner::TopRight);
+}
+
+NXTEST(fps_menu_lang_defaults_to_english_and_round_trips) {
+    const Settings factory = default_settings();
+    CHECK_EQ(factory.fps.menu_lang, std::string("en"));
+
+    // An absent key keeps the English default, including an older file that predates the key.
+    Settings absent;
+    std::string err;
+    REQUIRE_MSG(parse_settings(current_rev_header() + "[fps]\nshow = 1\n", &absent, &err), err);
+    CHECK_EQ(absent.fps.menu_lang, std::string("en"));
+
+    // Explicit English and Chinese are kept; aliases normalize to the same pair, and an
+    // unrecognized value uses the default English.
+    struct Case {
+        const char* value;
+        const char* want;
+    };
+    const Case cases[] = {
+        {"en", "en"}, {"English", "en"}, {"EN", "en"}, {"zh", "zh"},
+        {"zh-Hans", "zh"}, {"Chinese", "zh"}, {"SimplifiedChinese", "zh"}, {"klingon", "en"},
+    };
+    for (const Case& c : cases) {
+        Settings s;
+        const std::string text = current_rev_header() + "[fps]\nmenu_lang = " + c.value + "\n";
+        REQUIRE_MSG(parse_settings(text, &s, &err), err);
+        CHECK_EQ(s.fps.menu_lang, std::string(c.want));
+        const std::string out = format_settings(s);
+        CHECK(out.find(std::string("\nmenu_lang = ") + c.want + "\n") != std::string::npos);
+        Settings back;
+        REQUIRE_MSG(parse_settings(out, &back, &err), err);
+        CHECK_EQ(back.fps.menu_lang, std::string(c.want));
+    }
+
+    // A fresh factory file writes the effective default explicitly and parses back identically.
+    const std::string generated = format_settings(default_settings());
+    CHECK(generated.find("\n[fps]\n") != std::string::npos);
+    CHECK(generated.find("\nmenu_lang = en\n") != std::string::npos);
+    Settings back;
+    REQUIRE_MSG(parse_settings(generated, &back, &err), err);
+    CHECK(same_settings(default_settings(), back));
+}
+
+NXTEST(explicit_chinese_menu_lang_on_existing_file_is_preserved) {
+    // An existing controls.ini with menu_lang = zh stays Chinese. The old factory writer emitted
+    // the same line with no player choice, so the two cases cannot be distinguished and loading
+    // must not rewrite an explicit zh.
+    Settings s;
+    std::string err;
+    REQUIRE_MSG(parse_settings(current_rev_header() + "[fps]\nmenu_lang = zh\n[bindings.all]\nW = move_forward\n", &s, &err), err);
+    CHECK(!s.migrated);
+    CHECK_EQ(s.fps.menu_lang, std::string("zh"));
+
+    Settings old_file;
+    REQUIRE_MSG(parse_settings("[meta]\ndefaults_rev = 0\n[fps]\nmenu_lang = zh\n[bindings.all]\nW = move_forward\n", &old_file, &err), err);
+    CHECK_EQ(old_file.fps.menu_lang, std::string("zh"));
+    CHECK(old_file.migration_added.find("menu_lang") == std::string::npos);
+    CHECK_EQ(old_file.defaults_rev, default_settings().defaults_rev);
+
+    // An old file without the key gets the English default.
+    Settings old_absent;
+    REQUIRE_MSG(parse_settings("[meta]\ndefaults_rev = 0\n[bindings.all]\nW = move_forward\n", &old_absent, &err), err);
+    CHECK_EQ(old_absent.fps.menu_lang, std::string("en"));
+}
+
+NXTEST(clean_and_existing_settings_files_keep_menu_language) {
+    const std::filesystem::path dir = fresh_test_dir("menu_lang_files");
+    const std::filesystem::path clean = dir / "clean.ini";
+    Settings loaded;
+    std::string err;
+    CHECK(!load_settings(clean.string(), &loaded, &err));   // a missing file loads the factory values, not an error
+    CHECK(err.empty());
+    CHECK_EQ(loaded.fps.menu_lang, std::string("en"));
+    REQUIRE_MSG(save_settings(clean.string(), loaded, &err), err);
+    Settings reloaded;
+    REQUIRE_MSG(load_settings(clean.string(), &reloaded, &err), err);
+    CHECK_EQ(reloaded.fps.menu_lang, std::string("en"));
+
+    const std::filesystem::path existing = dir / "existing.ini";
+    write_file(existing, current_rev_header() + "[fps]\nmenu_lang = zh\n[bindings.all]\nW = move_forward\n");
+    Settings before;
+    REQUIRE_MSG(load_settings(existing.string(), &before, &err), err);
+    CHECK_EQ(before.fps.menu_lang, std::string("zh"));
+    REQUIRE_MSG(save_settings(existing.string(), before, &err), err);
+    Settings after;
+    REQUIRE_MSG(load_settings(existing.string(), &after, &err), err);
+    CHECK_EQ(after.fps.menu_lang, std::string("zh"));
 }
 
 NXTEST(fps_and_padmap_bad_values_are_errors) {

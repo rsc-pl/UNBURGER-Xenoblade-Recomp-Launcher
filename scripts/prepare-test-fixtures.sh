@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Acquire the pinned public fixtures used by the external acceptance suite.
 #
-# The download directory must live outside the public source tree. Override it
-# with XC2_TEST_FIXTURES or --dest. Every file is verified against the checksum in
-# scripts/test-fixtures.lock.json; a mismatch deletes the file and exits non-zero.
+# The download directory must live outside the public source tree. Set it with
+# --dest or XC2_TEST_FIXTURES; without either it defaults to the launcher's user
+# data directory. Every file is verified against scripts/test-fixtures.lock.json;
+# a mismatch deletes the file and exits non-zero.
 #
 # Usage:
-#   scripts/prepare-test-fixtures.sh                     # all fixtures
-#   scripts/prepare-test-fixtures.sh upstream-package unburger-switch2
-#   scripts/prepare-test-fixtures.sh --dest /data/xc2-fixtures all
+#   scripts/prepare-test-fixtures.sh --dest "$TASK_ROOT/xc2-fixtures"
+#   scripts/prepare-test-fixtures.sh --dest "$TASK_ROOT/xc2-fixtures" upstream-package unburger-switch2
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." >/dev/null 2>&1 && pwd -P)"

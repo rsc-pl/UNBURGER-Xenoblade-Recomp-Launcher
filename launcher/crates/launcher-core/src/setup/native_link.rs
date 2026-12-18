@@ -30,12 +30,16 @@ use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::Command;
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
+use crate::platform::process::{
+    ManagedChild, ProcessHost, ProcessSpec, StdioMode, SystemProcessHost,
+};
 use crate::setup::{
     ArtifactScope, CancelToken, SetupCapability, SetupEngine, SetupEngineId, SetupInvocation,
     SetupMode, SetupRequest, SetupStepSpec,
@@ -931,6 +935,88 @@ pub struct BoundedRun {
     pub stop: BoundedStop,
 }
 
+/// Why a parallel batch stopped before every command completed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchFailure {
+    /// Zero-based command index that failed, when one command failed.
+    pub index: Option<usize>,
+    /// The failing command's status and captured output, or the interruption reason.
+    pub message: String,
+    /// True when cancellation stopped the batch.
+    pub interrupted: bool,
+    /// Exit status when a command exited non-zero; `None` for spawn, wait or interruption errors.
+    pub status: Option<i32>,
+    /// Last lines of the failing command's stderr, when it produced any.
+    pub stderr_tail: Option<String>,
+}
+
+impl fmt::Display for BatchFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.index {
+            Some(index) => write!(f, "command {index}: {}", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+/// Last lines of a failed command's output, matching the single-command error shape.
+fn failure_detail(output: &CommandOutput) -> String {
+    let detail = if output.stderr.trim().is_empty() {
+        output.stdout.trim()
+    } else {
+        output.stderr.trim()
+    };
+    if detail.is_empty() {
+        "no output".into()
+    } else {
+        detail
+            .lines()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+fn stderr_tail(output: &CommandOutput) -> Option<String> {
+    let tail = output
+        .stderr
+        .lines()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    if tail.trim().is_empty() {
+        return None;
+    }
+    let limit = 16 * 1024;
+    if tail.len() <= limit {
+        return Some(tail);
+    }
+    Some(String::from_utf8_lossy(&tail.as_bytes()[tail.len() - limit..]).into_owned())
+}
+
+fn batch_output_failure(command: &AdapterCommand, output: &CommandOutput) -> BatchFailure {
+    BatchFailure {
+        index: None,
+        message: format!(
+            "{} exited with status {}; {}",
+            command.program.display(),
+            output.status,
+            failure_detail(output)
+        ),
+        interrupted: false,
+        status: Some(output.status),
+        stderr_tail: stderr_tail(output),
+    }
+}
+
 /// Process boundary. Tests inject a fake; production uses [`SystemRunner`].
 pub trait CommandRunner {
     fn run(&self, command: &AdapterCommand) -> Result<CommandOutput, String>;
@@ -989,29 +1075,93 @@ pub trait CommandRunner {
             stop: BoundedStop::Completed,
         })
     }
+
+    /// Run independent commands with at most `jobs` concurrent children.
+    ///
+    /// `on_progress` receives the zero-based command index, the completed count and the total
+    /// after each successful command. The default implementation is sequential through
+    /// [`Self::run_cancellable`], so fake and test runners keep their existing behavior.
+    /// [`SystemRunner`] overrides it with bounded concurrent children through the shared process
+    /// seam. A non-zero exit or a spawn error stops new work, terminates and reaps active
+    /// children, and reports the failing command index.
+    fn run_batch(
+        &self,
+        commands: &[AdapterCommand],
+        _jobs: u32,
+        cancel: &CancelToken,
+        log: &mut dyn Write,
+        on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<CommandOutput>, BatchFailure> {
+        let total = commands.len();
+        let mut outputs = Vec::with_capacity(total);
+        for (index, command) in commands.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(BatchFailure {
+                    index: None,
+                    message: "interrupted while the batch was running".into(),
+                    interrupted: true,
+                    status: None,
+                    stderr_tail: None,
+                });
+            }
+            let output = self
+                .run_cancellable(command, cancel, log)
+                .map_err(|message| BatchFailure {
+                    index: Some(index),
+                    interrupted: cancel.is_cancelled() || message.contains("interrupted"),
+                    message,
+                    status: None,
+                    stderr_tail: None,
+                })?;
+            if output.status != 0 {
+                let mut failure = batch_output_failure(command, &output);
+                failure.index = Some(index);
+                return Err(failure);
+            }
+            outputs.push(output);
+            on_progress(index, index + 1, total);
+        }
+        Ok(outputs)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemRunner;
 
 impl SystemRunner {
-    fn spawn_in_group(command: &AdapterCommand) -> Result<std::process::Child, String> {
-        let mut cmd = Command::new(&command.program);
-        cmd.args(&command.args)
-            .current_dir(&command.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command.apply_env(&mut cmd);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            // Own process group, so Pause/Cancel can kill the Python/Zig tree rather than only
-            // the interpreter that happens to be the direct child.
-            cmd.process_group(0);
+    /// Start the child through the platform process helper.
+    ///
+    /// On Windows it creates a Job Object with `KILL_ON_JOB_CLOSE` and starts the process
+    /// suspended before assigning it, so the Python → Zig/harness tree is owned by the launcher.
+    /// On Linux it puts the child in its own process group. Either way Pause and Cancel kill the
+    /// whole tree instead of only the direct interpreter.
+    fn spawn_in_group(command: &AdapterCommand) -> Result<ManagedChild, String> {
+        let mut spec = ProcessSpec::new(
+            command.program.clone().into_os_string(),
+            command.cwd.clone(),
+        );
+        for argument in &command.args {
+            spec = spec.arg(argument);
         }
-        cmd.spawn()
-            .map_err(|e| format!("could not start {}: {e}", command.program.display()))
+        for (key, value) in &command.env {
+            spec = spec.env(key, value);
+        }
+        spec.stdin = StdioMode::Null;
+        spec.stdout = StdioMode::Piped;
+        spec.stderr = StdioMode::Piped;
+        SystemProcessHost
+            .spawn(&spec)
+            .map_err(|error| format!("could not start {}: {error}", command.program.display()))
+    }
+
+    /// The exit code after the process tree was stopped and reaped.
+    fn reaped_code(child: &mut ManagedChild) -> i32 {
+        child
+            .try_wait()
+            .ok()
+            .flatten()
+            .and_then(|status| status.code)
+            .unwrap_or(-1)
     }
 
     /// Shared streaming loop. `deadline`/`stop` bound a run that may never exit on its own; both
@@ -1027,8 +1177,8 @@ impl SystemRunner {
             return Err("interrupted before start".into());
         }
         let mut child = Self::spawn_in_group(command)?;
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
+        let stdout = child.take_stdout().expect("stdout is piped");
+        let stderr = child.take_stderr().expect("stderr is piped");
 
         #[derive(Clone, Copy)]
         enum Stream {
@@ -1065,9 +1215,7 @@ impl SystemRunner {
         let mut captured_err = String::new();
         let (status, reason) = loop {
             if cancel.is_cancelled() {
-                kill_process_group(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
+                let _ = child.terminate_tree(Duration::from_secs(2));
                 drop(rx);
                 let _ = out_handle.join();
                 let _ = err_handle.join();
@@ -1087,24 +1235,16 @@ impl SystemRunner {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {}
             }
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                break (status, BoundedStop::Completed);
+            if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                break (status.code.unwrap_or(-1), BoundedStop::Completed);
             }
             if stop() {
-                kill_process_group(child.id());
-                let _ = child.kill();
-                break (
-                    child.wait().map_err(|e| e.to_string())?,
-                    BoundedStop::Settled,
-                );
+                let _ = child.terminate_tree(Duration::from_secs(2));
+                break (Self::reaped_code(&mut child), BoundedStop::Settled);
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                kill_process_group(child.id());
-                let _ = child.kill();
-                break (
-                    child.wait().map_err(|e| e.to_string())?,
-                    BoundedStop::TimedOut,
-                );
+                let _ = child.terminate_tree(Duration::from_secs(2));
+                break (Self::reaped_code(&mut child), BoundedStop::TimedOut);
             }
         };
         // Drain lines the reader threads sent between the last try_wait and process exit.
@@ -1126,7 +1266,7 @@ impl SystemRunner {
         let _ = err_handle.join();
         Ok(BoundedRun {
             output: CommandOutput {
-                status: status.code().unwrap_or(-1),
+                status,
                 stdout: captured_out,
                 stderr: captured_err,
             },
@@ -1135,19 +1275,122 @@ impl SystemRunner {
     }
 }
 
+struct BatchChild {
+    index: usize,
+    child: ManagedChild,
+    stdout: Arc<Mutex<Vec<u8>>>,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    out_reader: Option<JoinHandle<()>>,
+    err_reader: Option<JoinHandle<()>>,
+}
+
+impl BatchChild {
+    fn spawn(index: usize, command: &AdapterCommand) -> Result<Self, String> {
+        let mut child = SystemRunner::spawn_in_group(command)?;
+        let stdout = child
+            .take_stdout()
+            .ok_or_else(|| format!("{} has no stdout pipe", command.program.display()))?;
+        let stderr = child
+            .take_stderr()
+            .ok_or_else(|| format!("{} has no stderr pipe", command.program.display()))?;
+        let out_buffer = Arc::new(Mutex::new(Vec::new()));
+        let err_buffer = Arc::new(Mutex::new(Vec::new()));
+        let out_reader = spawn_batch_reader(stdout, Arc::clone(&out_buffer));
+        let err_reader = spawn_batch_reader(stderr, Arc::clone(&err_buffer));
+        Ok(Self {
+            index,
+            child,
+            stdout: out_buffer,
+            stderr: err_buffer,
+            out_reader: Some(out_reader),
+            err_reader: Some(err_reader),
+        })
+    }
+
+    fn join_readers(&mut self) {
+        if let Some(handle) = self.out_reader.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.err_reader.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn finish(mut self, status: i32) -> CommandOutput {
+        self.join_readers();
+        let stdout = take_buffer(&self.stdout);
+        let stderr = take_buffer(&self.stderr);
+        CommandOutput {
+            status,
+            stdout,
+            stderr,
+        }
+    }
+
+    fn terminate_and_reap(&mut self) {
+        let _ = self.child.terminate_tree(Duration::from_secs(2));
+        self.join_readers();
+    }
+}
+
+fn spawn_batch_reader(
+    mut reader: Box<dyn Read + Send>,
+    buffer: Arc<Mutex<Vec<u8>>>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    if let Ok(mut bytes) = buffer.lock() {
+                        bytes.extend_from_slice(&chunk[..read]);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn take_buffer(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
+    let bytes = buffer
+        .lock()
+        .map(|mut bytes| std::mem::take(&mut *bytes))
+        .unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn write_batch_log(log: &mut dyn Write, command: &AdapterCommand, output: &CommandOutput) {
+    let _ = writeln!(log, "$ {}", command.display_line());
+    if !output.stdout.is_empty() {
+        let _ = log.write_all(output.stdout.as_bytes());
+        if !output.stdout.ends_with('\n') {
+            let _ = writeln!(log);
+        }
+    }
+    if !output.stderr.is_empty() {
+        let _ = writeln!(log, "[stderr]");
+        let _ = log.write_all(output.stderr.as_bytes());
+        if !output.stderr.ends_with('\n') {
+            let _ = writeln!(log);
+        }
+    }
+}
+
+fn terminate_batch_children(active: &mut Vec<BatchChild>) {
+    for child in active.iter_mut() {
+        child.terminate_and_reap();
+    }
+    active.clear();
+}
+
 impl CommandRunner for SystemRunner {
     fn run(&self, command: &AdapterCommand) -> Result<CommandOutput, String> {
-        let mut cmd = Command::new(&command.program);
-        cmd.args(&command.args).current_dir(&command.cwd);
-        command.apply_env(&mut cmd);
-        let output = cmd
-            .output()
-            .map_err(|e| format!("could not start {}: {e}", command.program.display()))?;
-        Ok(CommandOutput {
-            status: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        // Use the same process-tree management as cancellable runs (a Job Object on Windows).
+        let mut sink = Vec::new();
+        Self::run_inner(command, &CancelToken::new(), None, &mut || false, &mut sink)
+            .map(|run| run.output)
     }
 
     fn run_cancellable(
@@ -1170,19 +1413,117 @@ impl CommandRunner for SystemRunner {
         let deadline = Instant::now().checked_add(timeout);
         Self::run_inner(command, cancel, deadline, stop, log)
     }
-}
 
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    // The child was spawned as its own group leader (`process_group(0)`), so a negative pid
-    // addresses the whole Python/Zig tree.
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
+    fn run_batch(
+        &self,
+        commands: &[AdapterCommand],
+        jobs: u32,
+        cancel: &CancelToken,
+        log: &mut dyn Write,
+        on_progress: &mut dyn FnMut(usize, usize, usize),
+    ) -> Result<Vec<CommandOutput>, BatchFailure> {
+        let total = commands.len();
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        let limit = jobs.max(1) as usize;
+        let mut outputs: Vec<Option<CommandOutput>> = (0..total).map(|_| None).collect();
+        let mut active: Vec<BatchChild> = Vec::new();
+        let mut next = 0_usize;
+        let mut completed = 0_usize;
+        let mut failure: Option<BatchFailure> = None;
+        let mut interrupted = false;
+
+        while next < total || !active.is_empty() {
+            if cancel.is_cancelled() {
+                interrupted = true;
+                break;
+            }
+            while active.len() < limit && next < total {
+                match BatchChild::spawn(next, &commands[next]) {
+                    Ok(child) => {
+                        active.push(child);
+                        next += 1;
+                    }
+                    Err(message) => {
+                        failure = Some(BatchFailure {
+                            index: Some(next),
+                            message,
+                            interrupted: false,
+                            status: None,
+                            stderr_tail: None,
+                        });
+                        break;
+                    }
+                }
+            }
+            if failure.is_some() {
+                break;
+            }
+            let mut index = 0_usize;
+            while index < active.len() {
+                let status = match active[index].child.try_wait() {
+                    Ok(status) => status,
+                    Err(error) => {
+                        failure = Some(BatchFailure {
+                            index: Some(active[index].index),
+                            message: error.to_string(),
+                            interrupted: cancel.is_cancelled(),
+                            status: None,
+                            stderr_tail: None,
+                        });
+                        break;
+                    }
+                };
+                let Some(status) = status else {
+                    index += 1;
+                    continue;
+                };
+                let child = active.remove(index);
+                let command_index = child.index;
+                let output = child.finish(status.code.unwrap_or(-1));
+                write_batch_log(log, &commands[command_index], &output);
+                if output.status != 0 {
+                    let mut item = batch_output_failure(&commands[command_index], &output);
+                    item.index = Some(command_index);
+                    failure = Some(item);
+                    break;
+                }
+                outputs[command_index] = Some(output);
+                completed += 1;
+                on_progress(command_index, completed, total);
+            }
+            if failure.is_some() || cancel.is_cancelled() {
+                if cancel.is_cancelled() {
+                    interrupted = true;
+                }
+                break;
+            }
+            if next < total || !active.is_empty() {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+
+        if interrupted || cancel.is_cancelled() {
+            terminate_batch_children(&mut active);
+            return Err(BatchFailure {
+                index: None,
+                message: "interrupted while the batch was running".into(),
+                interrupted: true,
+                status: None,
+                stderr_tail: None,
+            });
+        }
+        if let Some(failure) = failure {
+            terminate_batch_children(&mut active);
+            return Err(failure);
+        }
+        Ok(outputs
+            .into_iter()
+            .map(|output| output.expect("every completed command has an output"))
+            .collect())
     }
 }
-
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgressCheckpoint {
@@ -2013,5 +2354,237 @@ mod tests {
             !Path::new("/proc").join(pid).exists(),
             "the child process group must be gone, not left behind"
         );
+    }
+
+    #[cfg(unix)]
+    fn shell_command(cwd: &Path, script: String) -> AdapterCommand {
+        AdapterCommand {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), script],
+            cwd: cwd.to_path_buf(),
+            env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn run_batch_default_is_sequential_and_reports_progress() {
+        struct SequentialRunner;
+        impl CommandRunner for SequentialRunner {
+            fn run(&self, command: &AdapterCommand) -> Result<CommandOutput, String> {
+                Ok(CommandOutput {
+                    status: 0,
+                    stdout: command.args.first().cloned().unwrap_or_default(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let commands: Vec<AdapterCommand> = ["a", "b", "c"]
+            .iter()
+            .map(|label| AdapterCommand {
+                program: PathBuf::from("fake"),
+                args: vec![(*label).to_string()],
+                cwd: PathBuf::from("."),
+                env: Vec::new(),
+            })
+            .collect();
+        let mut progress = Vec::new();
+        let mut log = Vec::new();
+        let outputs = SequentialRunner
+            .run_batch(
+                &commands,
+                4,
+                &CancelToken::new(),
+                &mut log,
+                &mut |index, done, total| progress.push((index, done, total)),
+            )
+            .unwrap();
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0].stdout, "a");
+        assert_eq!(outputs[2].stdout, "c");
+        assert_eq!(progress, vec![(0, 1, 3), (1, 2, 3), (2, 3, 3)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_batch_bounds_concurrency_and_returns_command_order() {
+        use std::time::Duration;
+
+        let root = TempDir::new("batch-bounds");
+        let commands: Vec<AdapterCommand> = (0..4)
+            .map(|index| {
+                shell_command(
+                    root.path(),
+                    format!(
+                        "touch started-{index}; while [ ! -f release ]; do sleep 0.02; done; printf 'out-{index}'"
+                    ),
+                )
+            })
+            .collect();
+        let watcher_root = root.path().to_path_buf();
+        let watcher = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !(watcher_root.join("started-0").exists()
+                && watcher_root.join("started-1").exists())
+            {
+                assert!(Instant::now() < deadline, "two children did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(
+                !watcher_root.join("started-2").exists(),
+                "a third child started with jobs=2"
+            );
+            assert!(
+                !watcher_root.join("started-3").exists(),
+                "a fourth child started with jobs=2"
+            );
+            fs::write(watcher_root.join("release"), b"go").unwrap();
+        });
+        let mut progress = Vec::new();
+        let mut log = Vec::new();
+        let outputs = SystemRunner
+            .run_batch(
+                &commands,
+                2,
+                &CancelToken::new(),
+                &mut log,
+                &mut |index, done, total| progress.push((index, done, total)),
+            )
+            .unwrap();
+        watcher.join().unwrap();
+        assert_eq!(outputs.len(), 4);
+        for (index, output) in outputs.iter().enumerate() {
+            assert_eq!(output.stdout, format!("out-{index}"));
+        }
+        let done: Vec<usize> = progress.iter().map(|call| call.1).collect();
+        assert_eq!(done, vec![1, 2, 3, 4]);
+        assert!(progress.iter().all(|call| call.2 == 4));
+        assert_eq!(progress.len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_batch_returns_outputs_in_command_order_when_completion_order_differs() {
+        let root = TempDir::new("batch-order");
+        let commands = vec![
+            shell_command(root.path(), "sleep 0.15; printf 'slow'".into()),
+            shell_command(root.path(), "sleep 0.01; printf 'fast'".into()),
+        ];
+        let mut completion = Vec::new();
+        let mut log = Vec::new();
+        let outputs = SystemRunner
+            .run_batch(
+                &commands,
+                2,
+                &CancelToken::new(),
+                &mut log,
+                &mut |index, done, total| completion.push((index, done, total)),
+            )
+            .unwrap();
+        assert_eq!(outputs[0].stdout, "slow");
+        assert_eq!(outputs[1].stdout, "fast");
+        assert_eq!(completion.len(), 2);
+        assert_eq!(completion[0].1, 1);
+        assert_eq!(completion[1].1, 2);
+        assert!(completion.iter().all(|call| call.2 == 2));
+        assert!(
+            completion[0].0 == 1,
+            "the fast command completed first: {completion:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_batch_failure_stops_new_work_and_reaps_active_children() {
+        let root = TempDir::new("batch-fail");
+        let commands = vec![
+            shell_command(root.path(), "echo $$ > pid-0; sleep 30".into()),
+            shell_command(
+                root.path(),
+                "while [ ! -f pid-0 ]; do sleep 0.01; done; printf 'bad stderr' >&2; exit 3".into(),
+            ),
+            shell_command(root.path(), "touch started-2; printf 'out-2'".into()),
+        ];
+        let mut progress = Vec::new();
+        let mut log = Vec::new();
+        let failure = SystemRunner
+            .run_batch(
+                &commands,
+                2,
+                &CancelToken::new(),
+                &mut log,
+                &mut |index, done, total| progress.push((index, done, total)),
+            )
+            .expect_err("the second command fails");
+        assert_eq!(failure.index, Some(1));
+        assert!(!failure.interrupted);
+        assert_eq!(failure.status, Some(3));
+        assert!(
+            failure
+                .stderr_tail
+                .as_deref()
+                .is_some_and(|tail| tail.contains("bad stderr")),
+            "{:?}",
+            failure.stderr_tail
+        );
+        assert!(failure.message.contains("status 3"), "{}", failure.message);
+        assert!(
+            failure.message.contains("bad stderr"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            !root.path().join("started-2").exists(),
+            "the third command must not be scheduled after the failure"
+        );
+        let pid = fs::read_to_string(root.path().join("pid-0")).unwrap();
+        let pid = pid.trim();
+        assert!(!pid.is_empty());
+        assert!(
+            !Path::new("/proc").join(pid).exists(),
+            "an active child was left behind"
+        );
+        assert!(progress.len() <= 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_batch_cancellation_terminates_and_reaps_every_child() {
+        use std::time::Duration;
+
+        let root = TempDir::new("batch-cancel");
+        let commands: Vec<AdapterCommand> = (0..2)
+            .map(|index| shell_command(root.path(), format!("echo $$ > pid-{index}; sleep 30")))
+            .collect();
+        let cancel = CancelToken::new();
+        let cancel_clone = cancel.clone();
+        let watcher_root = root.path().to_path_buf();
+        let watcher = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !(watcher_root.join("pid-0").exists() && watcher_root.join("pid-1").exists()) {
+                assert!(Instant::now() < deadline, "children did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel_clone.cancel();
+        });
+        let mut log = Vec::new();
+        let started = Instant::now();
+        let result = SystemRunner.run_batch(&commands, 2, &cancel, &mut log, &mut |_, _, _| {});
+        watcher.join().unwrap();
+        let failure = result.expect_err("cancellation must stop the batch");
+        assert!(failure.interrupted, "{failure:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "cancellation waited too long"
+        );
+        for index in 0..2 {
+            let pid = fs::read_to_string(root.path().join(format!("pid-{index}"))).unwrap();
+            let pid = pid.trim();
+            assert!(!pid.is_empty());
+            assert!(
+                !Path::new("/proc").join(pid).exists(),
+                "cancelled child {index} was not reaped"
+            );
+        }
     }
 }

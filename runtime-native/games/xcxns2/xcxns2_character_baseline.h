@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Canonical per-character BustScale baseline for Xenoblade X Definitive Edition,
-// Switch 2 Edition 2.0.0, main Build ID CECD404955035A51747C746CFA652E10D3EBBBB2.
+// Default BustScaleX/Y/Z percentages from DEF_PcList in Xenoblade X Definitive Edition,
+// Switch 2 Edition 2.0.0 (main Build ID CECD404955035A51747C746CFA652E10D3EBBBB2).
+// They are a checked-in constant so the runtime never reads BDAT to obtain them. A 100% setting
+// restores the corresponding baseline, regardless of the saved value. The table is keyed by the
+// canonical pc_id alone; rows 1..22 describe playable party members, and the Avatar (pc_id 0) has
+// no DEF_PcList row.
 //
-// The values are the DEF_PcList BustScaleX/Y/Z percentages taken once from the audited game data.
-// They are a checked-in constant so the runtime never reads BDAT to obtain them. 100 percent means
-// these values, even when a save carries a different value. The table is keyed by the canonical
-// pc_id alone; rows 1..22 are the playable party roster. The Avatar (pc_id 0) has no DEF_PcList row
-// and is intentionally absent.
-//
-// The source version and Build ID below are provenance, not a compatibility gate. Character
-// proportions are game-level data. A future supported executable reuses this table unless the
-// audited data shows that the original character data changed. Executable hook and memory-layout
-// checks remain separate and still require the supported Build ID.
+// These values describe character data, not executable compatibility. The source version and
+// Build ID below record where the values came from; a later supported executable reuses this
+// table unless the original character data changes. The setter hooks and memory layout are
+// checked against the supported main Build ID separately.
 #pragma once
 #include <array>
 #include <cstdint>
@@ -29,7 +27,7 @@ struct CharacterBaseline {
     std::array<uint8_t, 3> bust;
 };
 
-// Audited DEF_PcList BustScaleX/Y/Z percentages for the party rows.
+// DEF_PcList BustScaleX/Y/Z percentages for the party rows.
 constexpr CharacterBaseline kCharacterBaselines[] = {
     {1, {100, 100, 100}},  {2, {100, 100, 100}},  {3, {100, 100, 100}},
     {4, {100, 100, 100}},  {5, {100, 100, 100}},  {6, {100, 100, 100}},

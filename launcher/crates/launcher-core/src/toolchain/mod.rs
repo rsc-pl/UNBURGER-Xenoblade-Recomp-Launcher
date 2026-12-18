@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Managed host toolchain.
+//! Managed host toolchain for the native Linux pipeline.
 //!
 //! Setup provisions the compiler, shader translator and Proton runner it needs instead of
 //! assuming the player already has them. This module is the single read/provision status surface
-//! for the tools the native Linux pipeline needs:
+//! for the tools this pipeline needs:
 //!
 //! | component | required by | default location |
 //! |---|---|---|
@@ -16,45 +16,52 @@
 //! | UMU | explicit Proton fallback / prefill | PATH |
 //! | GE-Proton | Proton backend | `ProtonManager` |
 //!
+//! Native Windows Setup provisions its own packaged CPython, Zig and win-x64 shader harness in
+//! `setup/native_windows.rs`; this module's status and provisioning plans cover the Linux
+//! pipeline.
+//!
 //! Tools are **shared** and versioned under one configurable root, separated from game installs,
-//! so several games/versions can coexist without duplicating an identical tool. The default root
-//! is `$XDG_DATA_HOME/xenoblade-launcher/tools` (or
-//! `~/.local/share/xenoblade-launcher/tools`); a setting can
-//! point it somewhere else entirely.
+//! so several games and versions can share an identical tool. The default root is
+//! `$XDG_DATA_HOME/xenoblade-launcher/tools` (or `~/.local/share/xenoblade-launcher/tools`); a
+//! setting can point it somewhere else entirely.
 //!
-//! What this module deliberately does **not** do:
+//! Operational behavior:
 //!
-//! * it never runs `sudo`, installs a system package or pipes a shell script into a shell;
-//! * it never claims a component is installed when the probe only found a Windows `.exe`;
-//! * it never invents a download URL. The shader harness is a project release artifact (built
-//!   from the pinned Ryubing revision, see [`HARNESS_*`]); if no artifact is staged, the plan
-//!   says so and names the SHA-256 the artifact must have. Zig has an official upstream URL and
-//!   checksum; the actual download is performed by the release packaging/CI layer documented in
-//!   `docs/BUILD.md`, not silently during a GUI click.
+//! * the module does not run `sudo` or install system packages, and writes only under the
+//!   configurable tools root and its temporary extraction directories;
+//! * executable checks require native Linux ELF files, so a Windows `.exe` is reported as blocked
+//!   or missing instead of treated as an installed Linux component;
+//! * download plans use pinned sources: the shader harness plan names the project release
+//!   artifact built from the pinned Ryubing revision (see [`HARNESS_*`]) and requires its
+//!   generated manifest, and the Zig plan carries the official upstream URL, SHA-256 and size.
+//!   The module reports these plans and performs no network download.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::platform::process::quiet_command;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Version of the shader-harness artifact. The Ampere `SURED.D` decoder/emitter lives in the
-/// assemblies; the apphost is unchanged.
+/// Version of the shader-harness artifact. The Ampere `SURED.D` decoder/emitter is compiled into
+/// the managed assemblies.
 pub const HARNESS_VERSION: &str = "0.3.6-p18";
 /// Main executable inside the harness directory (the .NET apphost is an ELF on linux-x64).
 pub const HARNESS_EXECUTABLE: &str = "spirv_harness";
 /// Generated integrity and compatibility manifest inside the harness directory. The manifest is
 /// produced by `shader-harness/build.sh`; it records the source identity and the SHA-256 of every
-/// bundled file. No single historical archive or executable hash is a production requirement.
+/// bundled file. The manifest, rather than a fixed archive or executable hash, is the production
+/// identity.
 pub const HARNESS_MANIFEST_FILE: &str = "manifest.json";
 /// Launcher-owned record of which installed bundle is selected. The record names the directory
 /// and repeats the manifest identity, so Setup and Play follow the same verified bundle instead of
 /// relying on the version directory name.
 pub const HARNESS_SELECTION_FILE: &str = ".selected.json";
-/// File name of the release bundle (unpacked to the harness version directory). The SHA-256 is
-/// recorded after packaging in a sibling `.sha256` file and inside the manifest; it is not a
-/// historical constant.
+/// File name of the release bundle (unpacked to the harness version directory). The archive
+/// SHA-256 is read from the optional sibling `.sha256` file, and the manifest records each
+/// bundled file's SHA-256.
 pub const HARNESS_ARCHIVE_NAME: &str = "spirv-harness-linux-x64-0.3.6-p18.tar.xz";
 /// Approximate unpacked size of the self-contained artifact, used only for a provisioning
 /// estimate before a bundle has been inspected.
@@ -209,7 +216,10 @@ fn is_safe_manifest_path(path: &str) -> bool {
         .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-/// Zig release matching the package's bundled `zig.exe` (`doc/langref.html`, 0.17.0).
+/// Zig release version used by the official linux-x64 download and matching the Windows
+/// package's bundled `zig.exe`. The linux-x64 archive includes `doc/langref.html`; the
+/// Windows package uses a privacy-repacked archive with documentation removed and source
+/// normalizations applied.
 pub const ZIG_VERSION: &str = "0.17.0";
 /// Official stable download for linux-x64. `index.json` is the source of both values.
 pub const ZIG_URL: &str = "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz";
@@ -650,19 +660,19 @@ impl ToolchainLayout {
         fs::create_dir_all(&tmp).map_err(|error| {
             ToolchainError::Io(format!("could not create {}: {error}", tmp.display()))
         })?;
-        let status = Command::new("tar")
+        let mut command = Command::new("tar");
+        command
             .arg("-xJf")
             .arg(archive)
             .arg("-C")
             .arg(&tmp)
             .arg("--strip-components=1")
             .arg("--no-same-owner")
-            .arg("--no-same-permissions")
-            .status()
-            .map_err(|error| {
-                let _ = fs::remove_dir_all(&tmp);
-                ToolchainError::Io(format!("could not run tar: {error}"))
-            })?;
+            .arg("--no-same-permissions");
+        let status = quiet_command(&mut command).status().map_err(|error| {
+            let _ = fs::remove_dir_all(&tmp);
+            ToolchainError::Io(format!("could not run tar: {error}"))
+        })?;
         if !status.success() {
             let _ = fs::remove_dir_all(&tmp);
             return Err(ToolchainError::Artifact(format!(
@@ -922,16 +932,16 @@ pub fn harness_manifest_from_archive(archive: &Path) -> Result<HarnessManifest, 
             }
         }
     }
-    let output = Command::new("tar")
+    let mut command = Command::new("tar");
+    command
         .arg("-xJf")
         .arg(archive)
         .arg("-O")
         .arg("--wildcards")
-        .arg("*/manifest.json")
-        .output()
-        .map_err(|error| {
-            ToolchainError::Io(format!("could not inspect {}: {error}", archive.display()))
-        })?;
+        .arg("*/manifest.json");
+    let output = quiet_command(&mut command).output().map_err(|error| {
+        ToolchainError::Io(format!("could not inspect {}: {error}", archive.display()))
+    })?;
     if !output.status.success() || output.stdout.is_empty() {
         return Err(ToolchainError::Artifact(format!(
             "{} does not contain a readable harness manifest",
@@ -1618,7 +1628,9 @@ pub fn find_on_path(names: &[&str]) -> Option<PathBuf> {
 }
 
 fn probe_version(program: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    let mut command = Command::new(program);
+    command.args(args);
+    let output = quiet_command(&mut command).output().ok()?;
     let text = String::from_utf8_lossy(&output.stdout);
     let text = if text.trim().is_empty() {
         String::from_utf8_lossy(&output.stderr)
@@ -1766,7 +1778,7 @@ mod tests {
         assert_eq!(harness.state, ToolState::Missing);
         let plan = harness.provision.as_ref().unwrap();
         assert_eq!(plan.source, ProvisionSource::ProjectReleaseArtifact);
-        // The bundle carries its own manifest; there is no historical fixed hash to quote.
+        // The bundle carries its own manifest; there is no fixed hash in the plan.
         assert_eq!(plan.sha256, None);
         // Never invent a URL for its own artifact.
         assert_eq!(plan.url, None);
@@ -1775,7 +1787,7 @@ mod tests {
         let zig_plan = zig.provision.as_ref().unwrap();
         assert_eq!(zig_plan.url.as_deref(), Some(ZIG_URL));
         assert_eq!(zig_plan.sha256.as_deref(), Some(ZIG_SHA256));
-        // spirv-val is deliberately not required (package mode --no-val).
+        // spirv-val is not required (package mode --no-val).
         assert_eq!(
             report.tool(ToolId::SpirvVal).unwrap().state,
             ToolState::NotRequired

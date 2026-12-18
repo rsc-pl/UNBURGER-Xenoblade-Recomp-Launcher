@@ -1188,28 +1188,38 @@ fn quick_nav<'a>(app: &'a App, label: &str, tab: Tab) -> Element<'a, Message> {
 fn backend_choices<'a>(app: &'a App) -> Element<'a, Message> {
     let scale = app.prefs.scale;
     let mut selection = Row::new().spacing(scale * 8.0).align_y(Alignment::Center);
-    // XB3 has no Windows/Zig link: showing a Proton radio would promise an artifact Setup cannot
-    // produce. Its backend row names the one real target instead.
-    if app.selected_game == crate::model::GameKind::Xc3 {
+    // XB3 has no Windows/Zig link: on a Linux host, showing a Proton radio would promise an
+    // artifact Setup cannot produce. Its backend row names the one real target instead.
+    if app.selected_game == crate::model::GameKind::Xc3 && app.host_is_linux {
         selection = selection.push(
             text("Native Linux (x86_64-unknown-linux-gnu → xc3_boot) · the only XB3 target")
                 .size(scale * 12.5),
         );
         return selection.into();
     }
-    for (id, label) in [
-        (BackendId::Proton, "Proton (Windows x86_64-gnu)"),
-        (
-            BackendId::NativeLinux,
-            "Native Linux (x86_64-unknown-linux-gnu)",
-        ),
-    ] {
-        let selected = app.selected_backend == id;
+    // Proton and the native ELF are Linux execution routes. A Windows host runs the native PE
+    // directly, so it has one choice and no compatibility runner.
+    let choices: &[(BackendId, &str)] = if app.host_is_linux {
+        &[
+            (BackendId::Proton, "Proton (Windows x86_64-gnu)"),
+            (
+                BackendId::NativeLinux,
+                "Native Linux (x86_64-unknown-linux-gnu)",
+            ),
+        ]
+    } else {
+        &[(
+            BackendId::NativeWindows,
+            "Native Windows (x86_64-pc-windows-native)",
+        )]
+    };
+    for (id, label) in choices {
+        let selected = app.selected_backend == *id;
         let mark = if selected { "●" } else { "○" };
         selection = selection.push(
             button(text(format!("{mark} {label}")).size(scale * 12.5))
                 .padding(Padding::from([scale * 5.0, scale * 9.0]))
-                .on_press(Message::BackendSelected(id)),
+                .on_press(Message::BackendSelected(*id)),
         );
     }
     selection.into()
@@ -2030,14 +2040,14 @@ fn xc3_translation_card(app: &App, number: usize) -> Element<'_, Message> {
     }
     col = col.push(
         text(format!(
-            "Selected: {}. The provider validates the archive and applies its IPS32 to the patched ExeFS before lift; Setup owns that mutation, so there is no separate Install button.",
+            "Selected: {}. Setup checks compatibility with your game version, installs the translation, applies the executable patch before recompiling and selects the Japanese text slot.",
             app.translation.selection.label()
         ))
         .size(scale * 11.0)
         .color(muted(app)),
     );
     col = col.push(
-        text("The official voice-subtitle pack belongs to XB2 and is never installed into an XB3 root. The vanilla exefs/ and romfs/ are only read; the source tree is never modified.")
+        text("The official voice-subtitle pack belongs to XB2 and is not installed into an XB3 root. The vanilla exefs/ and romfs/ are only read.")
             .size(scale * 11.0)
             .color(muted(app)),
     );
@@ -2152,7 +2162,7 @@ fn xc1_translation_card(app: &App, number: usize) -> Element<'_, Message> {
         .color(muted(app)),
     );
     col = col.push(
-        text("A Switch 1 archive (romfs/bdat/gb, no IPS) is rejected and is never converted. The vanilla exefs/ and romfs/ are only read.")
+        text("A Switch 1 archive (romfs/bdat/gb, no IPS) is rejected. The vanilla exefs/ and romfs/ are only read.")
             .size(scale * 11.0)
             .color(muted(app)),
     );
@@ -2267,7 +2277,7 @@ fn xcx_translation_card(app: &App, number: usize) -> Element<'_, Message> {
         .color(muted(app)),
     );
     col = col.push(
-        text("A Switch 1 archive (romfs/bdat, no IPS) is rejected and is never converted. The vanilla exefs/ and romfs/ are only read.")
+        text("A Switch 1 archive (romfs/bdat, no IPS) is rejected. The vanilla exefs/ and romfs/ are only read.")
             .size(scale * 11.0)
             .color(muted(app)),
     );
@@ -3370,7 +3380,7 @@ fn upscaler_card(app: &App) -> Element<'_, Message> {
         );
     } else {
         col = col.push(
-            text("DLSS and FSR for a Proton installation use the Windows runtime libraries. The launcher downloads the official packages, verifies each SHA-256 and installs them under upscalers/.")
+            text("DLSS and FSR for a Windows target (Proton or native Windows) use the Windows runtime libraries. The launcher downloads the official packages, verifies each SHA-256 and installs them under upscalers/.")
                 .size(scale * 11.0)
                 .color(muted(app)),
         );
@@ -4345,6 +4355,9 @@ fn mods_page(app: &App) -> Element<'_, Message> {
     content = content.push(pick_row);
 
     content = content.push(unburger_download_card(app));
+    if app.selected_game == crate::model::GameKind::Xc2 {
+        content = content.push(texture_packs_card(app));
+    }
 
     if app.mods.snapshot.mods.is_empty() {
         content = content.push(
@@ -4406,6 +4419,240 @@ fn mods_page(app: &App) -> Element<'_, Message> {
     }
 
     card(app, "Mods", content.into())
+}
+
+fn texture_packs_card(app: &App) -> Element<'_, Message> {
+    let scale = app.prefs.scale;
+    let page = &app.texture_packs;
+    let mut body = Column::new().spacing(scale * 5.0).width(Fill);
+    body = body.push(code_line(
+        app,
+        "texture packs",
+        &page.dir.display().to_string(),
+    ));
+    body = body.push(
+        text(if page.enabled {
+            "Texture replacement is enabled in [pbr] tex_override. The runtime scans this folder at the next game start; the in-game T3 checkbox can still toggle it live."
+        } else {
+            "Texture replacement is off by default. Enable Texture replacement (T3) in In-Game Features and save before starting the game; the folder is not read until then."
+        })
+        .size(scale * 11.5)
+        .color(muted(app)),
+    );
+    body = body.push(
+        row![
+            button(text("Rescan texture packs").size(scale * 12.0))
+                .style(theme::secondary_button(app.tokens()))
+                .padding(Padding::from([scale * 4.0, scale * 8.0]))
+                .on_press(Message::TexturePacksRescan),
+            button(text("Open folder").size(scale * 12.0))
+                .style(theme::secondary_button(app.tokens()))
+                .padding(Padding::from([scale * 4.0, scale * 8.0]))
+                .on_press(Message::TexturePacksOpenFolder),
+        ]
+        .spacing(scale * 6.0)
+        .align_y(Alignment::Center),
+    );
+    if let Some(error) = &page.error {
+        body = body.push(error_text(app, error));
+    }
+    if let Some(notice) = &page.notice {
+        body = body.push(text(notice.clone()).size(scale * 11.0).color(muted(app)));
+    }
+    if !page.loaded {
+        body = body.push(
+            text("The pack folder is not scanned at launcher startup. Press Rescan texture packs to list packs, conflicts and loose files.")
+                .size(scale * 11.5)
+                .color(muted(app)),
+        );
+    } else if let Some(snapshot) = &page.snapshot {
+        if !snapshot.exists {
+            body = body.push(
+                text(format!(
+                    "{} does not exist yet. Create pack folders there and press Rescan texture packs.",
+                    snapshot.root.display()
+                ))
+                .size(scale * 11.5)
+                .color(muted(app)),
+            );
+        } else {
+            if snapshot.order_error.is_some() {
+                body = body.push(text(
+                    "_order.json is malformed; unlisted packs fall back to pack.json until the next change rewrites it."
+                ).size(scale * 11.0).color(muted(app)));
+            }
+            let mut list = Column::new().spacing(scale * 8.0).width(Fill);
+            if snapshot.packs.is_empty() {
+                list = list.push(
+                    text("No pack folders found below this directory.")
+                        .size(scale * 12.0)
+                        .color(muted(app)),
+                );
+            }
+            for pack in &snapshot.packs {
+                list = list.push(texture_pack_row(app, pack));
+            }
+            if !snapshot.packs.is_empty() {
+                body = body.push(card(
+                    app,
+                    "Texture packs, highest priority first",
+                    list.into(),
+                ));
+            } else {
+                body = body.push(list);
+            }
+
+            if !snapshot.conflicts.is_empty() {
+                let mut conflicts = Column::new().spacing(scale * 4.0).width(Fill);
+                for conflict in &snapshot.conflicts {
+                    let others = conflict
+                        .others
+                        .iter()
+                        .map(|item| format!("{}/{}", item.source, item.file))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    conflicts = conflicts.push(
+                        text(format!(
+                            "{}: {}/{} wins over {}",
+                            conflict.hash, conflict.winner.source, conflict.winner.file, others
+                        ))
+                        .size(scale * 11.0),
+                    );
+                }
+                body = body.push(card(app, "Texture conflicts", conflicts.into()));
+            }
+
+            if !snapshot.root_loose.is_empty() {
+                let mut loose = Column::new().spacing(scale * 3.0).width(Fill);
+                for file in &snapshot.root_loose {
+                    let kind = if file.recognized {
+                        if file.is_dds {
+                            "DDS override"
+                        } else {
+                            "PNG override"
+                        }
+                    } else {
+                        "ignored by the runtime"
+                    };
+                    loose = loose.push(
+                        text(format!("{} · {} · {} bytes", file.name, kind, file.bytes))
+                            .size(scale * 11.0),
+                    );
+                }
+                body = body.push(card(
+                    app,
+                    "Root loose files (highest priority)",
+                    loose.into(),
+                ));
+            }
+            if snapshot.packs.is_empty() && snapshot.root_loose.is_empty() {
+                body = body.push(
+                    text("No pack folders or loose override files found.")
+                        .size(scale * 11.5)
+                        .color(muted(app)),
+                );
+            }
+        }
+    }
+    card(app, "Texture packs (Xenoblade 2)", body.into())
+}
+
+fn texture_pack_row<'a>(
+    app: &'a App,
+    pack: &'a launcher_core::texture_packs::TexturePack,
+) -> Element<'a, Message> {
+    let scale = app.prefs.scale;
+    let mut row = Column::new().spacing(scale * 3.0).width(Fill);
+    let rank = match pack.rank {
+        Some(rank) => format!("#{rank}"),
+        None => "(disabled)".into(),
+    };
+    let title = if pack.version.is_empty() {
+        format!("{} {} ({})", rank, pack.name, pack.folder)
+    } else {
+        format!("{} {} v{} ({})", rank, pack.name, pack.version, pack.folder)
+    };
+    row = row.push(text(title).size(scale * 12.5));
+    let mut details = format!(
+        "{} DDS · {} PNG · {} unique hash(es) · {} bytes · pack.json priority {}",
+        pack.dds_count, pack.png_count, pack.unique_hashes, pack.bytes, pack.priority
+    );
+    if !pack.author.is_empty() {
+        details.push_str(&format!(" · author {}", pack.author));
+    }
+    if !pack.map_res.is_empty() {
+        details.push_str(&format!(" · map {}", pack.map_res));
+    }
+    row = row.push(text(details).size(scale * 11.0).color(muted(app)));
+    if !pack.description.is_empty() {
+        row = row.push(text(pack.description.clone()).size(scale * 11.0));
+    }
+    if let Some(error) = &pack.pack_json_error {
+        row = row.push(error_text(app, &format!("pack.json: {error}")));
+    } else if !pack.pack_json_present {
+        row = row.push(
+            text("No pack.json; folder name, priority 0 and enabled state are used.")
+                .size(scale * 10.8)
+                .color(muted(app)),
+        );
+    }
+    if !pack.has_overrides() {
+        row = row.push(
+            text("No .dds or .png files with a 16-hex hash prefix were found.")
+                .size(scale * 10.8)
+                .color(muted(app)),
+        );
+    }
+    if pack.order_listed && !pack.declared_enabled && pack.enabled {
+        row = row.push(
+            text("pack.json says disabled, but _order.json lists this pack and wins.")
+                .size(scale * 10.8)
+                .color(muted(app)),
+        );
+    }
+    let toggle_folder = pack.folder.clone();
+    let up_folder = pack.folder.clone();
+    let down_folder = pack.folder.clone();
+    let mut controls = Row::new()
+        .spacing(scale * 6.0)
+        .align_y(Alignment::Center)
+        .push(
+            checkbox(pack.enabled)
+                .style(theme::checkbox_style(app.tokens()))
+                .label("Enabled")
+                .on_toggle(move |value| Message::TexturePackToggle(toggle_folder.clone(), value)),
+        );
+    controls = controls.push(
+        button(text("Up").size(scale * 12.0))
+            .style(theme::secondary_button(app.tokens()))
+            .padding(Padding::from([scale * 3.0, scale * 7.0]))
+            .on_press_maybe(
+                (pack.enabled && pack.rank != Some(1))
+                    .then_some(Message::TexturePackMove(up_folder, true)),
+            ),
+    );
+    let enabled_count = app
+        .texture_packs
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.enabled_count())
+        .unwrap_or(0);
+    let at_bottom = pack.rank == Some(enabled_count);
+    controls = controls.push(
+        button(text("Down").size(scale * 12.0))
+            .style(theme::secondary_button(app.tokens()))
+            .padding(Padding::from([scale * 3.0, scale * 7.0]))
+            .on_press_maybe(
+                (pack.enabled && !at_bottom)
+                    .then_some(Message::TexturePackMove(down_folder, false)),
+            ),
+    );
+    row = row.push(controls);
+    container(row)
+        .padding(Padding::from([scale * 7.0, scale * 9.0]))
+        .style(theme::subcard_style(app.tokens()))
+        .width(Fill)
+        .into()
 }
 
 fn mod_row<'a>(app: &'a App, item: &'a ModItem) -> Element<'a, Message> {
@@ -4589,7 +4836,10 @@ fn mod_row<'a>(app: &'a App, item: &'a ModItem) -> Element<'a, Message> {
 
 fn compatibility_page(app: &App) -> Element<'_, Message> {
     let scale = app.prefs.scale;
-    let native = app.selected_backend == BackendId::NativeLinux;
+    let native = matches!(
+        app.selected_backend,
+        BackendId::NativeLinux | BackendId::NativeWindows
+    );
     let mut facts = Column::new().spacing(scale * 4.0);
     facts = facts.push(code_line(
         app,
@@ -4718,12 +4968,11 @@ fn compatibility_page(app: &App) -> Element<'_, Message> {
     page = page.push(backend_capability_card(app));
     page = page.push(compatibility_readiness_card(app));
     if native {
-        // Hide the Proton/UMU surface for the native backend. It is not disabled: the selected
-        // execution path simply has no runner, prefix or GE-Proton version.
+        // Native backends do not use a Proton/UMU runner, prefix or GE-Proton version.
         page = page.push(card(
             app,
             "Proton / UMU",
-            text("The selected native Linux backend does not use Proton, UMU, GE-Proton or a Wine prefix. Those sections are hidden.")
+            text("The selected native backend does not use Proton, UMU, GE-Proton or a Wine prefix. Those sections are hidden.")
                 .size(scale * 12.0)
                 .color(muted(app))
                 .into(),

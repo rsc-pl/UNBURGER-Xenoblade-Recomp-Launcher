@@ -9,6 +9,21 @@ if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
 endif()
 project(nxrt C CXX)
 
+# Windows builds record source paths in strings that reach the binary: __FILE__ in the audio renderer's
+# diagnostic messages and the debug/diagnostic file table. Map source and build directories to
+# neutral prefixes on Windows.
+if(WIN32)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        add_compile_options(
+            "-fmacro-prefix-map=${CMAKE_SOURCE_DIR}=/build/source"
+            "-fmacro-prefix-map=${CMAKE_BINARY_DIR}=/build/out")
+    elseif(MSVC)
+        add_compile_options(
+            "/pathmap:${CMAKE_SOURCE_DIR}=/build/source"
+            "/pathmap:${CMAKE_BINARY_DIR}=/build/out")
+    endif()
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -61,6 +76,9 @@ endif()
 
 file(GLOB_RECURSE NXRT_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/gfx/")   # the graphics shell is its own library (cmake/gfx.cmake)
+# DllMain for the per-title Windows runtime DLL: added explicitly to those WIN32 targets only, never to
+# the shared library, so the Linux build and a core-only Windows build do not compile it.
+list(FILTER NXRT_SOURCES EXCLUDE REGEX "/src/core/windows_dll_entry\\.cpp$")
 add_library(nxrt STATIC ${NXRT_SOURCES})
 target_include_directories(nxrt PUBLIC include)
 if(EXISTS "${NXRT_RECOMP_INCLUDE}")
@@ -76,6 +94,31 @@ if(WIN32)
         list(APPEND NXRT_WIN32_LIBS xaudio2)
     endif()
     target_link_libraries(nxrt PUBLIC ${NXRT_WIN32_LIBS})
+    # opus (BSD-3-Clause) for the hwopus decoder (src/services/misc.cpp). misc.cpp enables the
+    # decoder from __has_include(<opus/opus.h>), so the header and the library must both be
+    # present; NXRT_HAVE_LIBOPUS records the configure decision and matches that test. NXRT_OPUS_ROOT
+    # names a static x64 install (include/opus, lib/opus.lib) from vcpkg or a source build; without
+    # one the service returns silence. The defaults are the x64-windows-static tree of a vcpkg
+    # checkout and of $VCPKG_ROOT.
+    set(NXRT_OPUS_ROOT "" CACHE PATH
+        "static x64 install with opus (include/opus, lib/opus.lib); empty: try the vcpkg defaults")
+    set(_nxrt_opus_roots "${NXRT_OPUS_ROOT}" "C:/vcpkg/installed/x64-windows-static")
+    if(DEFINED ENV{VCPKG_ROOT})
+        list(APPEND _nxrt_opus_roots "$ENV{VCPKG_ROOT}/installed/x64-windows-static")
+    endif()
+    list(TRANSFORM _nxrt_opus_roots APPEND "/include" OUTPUT_VARIABLE _nxrt_opus_inc)
+    list(TRANSFORM _nxrt_opus_roots APPEND "/lib" OUTPUT_VARIABLE _nxrt_opus_lib)
+    find_path(NXRT_OPUS_INCLUDE opus/opus.h PATHS ${_nxrt_opus_inc} NO_DEFAULT_PATH)
+    find_library(NXRT_OPUS_LIB NAMES opus PATHS ${_nxrt_opus_lib} NO_DEFAULT_PATH)
+    if(NXRT_OPUS_INCLUDE AND NXRT_OPUS_LIB)
+        message(STATUS "nxrt: opus ${NXRT_OPUS_LIB} (hwopus decoder)")
+        target_include_directories(nxrt SYSTEM PRIVATE "${NXRT_OPUS_INCLUDE}")
+        target_link_libraries(nxrt PUBLIC "${NXRT_OPUS_LIB}")
+        target_compile_definitions(nxrt PRIVATE NXRT_HAVE_LIBOPUS=1)
+    else()
+        message(STATUS "nxrt: opus not found (looked in: ${_nxrt_opus_roots}): hwopus decodes silence")
+        target_compile_definitions(nxrt PRIVATE NXRT_HAVE_LIBOPUS=0)
+    endif()
 else()
     # the compat shim (src/core/win_compat*.cpp) runs on pthreads, dlfcn and the /proc + signal primitives of libc
     find_package(Threads REQUIRED)
@@ -192,6 +235,110 @@ if(NXRT_BUILD_GAMES)
         add_subdirectory(games/${_game})
     endforeach()
 endif()
+
+# Per-title runtime DLLs for the native Windows product build: one DLL per title holds the shared
+# runtime, the title boot body and the title game module. The three per-title functions in
+# include/nxrt/rt_abi.h are control entries. The exported ABI has eighteen names in total: those
+# three control functions plus twelve shared helper functions and three flat-table data entries
+# that cmake/windows_dll.cmake lists. The player's executable keeps the lifted modules and the
+# stub. The Linux build is untouched: this block runs on WIN32 after the graphics shell and the game
+# modules exist.
+if(WIN32 AND TARGET nxrt_gfx AND NXRT_BUILD_GAMES)
+    include(cmake/windows_dll.cmake)
+    set(NXRT_RUNTIME_BUILD_STAMP "dev" CACHE STRING "Build stamp the runtime DLL reports to its stub")
+    set(NXRT_MAP_PRIVATE_PREFIXES "" CACHE STRING "Extra absolute prefixes to replace in runtime DLL maps (semicolon list)")
+    set(_nxrt_dll_includes
+        "${CMAKE_CURRENT_SOURCE_DIR}/games"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/play"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/nvn"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/nvn/third_party")
+
+    if("xc2ns2" IN_LIST NXRT_GAMES)
+        nxrt_xc2_nav_source(_nxrt_xc2_nav)
+        nxrt_add_runtime_dll(xc2_rt
+            OUTPUT_NAME xc2_rt
+            SOURCES
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_boot.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/x2_audio301.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/x2_opus301.cpp"
+                "${_nxrt_xc2_nav}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_nav_mesh.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_party_overlay.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_party_switch.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_prompts.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_game_state.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_gfx_enhance.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_toon_grad.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/xc2_wardrobe.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/voice/xc2_voice_db.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/voice/xc2_voice_director.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/voice/xc2_voice_hooks.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/voice/xc2_voice_overlay.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src/voice/xc2_voice_renderer.cpp"
+            LIBRARIES nxrt_game_xc2ns2_core
+            DEFINITIONS
+                XC2_MODULES_7=1
+                "XC2_BUILD_STAMP=\"${NXRT_RUNTIME_BUILD_STAMP}\"")
+        target_include_directories(xc2_rt PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc2/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/games/xc2ns2"
+            ${_nxrt_dll_includes})
+    endif()
+
+    if("xc3ns2" IN_LIST NXRT_GAMES)
+        nxrt_xc3_boot_source(_nxrt_xc3_boot)
+        nxrt_add_runtime_dll(xc3_rt
+            OUTPUT_NAME xc3_rt
+            SOURCES
+                "${_nxrt_xc3_boot}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src/xc3_fixes.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src/x2_audio301.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src/x2_opus301.cpp"
+            LIBRARIES nxrt_game_xc3ns2_core
+            DEFINITIONS
+                XC2_MODULES_7=1
+                "XC2_BUILD_STAMP=\"${NXRT_RUNTIME_BUILD_STAMP}\"")
+        target_include_directories(xc3_rt PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/games/xc3ns2"
+            ${_nxrt_dll_includes})
+    endif()
+
+    if("xc1de" IN_LIST NXRT_GAMES)
+        nxrt_add_runtime_dll(xc1_rt
+            OUTPUT_NAME xc1_rt
+            SOURCES
+                "${CMAKE_CURRENT_SOURCE_DIR}/targets/xc1de/native/xc1_boot.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src/x2_audio301.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src/x2_opus301.cpp"
+            LIBRARIES nxrt_game_xc1de_core
+            DEFINITIONS
+                "XC1_BUILD_STAMP=\"${NXRT_RUNTIME_BUILD_STAMP}\"")
+        target_include_directories(xc1_rt PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/games/xc1de"
+            ${_nxrt_dll_includes})
+    endif()
+
+    if("xcxns2" IN_LIST NXRT_GAMES)
+        nxrt_add_runtime_dll(xcx_rt
+            OUTPUT_NAME xcx_rt
+            SOURCES
+                "${CMAKE_CURRENT_SOURCE_DIR}/targets/xcxns2/native/xcx_boot.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src/x2_audio301.cpp"
+                "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src/x2_opus301.cpp"
+            LIBRARIES nxrt_game_xcxns2_core
+            DEFINITIONS
+                "XCX_BUILD_STAMP=\"${NXRT_RUNTIME_BUILD_STAMP}\""
+                NXRT_XCX_HAVE_ZSTD=1)
+        target_include_directories(xcx_rt PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/xc3/src"
+            "${CMAKE_CURRENT_SOURCE_DIR}/games/xcxns2"
+            ${_nxrt_dll_includes})
+    endif()
+endif()
+
 
 # One graphics test executable per title adapter, created after the modules exist (see nxrt_gfx_add_title_tests in
 # cmake/gfx.cmake). Each links only its own module, so a title that names another title's symbol fails at link time

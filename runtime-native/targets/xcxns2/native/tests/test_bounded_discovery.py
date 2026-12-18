@@ -94,20 +94,30 @@ def copy_package(source: Path, destination: Path) -> Path:
     return destination
 
 
-def apply_patch(package: Path, patcher) -> None:
-    """Bring the copy to the pinned corrected state, accepting an already-patched source."""
+def apply_patch(package: Path, patcher) -> str:
+    """Bring the copy to the pinned corrected state, accepting a base or corrected source.
+
+    The installed package may be the pristine v0.4.0 base or the shared managed-payload base
+    (which already carries the XC3 corrections). Each pinned base has its own diff and result;
+    return the result hash the copy ended at.
+    """
     source_file = package / "program.py"
-    text = source_file.read_text(encoding="utf-8")
-    current = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    upstream, result = patcher.CORRECTION[3], patcher.CORRECTION[4]
-    if current == result:
-        return
-    if current != upstream:
-        fail("the copied lifter is the pinned source or result", current)
-    out = patcher.patched_text(text, PATCH.read_text(encoding="utf-8"))
-    if hashlib.sha256(out.encode("utf-8")).hexdigest() != result:
-        fail("the maintained patch produces the pinned result")
-    source_file.write_text(out, encoding="utf-8")
+    source_bytes = source_file.read_bytes()
+    text = source_bytes.decode("utf-8")
+    current = hashlib.sha256(source_bytes).hexdigest()
+    for correction in patcher.CORRECTIONS:
+        if current == correction[5]:
+            return correction[5]
+        if current != correction[4]:
+            continue
+        out = patcher.patched_text(text, patcher.read_patch(correction))
+        encoded = out.encode("utf-8")
+        if hashlib.sha256(encoded).hexdigest() != correction[5]:
+            fail("the maintained patch produces the pinned result for %s" % correction[0])
+        source_file.write_bytes(encoded)
+        return correction[5]
+    fail("the copied lifter is the pinned source or result", current)
+    return ""
 
 
 def make_image(package_name: str):
@@ -223,8 +233,8 @@ def main() -> int:
         original_root.mkdir()
         copy_package(source, patched_root / "nxrecomp")
         copy_package(source, original_root / "nxrecomp_orig")
-        apply_patch(patched_root / "nxrecomp", patcher)
-        if sha256_file(patched_root / "nxrecomp" / "program.py") != patcher.CORRECTION[4]:
+        result_hash = apply_patch(patched_root / "nxrecomp", patcher)
+        if sha256_file(patched_root / "nxrecomp" / "program.py") != result_hash:
             fail("the patched copy carries the pinned result")
 
         sys.path.insert(0, str(patched_root))

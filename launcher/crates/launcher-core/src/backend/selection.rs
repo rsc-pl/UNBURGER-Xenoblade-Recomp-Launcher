@@ -19,8 +19,8 @@
 //! 4. Steam Proton: **only** when the user explicitly chose the Steam backend;
 //! 5. a plain `wine` fallback.
 //!
-//! There is never a silent Steam Experimental selection. A missing managed runner is reported as
-//! unavailable rather than replaced by a different Proton behind the player's back.
+//! Steam Proton is selected only when requested explicitly. A missing managed runner does not
+//! trigger a fallback to Steam Proton.
 //!
 //! ## Prefix layout
 //!
@@ -747,7 +747,7 @@ pub fn resolve(inputs: &SelectionInputs) -> Result<CompatSelection, SelectionErr
         return Ok(selection);
     }
 
-    // 4. Steam Proton only after an explicit choice. Never a silent Experimental fallback.
+    // 4. Steam Proton only after an explicit choice.
     if inputs.steam_explicit {
         let options = ProtonOptions {
             proton_dir: inputs.proton_dir.clone(),
@@ -786,7 +786,7 @@ pub fn resolve(inputs: &SelectionInputs) -> Result<CompatSelection, SelectionErr
         ));
     }
 
-    // 5. Plain wine is a last resort, not a Proton replacement.
+    // 5. Plain wine fallback as a last resort.
     if let Some(wine) = wine_on_host(inputs) {
         let mut selection = base_selection(
             inputs,
@@ -1121,6 +1121,7 @@ mod tests {
         assert!(!again.created);
     }
 
+    #[cfg(unix)]
     #[test]
     fn legacy_prefix_is_copied_once_and_saves_are_preserved() {
         let root = TempDir::new("migrate");

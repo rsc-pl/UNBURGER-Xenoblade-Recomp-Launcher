@@ -629,26 +629,47 @@ bool try_upgrade_ns1_wismt(const std::wstring& mod_path, uint64_t mod_size,
                            const std::wstring& vanilla_ard, const ArhEntryInfo& stock_ent,
                            svc::WismtTransplantResult& out, std::string* reason = nullptr,
                            bool strict = true) {
-    if (mod_size < 0x40 || stock_ent.comp < 0x40) return false;
+    auto fail = [&](std::string msg) {
+        if (reason) *reason = std::move(msg);
+        return false;
+    };
+    if (mod_size < 0x40 || stock_ent.comp < 0x40) return fail("too small");
 
     std::vector<uint8_t> mod_hdr_buf;
-    if (!read_host_range(mod_path, 0, std::min<uint64_t>(mod_size, 65536ull), mod_hdr_buf)) return false;
+    if (!read_host_range(mod_path, 0, std::min<uint64_t>(mod_size, 65536ull), mod_hdr_buf)) {
+        return fail("mod header read failed");
+    }
     svc::DrsmHeaderInfo mod_hdr{};
-    if (!svc::parse_drsm_header(mod_hdr_buf.data(), mod_hdr_buf.size(), mod_hdr)) return false;
-    if (!svc::is_ns1_drsm_flags(mod_hdr.flags)) return false;  // already Switch 2: no-op
-    if (mod_hdr.prefix_bytes() > mod_size) return false;
+    if (!svc::parse_drsm_header(mod_hdr_buf.data(), mod_hdr_buf.size(), mod_hdr)) {
+        return fail("unrecognized DRSM header");
+    }
+    if (!svc::is_ns1_drsm_flags(mod_hdr.flags)) {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "already ns2 flags=0x%x", mod_hdr.flags);
+        return fail(buf);  // already Switch 2: no-op
+    }
+    if (mod_hdr.prefix_bytes() > mod_size) return fail("mod prefix exceeds file size");
 
     std::vector<uint8_t> stock_hdr_buf;
     if (!read_host_range(vanilla_ard, stock_ent.offset, std::min<uint64_t>(stock_ent.comp, 65536ull), stock_hdr_buf)) {
-        return false;
+        return fail("stock header read failed");
     }
     svc::DrsmHeaderInfo stock_hdr{};
-    if (!svc::parse_drsm_header(stock_hdr_buf.data(), stock_hdr_buf.size(), stock_hdr)) return false;
-    if (svc::is_ns1_drsm_flags(stock_hdr.flags) || stock_hdr.prefix_bytes() > stock_ent.comp) return false;
+    if (!svc::parse_drsm_header(stock_hdr_buf.data(), stock_hdr_buf.size(), stock_hdr)) {
+        return fail("unrecognized stock DRSM header");
+    }
+    if (svc::is_ns1_drsm_flags(stock_hdr.flags)) {
+        char buf[36];
+        std::snprintf(buf, sizeof buf, "stock donor not ns2 flags=0x%x", stock_hdr.flags);
+        return fail(buf);
+    }
+    if (stock_hdr.prefix_bytes() > stock_ent.comp) return fail("stock prefix exceeds entry size");
 
     std::vector<uint8_t> mod_prefix, stock_prefix;
-    if (!read_host_range(mod_path, 0, mod_hdr.prefix_bytes(), mod_prefix)) return false;
-    if (!read_host_range(vanilla_ard, stock_ent.offset, stock_hdr.prefix_bytes(), stock_prefix)) return false;
+    if (!read_host_range(mod_path, 0, mod_hdr.prefix_bytes(), mod_prefix)) return fail("mod prefix read failed");
+    if (!read_host_range(vanilla_ard, stock_ent.offset, stock_hdr.prefix_bytes(), stock_prefix)) {
+        return fail("stock prefix read failed");
+    }
 
     return svc::transplant_wismt_shaders(mod_prefix.data(), mod_prefix.size(),
                                          stock_prefix.data(), stock_prefix.size(), out, reason, strict);
@@ -1131,7 +1152,11 @@ void apply_wardrobe_mods(Node& root, const std::filesystem::path& host_abs,
                             }
                         }
                     } else if (!reject_reason.empty()) {
-                        wismt_status = "kept(" + reject_reason + ")";
+                        if (reject_reason.rfind("already ns2 ", 0) == 0) {
+                            wismt_status = "raw(" + reject_reason.substr(8) + ")";
+                        } else {
+                            wismt_status = "kept(" + reject_reason + ")";
+                        }
                     }
                 }
                 insert_virtual_file(root, "model/" + slot_id + ".wismt", serve_wismt_host, serve_wismt_size);

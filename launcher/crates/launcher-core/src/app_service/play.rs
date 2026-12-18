@@ -8,9 +8,9 @@
 //! 2. the backend resolves a [`LaunchPlan`] (`program`, `args`, `cwd`, `env`);
 //! 3. the service starts exactly that plan through the platform process host (Unix process
 //!    group, Windows Job Object), with piped stdout/stderr;
-//! 4. both streams are written to `work/logs/play-<stamp>.log` (the session log, also the
-//!    runtime's `NXRT_LOG`) and `work/logs/play-<stamp>.err.txt`, and their last lines are
-//!    published in an immutable [`PlaySnapshot`] for the view layer to poll;
+//! 4. both streams are written to `play-<stamp>.log` (the session log, also the runtime's
+//!    `NXRT_LOG`) and `play-<stamp>.err.txt` in the target's log directory, and their last lines
+//!    are published in an immutable [`PlaySnapshot`] for the view layer to poll;
 //! 5. the service reports `Running` / `Complete` / `Failed` / `Cancelled` and the exit code.
 //!
 //! Stop is narrow: only the process tree created by this session is terminated. Unix signals the
@@ -40,8 +40,9 @@ pub const PLAY_TAIL_LINES: usize = 200;
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
 const TERM_GRACE: Duration = Duration::from_millis(500);
 
-/// Everything the service needs to start a session. Consent is an explicit boolean because the
-/// current directory is never treated as consent.
+/// Everything the service needs to start a session. `install_root_explicit` records whether the
+/// player selected the install root or supplied `XC2_INSTALL_ROOT`; the current directory is not
+/// selected automatically.
 #[derive(Clone)]
 pub struct PlaySessionConfig {
     pub target: LaunchTarget,
@@ -57,7 +58,7 @@ pub struct PlaySessionConfig {
 /// starts and then fails is reported through [`PlaySnapshot`] instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlayStartError {
-    /// No explicitly chosen install root. The current directory is not consent.
+    /// No explicitly chosen install root. The current directory is not selected automatically.
     NoConsent(String),
     /// The executable (package) or developer script (checkout) does not exist.
     ExecutableMissing(String),
@@ -121,7 +122,8 @@ pub struct PlaySnapshot {
     pub backend: Option<BackendId>,
     pub pid: Option<u32>,
     pub exit_code: Option<i32>,
-    /// `work/logs/play-<stamp>.log` (session/runtime log) and `.err.txt` (stderr).
+    /// `play-<stamp>.log` (session/runtime log) and `play-<stamp>.err.txt` (stderr) in the
+    /// target's log directory.
     pub log_path: PathBuf,
     pub stderr_path: PathBuf,
     pub log_tail: Vec<String>,
@@ -185,13 +187,13 @@ impl fmt::Debug for PlaySession {
 }
 
 impl PlaySession {
-    /// Start the process described by `config`. All validation (consent, executable, backend
-    /// capability, plan, spawn) happens before this returns, so a rejected start leaves no
-    /// child process behind.
+    /// Start the process described by `config`. All validation (explicit install root,
+    /// executable, backend capability, plan, spawn) happens before this returns, so a rejected
+    /// start leaves no child process behind.
     pub fn start(config: PlaySessionConfig) -> Result<Self, PlayStartError> {
         if !config.install_root_explicit {
             return Err(PlayStartError::NoConsent(format!(
-                "Play needs an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker); {} is not consent",
+                "Play needs an explicitly chosen install root. Select a folder or set XC2_INSTALL_ROOT; the current directory ({}) is not selected automatically.",
                 config.install_root.display()
             )));
         }
@@ -213,7 +215,8 @@ impl PlaySession {
             ));
         }
         // Create the per-install prefix (and copy a legacy `<install>/prefix` once) before the
-        // process starts. This is the only place Play can create host state; `plan` stays pure.
+        // process starts. This is the only backend call that creates host state; `plan` stays
+        // pure.
         let prefix_state = config
             .backend
             .prepare(&config.target)
@@ -361,7 +364,7 @@ impl PlaySession {
         self.inner.lock().clone()
     }
 
-    /// Ask the worker to stop only this session's process group. Idempotent.
+    /// Ask the worker to stop only this session's process tree. Idempotent.
     pub fn cancel(&self) {
         self.inner.cancel.store(true, Ordering::SeqCst);
         let mut snapshot = self.inner.lock();
@@ -744,8 +747,10 @@ fn finalize(
 }
 
 fn terminate(child: &mut ManagedChild) {
-    // The platform host sends the tree signal (Unix process group) or terminates the Job Object
-    // (Windows), waits within the grace period and escalates to the user process only.
+    // The platform host terminates only this session's process tree: on Unix it signals the
+    // process group with SIGTERM, waits up to the grace period and sends SIGKILL; on Windows it
+    // terminates the Job Object, waits up to the same grace period and terminates the direct
+    // process if it remains, then reaps.
     let _ = child.terminate_tree(TERM_GRACE);
 }
 
@@ -1062,6 +1067,7 @@ mod tests {
         assert!(error.to_string().contains("could not start"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancel_stops_only_this_sessions_process_group() {
         use std::process::Command;

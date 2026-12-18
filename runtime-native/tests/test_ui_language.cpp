@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// nxrt::ui::language(): controls.ini [fps] menu_lang is the runtime interface language, the host
-// locale is the fallback when the key is absent, and the title's [system] language slot never
-// selects it. The live consumer is covered by the gfx group xc2_nav_ui_language.
+// nxrt::ui::language(): controls.ini [fps] menu_lang selects the runtime interface language
+// ("zh" Simplified Chinese, "en" English, or an absent key that defaults to American English on
+// both Linux and Windows), and the title's [system] language slot and the host locale never
+// select it. The live consumer is covered by the gfx group xc2_nav_ui_language.
 //
 // The accessor is called per frame by the navigation overlay, so the cases below also pin the
 // cache contract: repeated calls do no filesystem work at all, a changed controls.ini is still
-// picked up (live F1 switch), and the host locale is clamped to a language the chrome ships.
+// picked up (live F1 switch), and the host locale does not affect the answer.
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -83,19 +84,27 @@ NXTEST(menu_lang_maps_to_zh_and_en) {
     CHECK_EQ(nxrt::ui::language(), Language::SimplifiedChinese);
 }
 
-NXTEST(absent_key_uses_host_locale) {
-#ifdef _WIN32
-    nxtest::skip("the host UI language is the Windows display language, not an environment variable");
-    return;
-#else
+NXTEST(absent_key_defaults_to_english) {
     TempDir dir;
-    const fs::path controls = fresh_controls(dir, "nxrt_ui_language_host", "");
+    const fs::path controls = fresh_controls(dir, "nxrt_ui_language_absent", "");
     REQUIRE(!controls.empty());
     nxrt::config_set("play", "controls", controls.string().c_str());
-    pin_host_locale("en_US.UTF-8");
+    // A non-English host locale must not select the overlay language on Linux, and the Windows
+    // display language is not consulted either.
+    pin_host_locale("zh_CN.UTF-8");
     CHECK_EQ(nxrt::ui::configured_code(), std::string(""));
     CHECK_EQ(nxrt::ui::language(), Language::AmericanEnglish);
-#endif
+
+    // An explicit en selection and its documented alias both give English.
+    {
+        std::ofstream out(controls, std::ios::trunc);
+        out << "[fps]\nmenu_lang = English\n";
+    }
+    nxrt::ui::invalidate();
+    CHECK_EQ(nxrt::ui::configured_code(), std::string("en"));
+    CHECK_EQ(nxrt::ui::language(), Language::AmericanEnglish);
+    pin_host_locale("en_US.UTF-8");
+    nxrt::ui::invalidate();
 }
 
 NXTEST(independent_of_game_language_slot) {
@@ -227,7 +236,7 @@ NXTEST(invalidate_forces_a_revalidation) {
     nxrt::ui::invalidate();
 }
 
-// A missing controls.ini is cached as well: no key, host locale, and no stat per frame.
+// A missing controls.ini is cached as well: absent key, English default, and no stat per frame.
 NXTEST(absent_file_is_cached_too) {
     nxrt::ui::invalidate();
     nxrt::ui::set_revalidate_ms(2000);
@@ -236,65 +245,44 @@ NXTEST(absent_file_is_cached_too) {
     std::error_code ec;
     fs::remove_all(dir.path, ec);   // the file must not exist
     nxrt::config_set("play", "controls", (dir.path / "controls.ini").string().c_str());
-#ifdef _WIN32
-    CHECK_EQ(nxrt::ui::configured_code(), std::string(""));
-#else
-    pin_host_locale("en_US.UTF-8");
+    pin_host_locale("zh_CN.UTF-8");
     CHECK_EQ(nxrt::ui::configured_code(), std::string(""));
     CHECK_EQ(nxrt::ui::language(), Language::AmericanEnglish);
     nxrt::ui::reset_cache_stats();
     for (int i = 0; i < 1000; ++i) CHECK_EQ(nxrt::ui::language(), Language::AmericanEnglish);
     CHECK_EQ(nxrt::ui::cache_stats().file_reads, 0ull);
     CHECK_EQ(nxrt::ui::cache_stats().stamp_checks, 0ull);
-#endif
+    pin_host_locale("en_US.UTF-8");
     nxrt::ui::set_revalidate_ms(100);
     nxrt::ui::invalidate();
 }
 
-// --- host-locale fallback: only languages the chrome ships ------------------------------------
+// --- host locale is not an input ---------------------------------------------------------------
 
-// Unsupported host locales must fall back to English inside language(), not at a consumer's
-// default. Russian, Dutch and Brazilian Portuguese are real Switch languages with no chrome table.
-// A supported host locale must still pass through unchanged, so the clamp is not a blanket
-// "everything but zh/en becomes English".
-NXTEST(unsupported_host_locale_falls_back_to_english) {
-#ifdef _WIN32
-    nxtest::skip("the host UI language is the Windows display language, not an environment variable");
-    return;
-#else
+// Every host locale, including a Chinese one and the other languages the chrome tables ship,
+// resolves an absent key to American English. This is the same default play_config.cpp uses.
+NXTEST(host_locale_does_not_select_overlay_language) {
     TempDir dir;
-    const fs::path controls = fresh_controls(dir, "nxrt_ui_language_unsupported", "");
+    const fs::path controls = fresh_controls(dir, "nxrt_ui_language_host_locale", "");
     REQUIRE(!controls.empty());
     nxrt::config_set("play", "controls", controls.string().c_str());
 
-    struct Case {
-        const char* lc_all;
-        Language want;
+    const char* locales[] = {
+        "ru_RU.UTF-8", "nl_NL.UTF-8", "pt_BR.UTF-8", "de_DE.UTF-8", "fr_FR.UTF-8",
+        "ja_JP.UTF-8", "zh_CN.UTF-8", "en_GB.UTF-8",
     };
-    const Case cases[] = {
-        {"ru_RU.UTF-8", Language::AmericanEnglish},        // Russian: no chrome table
-        {"nl_NL.UTF-8", Language::AmericanEnglish},        // Dutch: no chrome table
-        {"pt_BR.UTF-8", Language::AmericanEnglish},        // BrazilianPortuguese: no chrome table
-        {"de_DE.UTF-8", Language::German},                 // supported: passes through
-        {"fr_FR.UTF-8", Language::French},                 // supported: passes through
-        {"ja_JP.UTF-8", Language::Japanese},               // supported: passes through
-        {"zh_CN.UTF-8", Language::SimplifiedChinese},      // supported: passes through
-        {"en_GB.UTF-8", Language::BritishEnglish},         // an English variant; kNavEn draws it
-    };
-    for (const Case& c : cases) {
-        pin_host_locale(c.lc_all);
-        CHECK_EQ(nxrt::ui::language(), c.want);
+    for (const char* lc_all : locales) {
+        pin_host_locale(lc_all);
+        CHECK_EQ(nxrt::ui::language(), Language::AmericanEnglish);
         CHECK_EQ(nxrt::ui::configured_code(), std::string(""));
     }
     pin_host_locale("en_US.UTF-8");
     nxrt::ui::invalidate();
-#endif
 }
 
-// An explicit F1 choice is never clamped: [fps] menu_lang always wins over the host locale, and it
-// is never overridden by an unsupported host locale.
-NXTEST(explicit_menu_lang_beats_unsupported_host) {
-#ifndef _WIN32
+// An explicit F1 choice always wins over the host locale, including Chinese on a non-Chinese host
+// and English on a Chinese host.
+NXTEST(explicit_menu_lang_beats_host_locale) {
     TempDir dir;
     const fs::path controls = fresh_controls(dir, "nxrt_ui_language_explicit", "zh");
     REQUIRE(!controls.empty());
@@ -302,11 +290,17 @@ NXTEST(explicit_menu_lang_beats_unsupported_host) {
     pin_host_locale("ru_RU.UTF-8");
     CHECK_EQ(nxrt::ui::configured_code(), std::string("zh"));
     CHECK_EQ(nxrt::ui::language(), Language::SimplifiedChinese);
+
+    {
+        std::ofstream out(controls, std::ios::trunc);
+        out << "[fps]\nmenu_lang = en\n";
+    }
+    nxrt::ui::invalidate();
+    pin_host_locale("zh_CN.UTF-8");
+    CHECK_EQ(nxrt::ui::configured_code(), std::string("en"));
+    CHECK_EQ(nxrt::ui::language(), Language::AmericanEnglish);
     pin_host_locale("en_US.UTF-8");
     nxrt::ui::invalidate();
-#else
-    nxtest::skip("the host UI language is the Windows display language, not an environment variable");
-#endif
 }
 
 // ---- English terminology ----------------------------------------------------------------------

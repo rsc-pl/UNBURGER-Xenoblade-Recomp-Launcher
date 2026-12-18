@@ -509,7 +509,7 @@ fn play_card_order_keeps_the_session_card_off_play_and_files_last() {
 }
 
 #[test]
-fn headless_app_is_honest_about_missing_backend_and_translation() {
+fn headless_app_reports_missing_backend_and_translation() {
     let root = PathBuf::from("/tmp/xc2-gui-test-headless-does-not-exist");
     let app = App::new(GuiServices::headless(root.clone()));
     assert!(!app.backend.is_available());
@@ -980,6 +980,9 @@ fn setup_start_without_an_explicit_install_root_is_refused() {
     assert!(app.setup_session.is_none());
     let status = app.status.expect("a refusal status");
     assert_eq!(status.level, StatusLevel::Error);
+    assert!(status
+        .text
+        .contains("Choose an installation folder before starting Setup"));
     assert!(status.text.contains("explicitly chosen install root"));
     assert!(!root.exists(), "the refusal must not create the root");
 }
@@ -999,7 +1002,7 @@ fn setup_start_without_game_inputs_is_refused_after_consent() {
 }
 
 #[test]
-fn pause_and_cancel_without_a_run_are_honest() {
+fn pause_and_cancel_without_a_run_report_no_active_run() {
     let root = PathBuf::from("/tmp/xc2-gui-test-stop-does-not-exist");
     let mut app = App::new(GuiServices::headless(root.clone()));
     for message in [Message::SetupPause, Message::SetupCancel] {
@@ -1349,7 +1352,7 @@ fn headless_play_is_disabled_with_a_concrete_reason() {
         .as_deref()
         .unwrap()
         .to_lowercase()
-        .contains("consent"));
+        .contains("choose a game installation folder"));
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1379,11 +1382,16 @@ fn setup_fixture(tag: &str) -> PathBuf {
 #[test]
 fn setup_availability_names_the_missing_prerequisite() {
     assert!(!SetupAvailability::evaluate(false, false, true, false, false).enabled);
+    let setup_reason = SetupAvailability::evaluate(false, false, true, false, false)
+        .reason
+        .unwrap();
     assert!(
-        SetupAvailability::evaluate(false, false, true, false, false)
-            .reason
-            .unwrap()
-            .contains("explicitly chosen install root")
+        setup_reason.contains("Choose an installation folder before starting Setup"),
+        "{setup_reason}"
+    );
+    assert!(
+        setup_reason.contains("explicitly chosen install root"),
+        "{setup_reason}"
     );
     assert!(!SetupAvailability::evaluate(true, false, false, false, false).enabled);
     assert!(
@@ -1530,12 +1538,15 @@ fn proton_download_controls_name_consent_offline_running_and_catalog_reasons() {
     // No explicit root: consent is the reason, even online.
     let consent = ProtonDownloadAvailability::evaluate(false, true, false, false, true, true);
     assert!(!consent.check.enabled);
-    assert!(consent
-        .check
-        .reason
-        .as_deref()
-        .unwrap()
-        .contains("explicitly chosen install root"));
+    let proton_reason = consent.check.reason.as_deref().unwrap();
+    assert!(
+        proton_reason.contains("Choose a game installation before managing Proton"),
+        "{proton_reason}"
+    );
+    assert!(
+        proton_reason.contains("explicitly chosen install root"),
+        "{proton_reason}"
+    );
     assert!(!consent.install.enabled);
 
     // Offline: network is the reason once consent exists.
@@ -1591,12 +1602,15 @@ fn proton_download_controls_name_consent_offline_running_and_catalog_reasons() {
 fn unburger_download_controls_require_a_compatible_choice_and_consent() {
     let no_root = UnburgerDownloadAvailability::evaluate(false, true, false, false, true);
     assert!(!no_root.install.enabled);
-    assert!(no_root
-        .install
-        .reason
-        .as_deref()
-        .unwrap()
-        .contains("explicitly chosen install root"));
+    let unburger_reason = no_root.install.reason.as_deref().unwrap();
+    assert!(
+        unburger_reason.contains("Choose a game installation before installing UNBURGER"),
+        "{unburger_reason}"
+    );
+    assert!(
+        unburger_reason.contains("explicitly chosen install root"),
+        "{unburger_reason}"
+    );
 
     let no_choice = UnburgerDownloadAvailability::evaluate(true, true, false, false, false);
     assert!(!no_choice.install.enabled);
@@ -1795,7 +1809,7 @@ fn restart_requires_two_presses_and_a_session_can_cancel() {
     assert!(app
         .restart_notice
         .as_deref()
-        .is_some_and(|notice| notice.contains("Press Restart launcher first")));
+        .is_some_and(|notice| notice.contains("Select Restart launcher before confirming")));
     let _ = std::fs::remove_dir_all(&root);
 }
 

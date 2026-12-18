@@ -474,8 +474,10 @@ def lift_verified(title: str, install: pathlib.Path, exefs: pathlib.Path,
         lift = lift_inputs_hash(payload, exefs, sites, cfg["modules"])
         if lift != previous:
             raise SystemExit(
-                "lift mismatch: the Windows manifest does not match the current ExeFS input/lifter.\n"
-                "  manifest tool=%s modules=%s\n  recomputed tool=%s modules=%s"
+                "Native link verification failed: the recorded lift in build/install-manifest.json "
+                "does not match the current patched ExeFS, sites or lifter. Native link cannot be "
+                "verified or reused; run the lift step again.\n"
+                "  recorded tool=%s modules=%s\n  current tool=%s modules=%s"
                 % (previous.get("tool"), previous.get("modules"), lift["tool"], lift["modules"])
             )
         return lift, "build/install-manifest.json"
@@ -492,8 +494,10 @@ def lift_verified(title: str, install: pathlib.Path, exefs: pathlib.Path,
         if isinstance(previous, dict) and previous.get("modules"):
             if lift != previous:
                 raise SystemExit(
-                    "lift mismatch: the recorded manifest does not match the current patched ExeFS/lifter.\n"
-                    "  manifest tool=%s modules=%s\n  recomputed tool=%s modules=%s"
+                    "Native link verification failed: the recorded lift in build/install-manifest.json "
+                    "does not match the current patched ExeFS, sites or lifter. Native link cannot be "
+                    "verified or reused; run the lift step again.\n"
+                    "  recorded tool=%s modules=%s\n  current tool=%s modules=%s"
                     % (previous.get("tool"), previous.get("modules"), lift["tool"], lift["modules"])
                 )
             return lift, "build/install-manifest.json"
@@ -506,8 +510,11 @@ def lift_verified(title: str, install: pathlib.Path, exefs: pathlib.Path,
             recorded.pop("provenance", None)
             if recorded != lift:
                 raise SystemExit(
-                    "lift mismatch: build/lift-state.json does not match the current patched "
-                    "ExeFS/lifter; re-run the lift"
+                    "Native link verification failed: the recorded lift in build/lift-state.json does "
+                    "not match the current patched ExeFS, sites or lifter. Native link cannot be "
+                    "verified or reused; run the lift step again.\n"
+                    "  recorded tool=%s modules=%s\n  current tool=%s modules=%s"
+                    % (recorded.get("tool"), recorded.get("modules"), lift["tool"], lift["modules"])
                 )
         return lift, "build/lift-state.json (launcher-owned; no upstream lift record present)"
     records_path = install / "work" / "native" / "logs" / "lift-records.json"
@@ -526,7 +533,9 @@ def lift_verified(title: str, install: pathlib.Path, exefs: pathlib.Path,
         wanted = lift["modules"].get(module)
         if wanted != found_input:
             raise SystemExit(
-                "lift mismatch for %s: the recorded input (%s) does not describe the current patched ExeFS and sites (%s)"
+                "Native lift verification failed for %s: the recorded lift input does not match "
+                "the current patched ExeFS or sites. Native link cannot be verified or reused; "
+                "run the lift step again. Recorded: %s; current: %s"
                 % (module, found_input or "<missing>", wanted or "<missing>")
             )
     return lift, "work/native/logs/lift-records.json (per-module inputs verified)"

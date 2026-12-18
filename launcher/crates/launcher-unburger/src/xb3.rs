@@ -15,7 +15,7 @@
 //!     exefs/<40-hex build id>.ips   1099-byte IPS32, 7 records, EEOF
 //! ```
 //!
-//! The Switch 1 archive uses `romfs/bdat/jp/*` and has no IPS; it is rejected, never converted.
+//! The Switch 1 archive uses `romfs/bdat/jp/*` and has no IPS; it is rejected.
 //! A `romfs/bdat/gb/*` tree is also rejected: the Switch 2 archive has one `ub` folder and a
 //! `sortkey.bin` index, and inventing a second layout would be a guess.
 //!
@@ -69,8 +69,8 @@ pub const RELEASE_050_ASSET: &str = "Xenoblade-3-Unburger-Switch2-0.5.0.zip";
 pub const RELEASE_050_SHA256: &str =
     "49b815135395c849767d30c2e682a996955734b91db000faa0c6729a509a7c53";
 pub const RELEASE_050_BYTES: u64 = 4_294_633;
-/// The pinned archive's BDAT count. Reported in the manifest; not a hard install gate, because
-/// a future release may legitimately add or re-pack entries.
+/// BDAT file count of the v0.5.0 reference archive. Reported in the manifest; not an install
+/// requirement.
 pub const RELEASE_050_BDAT_FILES: usize = 4200;
 
 /// Xenoblade 3 asset stems. The shared classifier accepts the long `Switch2`/`Switch1` and the

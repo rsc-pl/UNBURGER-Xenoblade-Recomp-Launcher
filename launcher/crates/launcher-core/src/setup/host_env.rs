@@ -15,6 +15,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::platform::process::quiet_command;
+
 /// The media decoder packages the shared runtime requires.
 pub const MEDIA_PACKAGES: [&str; 5] = ["opus", "vpx", "vorbis", "ogg", "dav1d"];
 
@@ -523,7 +525,7 @@ impl PkgConfigProbe<'_> {
         } else {
             command.env_remove("PKG_CONFIG_LIBDIR");
         }
-        command.output().ok()
+        quiet_command(&mut command).output().ok()
     }
 
     fn exists(&self, package: &str) -> bool {
@@ -717,7 +719,7 @@ pub fn resolve_on_effective_path(name: &str) -> Option<PathBuf> {
     find_in_dirs(name, &process_path_dirs())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};

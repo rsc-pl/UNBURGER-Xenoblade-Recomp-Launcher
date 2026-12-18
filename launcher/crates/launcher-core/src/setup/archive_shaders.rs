@@ -1,13 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Backend-independent archive shader translation for `bf2.ard` (XC2) and `bf3.ard` (XC3).
+//! Shared archive shader translation and cache validation for the profile RomFS archives
+//! (`bf2.ard` for XC2, `bf3.ard` for XC3 and `sts.ard` for XBX), plus the archive-less XB1 cache
+//! path.
 //!
-//! The archive walk is the same for every execution backend: index the RomFS archive, extract the
-//! embedded code/control blocks, translate them with the pinned `spirv_harness`, install the
-//! `.spv` files and keep `results.tsv` in the cache. The Proton engine and the native ELF boot
-//! differ only in *what runs the game* afterwards, not in how the archive is translated. This
-//! module owns the paths, the exact `build_cache.py`/`extract_embedded.py`/`patch_ds_samplers.py`
-//! command lines and the read-only verification, so a native-only install never has to reuse a
-//! Proton-produced cache and never needs Proton to create one.
+//! The module builds the command lines for the payload's
+//! `build_cache.py`/`extract_embedded.py`/`patch_ds_samplers.py`, extracts the archive's embedded
+//! code/control blocks, translates them with the selected harness and validates the `.spv` cache,
+//! `results.tsv`, programs and stamp. The Linux and native Windows targets share these commands
+//! and checks; each platform chooses the harness executable it runs (ELF on Linux,
+//! `spirv_harness.exe` on Windows).
+//!
+//! Cache validation is incremental. A changed translator input invalidates cached translations,
+//! while an archive identity change refreshes translations in place. XC3 reconciles and audits
+//! stage-mismatched control records against the census. On Windows, a changed package shader
+//! repair-policy identity runs the shaders step once without discarding translations whose
+//! translator identity is unchanged, and a legacy Windows stamp that recorded only the harness
+//! file identity is adopted once and migrated to the manifest source identity. The explicit
+//! Rebuild Shader Cache action is [`reset_translated_cache`].
 //!
 //! The module never spawns a process. The orchestrator owns the [`CommandRunner`], so the same
 //! command builders can be exercised hermetically with a fake runner.
@@ -40,8 +49,8 @@ pub const PATCH_DS_SAMPLERS_SCRIPT: &str = "patch_ds_samplers.py";
 /// translator sources, the Ampere decoder, the applied patches and the pinned dependencies, so a
 /// translator change invalidates every cached block while an equivalent rebuild with another
 /// compatible .NET 10 SDK does not: rebuild timestamps, PDB content and archive compression are
-/// not translation inputs. A manifest-less legacy ELF falls back to the previous byte identity,
-/// which is conservative rather than wrong. The archive's own name, size and mtime are recorded
+/// not translation inputs. When a harness manifest is unavailable, the legacy ELF uses its
+/// installed file's `size:mtime_ns` identity. The archive's own name, size and mtime are recorded
 /// in the same stamp but are not translator inputs: a change there may reuse every translation
 /// whose code hash is still present.
 pub const SHADER_STAMP_VERSION: u32 = 3;
@@ -244,29 +253,56 @@ impl ArchiveShaderLayout {
         Self::resolve_for(crate::game::GameKind::Xc2, install_root)
     }
 
-    /// Game-aware resolve. XB3 importers keep the RomFS under `nup_dump/romfs` or as a
-    /// `<dump>/dlc/<title>/romfs` symlink; the XB3 planner already knows the first candidate that
-    /// actually holds the archive, so reuse it instead of re-deriving a path here.
+    /// Game-aware resolve. XB1 has no profile archive, so its layout keeps the shared paths and an
+    /// empty archive field. XB2, XB3 and XBX require exactly the archive their profile names; a
+    /// different title's archive is never selected.
     pub fn resolve_for(game: crate::game::GameKind, install_root: &Path) -> Result<Self, String> {
+        if game == crate::game::GameKind::Xc1 {
+            return Ok(Self::with_archive(install_root, PathBuf::new()));
+        }
         let romfs = match game {
             crate::game::GameKind::Xc3 => {
                 crate::setup::xb3::Xb3Paths::new(install_root).romfs_source()
             }
             crate::game::GameKind::Xc2 => install_root.join("romfs"),
-            // XB1 has no verified archive file name; the same RomFS root is used and discovery
-            // fails closed when no known archive is present.
-            crate::game::GameKind::Xc1 => install_root.join("romfs"),
-            // XBX exposes the imported RomFS at the install root and proves it with `sts.ard`.
             crate::game::GameKind::Xcx => install_root.join("romfs"),
+            crate::game::GameKind::Xc1 => unreachable!("XB1 returned the no-archive layout above"),
         };
-        let archive = discover_archive(&romfs).ok_or_else(|| {
+        let name = game.profile().romfs_archive.ok_or_else(|| {
             format!(
-                "no RomFS archive was found under {}; expected one of {}",
-                romfs.display(),
-                known_archive_names().join(", ")
+                "{} has no RomFS archive in its profile",
+                game.profile().label
             )
         })?;
+        let archive = romfs.join(name);
+        if !archive.is_file() {
+            return Err(format!(
+                "no RomFS archive was found under {}; expected {name}",
+                romfs.display()
+            ));
+        }
         Ok(Self::with_archive(install_root, archive))
+    }
+
+    /// Resolve the layout for one execution target. The Windows-native target uses its own
+    /// runtime discovery inbox and log folder; the shared cache, scratch, prefill marker and stamp
+    /// paths stay the same.
+    pub fn for_target(
+        game: crate::game::GameKind,
+        install_root: &Path,
+        target: crate::runtime::BuildTarget,
+    ) -> Result<Self, String> {
+        let mut layout = Self::resolve_for(game, install_root)?;
+        if target == crate::runtime::BuildTarget::WindowsNative {
+            layout.missing =
+                install_root.join(crate::setup::native_windows::WINDOWS_SHADER_MISSING_REL);
+            layout.prefill_log = install_root
+                .join("work")
+                .join("native-windows")
+                .join("logs")
+                .join("prefill.log");
+        }
+        Ok(layout)
     }
 
     /// Paths for an explicit archive. Used by tests and by a caller that already resolved the
@@ -345,12 +381,57 @@ pub struct ShaderStamp {
     pub archive_size: u64,
     pub archive_mtime_ns: u128,
     pub scripts: String,
+    /// The installed harness file's `size:mtime_ns` identity when `harness` is the manifest
+    /// translator identity. An older Windows launcher could not parse the win-x64 manifest and
+    /// recorded this timestamp identity as `harness`; a stamp carrying it is adopted once without
+    /// retranslating unchanged shaders. It is not a translator identity of its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub harness_file_identity: String,
+}
+
+fn timestamp_file_identity(value: &str) -> bool {
+    let Some((size, mtime)) = value.split_once(':') else {
+        return false;
+    };
+    !size.is_empty()
+        && !mtime.is_empty()
+        && size.len() <= 20
+        && mtime.len() <= 25
+        && size.bytes().all(|byte| byte.is_ascii_digit())
+        && mtime.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn harness_identities_match(left: &ShaderStamp, right: &ShaderStamp) -> bool {
+    if left.harness == right.harness {
+        return true;
+    }
+    let legacy_left = left.harness_file_identity.is_empty()
+        && timestamp_file_identity(&left.harness)
+        && !right.harness_file_identity.is_empty()
+        && left.harness == right.harness_file_identity;
+    let legacy_right = right.harness_file_identity.is_empty()
+        && timestamp_file_identity(&right.harness)
+        && !left.harness_file_identity.is_empty()
+        && right.harness == left.harness_file_identity;
+    legacy_left || legacy_right
 }
 
 impl ShaderStamp {
     /// A different archive, harness or script set invalidates the archive translation.
     pub fn matches(&self, other: &Self) -> bool {
-        self == other
+        self.equivalent(other)
+    }
+
+    /// Whether two stamps describe the same archive and translator inputs. A timestamp harness
+    /// identity written by an older Windows launcher is equivalent to the current manifest source
+    /// identity only when it equals the installed harness file identity recorded beside it.
+    pub fn equivalent(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.archive == other.archive
+            && self.archive_size == other.archive_size
+            && self.archive_mtime_ns == other.archive_mtime_ns
+            && self.scripts == other.scripts
+            && harness_identities_match(self, other)
     }
 
     /// The inputs that decide the generated SPIR-V: the stamp schema, the harness source digest
@@ -362,7 +443,9 @@ impl ShaderStamp {
 
     /// Whether a previous stamp was produced by different translator inputs.
     pub fn translator_changed(&self, other: &Self) -> bool {
-        self.translator_identity() != other.translator_identity()
+        self.version != other.version
+            || self.scripts != other.scripts
+            || !harness_identities_match(self, other)
     }
 
     /// Whether only the archive identity changed. The block hashes already in the cache stay
@@ -403,9 +486,10 @@ pub fn stamp_for(
             Err(_) => scripts.update(b"missing"),
         }
     }
+    let (harness, harness_file_identity) = harness_cache_identity_for_stamp(harness);
     ShaderStamp {
         version: SHADER_STAMP_VERSION,
-        harness: harness_cache_identity(harness),
+        harness,
         archive: layout
             .archive
             .file_name()
@@ -418,6 +502,7 @@ pub fn stamp_for(
             .map(|duration| duration.as_nanos())
             .unwrap_or(0),
         scripts: format!("{:x}", scripts.finalize()),
+        harness_file_identity,
     }
 }
 
@@ -426,20 +511,42 @@ pub fn stamp_for(
 /// When the installed bundle carries `manifest.json`, its `contract:source_digest` names the
 /// translator source, patches and dependency pins that decide the generated SPIR-V. Two builds of
 /// the same source with different compatible SDKs share it, so a rebuild does not force a full
-/// retranslation. Without a manifest the apphost's `size:mtime` is used as a conservative
-/// fallback. The bundle's file hashes are verified separately by
+/// retranslation. Without a manifest, the installed harness file's `size:mtime_ns` identity is
+/// used. The bundle's file hashes are verified separately by
 /// [`crate::toolchain::ensure_harness`]; they prove integrity, not translation compatibility.
+#[cfg(test)]
 fn harness_cache_identity(harness: &Path) -> String {
+    harness_cache_identity_for_stamp(harness).0
+}
+
+/// The current manifest translator identity and, when the identity comes from a manifest, the
+/// installed harness file identity used to adopt a pre-manifest Windows stamp once.
+fn harness_cache_identity_for_stamp(harness: &Path) -> (String, String) {
     let manifest = harness.with_file_name(crate::toolchain::HARNESS_MANIFEST_FILE);
     if let Ok(bytes) = fs::read(&manifest) {
         if let Ok(parsed) = crate::toolchain::HarnessManifest::parse(&bytes) {
-            return format!("{}:{}", parsed.contract, parsed.source_digest);
+            return (
+                format!("{}:{}", parsed.contract, parsed.source_digest),
+                file_identity(harness),
+            );
+        }
+        // The native Windows bundle keeps the `.exe` executable name, which the ELF-oriented
+        // `HarnessManifest::parse` rejects. Its contract and source digest are the same translator
+        // identity; parse them without the host-specific executable check so the cache key never
+        // falls back to a timestamp.
+        if let Ok(view) = crate::platform::toolchain::HarnessManifestView::parse(&bytes) {
+            if view.schema == 1 && !view.source_digest.trim().is_empty() {
+                return (
+                    format!("{}:{}", view.contract, view.source_digest),
+                    file_identity(harness),
+                );
+            }
         }
     }
-    file_identity(harness)
+    (file_identity(harness), String::new())
 }
 
-/// `"<size>:<mtime_ns>"`, the cheap byte identity used only for a manifest-less legacy harness.
+/// `"<size>:<mtime_ns>"`, the file identity used only for a manifest-less legacy harness.
 fn file_identity(path: &Path) -> String {
     let Ok(meta) = fs::metadata(path) else {
         return "missing".into();
@@ -499,8 +606,8 @@ impl ShaderArtifacts {
         self.spv > 0 && self.results && self.orphans == 0
     }
 
-    /// The native `shaders` step is complete only with all three. A directory alone (the old
-    /// gate) let a failed/empty run resume as done.
+    /// The native `shaders` step is complete only with all three. A directory alone would let a
+    /// failed or empty run resume as done.
     pub fn native_complete(&self) -> bool {
         self.scanned() && self.prefilled
     }
@@ -600,35 +707,85 @@ fn infer_game(install_root: &Path) -> crate::game::GameKind {
 /// preparation has no `programs.bin`, so this is the only static evidence that there is anything
 /// to prepare.
 pub fn pipeline_keys_recorded(game: crate::game::GameKind, install_root: &Path) -> bool {
-    let (keys, _) = crate::setup::prepare_signature::prepare_paths(game, install_root);
+    let layout = crate::setup::prepare_signature::PrepareLayout::for_work_dir(
+        crate::setup::prepare_signature::runtime_work_dir(game, install_root),
+    );
+    pipeline_keys_recorded_with_layout(game, install_root, &layout)
+}
+
+/// [`pipeline_keys_recorded`] for an explicit runtime working directory.
+pub fn pipeline_keys_recorded_with_layout(
+    _game: crate::game::GameKind,
+    install_root: &Path,
+    layout: &crate::setup::prepare_signature::PrepareLayout,
+) -> bool {
+    let (keys, _) = crate::setup::prepare_signature::prepare_paths_with_work_dir(
+        &layout.work_dir,
+        install_root,
+    );
     fs::metadata(&keys)
         .map(|meta| meta.len() > 16)
         .unwrap_or(false)
 }
 
+fn default_prepare_layout(
+    game: crate::game::GameKind,
+    install_root: &Path,
+) -> crate::setup::prepare_signature::PrepareLayout {
+    crate::setup::prepare_signature::PrepareLayout::for_work_dir(
+        crate::setup::prepare_signature::runtime_work_dir(game, install_root),
+    )
+}
+
 /// The authoritative native shaders gate: the translated cache and the launcher's preparation
-/// readiness for `game`.
+/// readiness for `game` under the shared Linux layout.
 pub fn native_shaders_ready(
     game: crate::game::GameKind,
     install_root: &Path,
 ) -> crate::setup::prepare_signature::PrepareReadiness {
+    let shader_layout = match ArchiveShaderLayout::resolve_for(game, install_root) {
+        Ok(layout) => layout,
+        Err(detail) => {
+            return crate::setup::prepare_signature::PrepareReadiness::InvalidState(detail)
+        }
+    };
+    let executable = crate::setup::prepare_signature::executable_path(game, install_root);
+    let prepare_layout = default_prepare_layout(game, install_root);
+    native_shaders_ready_with_layout(game, &shader_layout, &executable, &prepare_layout)
+}
+
+/// The shared native shaders gate for an explicit executable, shader layout and runtime working
+/// directory. The platform helpers pass the Windows `.exe`, Windows inbox and root working
+/// directory here so every target uses one lifecycle decision.
+pub fn native_shaders_ready_with_layout(
+    game: crate::game::GameKind,
+    shader_layout: &ArchiveShaderLayout,
+    executable: &Path,
+    prepare_layout: &crate::setup::prepare_signature::PrepareLayout,
+) -> crate::setup::prepare_signature::PrepareReadiness {
     use crate::setup::prepare_signature::PrepareReadiness;
-    if !scan(install_root).native_complete() {
+    if !scan_layout(shader_layout).native_complete() {
         return PrepareReadiness::InvalidState(
             "the translated shader cache (`.spv` + `results.tsv` + prefill marker) is incomplete"
                 .into(),
         );
     }
+    let install_root = &shader_layout.install_root;
     // XB1 has no archive program list and no `programs.bin`; the runtime translates any block it
     // still needs on demand. Before a pipeline key exists there is nothing offline to prepare, so
     // the translated cache is the whole condition. Once keys are recorded the shared preparation
     // applies: a finished marker is Ready, a missing one is playable Maintenance (the next Setup
     // prepares it), and a device, scheme or executable change is Stale.
     if game == crate::game::GameKind::Xc1 {
-        if !pipeline_keys_recorded(game, install_root) {
+        if !pipeline_keys_recorded_with_layout(game, install_root, prepare_layout) {
             return PrepareReadiness::Ready;
         }
-        return match crate::setup::prepare_signature::readiness_for_install(game, install_root) {
+        return match crate::setup::prepare_signature::readiness_with_layout(
+            game,
+            install_root,
+            executable,
+            prepare_layout,
+        ) {
             PrepareReadiness::MissingState | PrepareReadiness::MissingSignature => {
                 PrepareReadiness::Maintenance(
                     "recorded pipeline keys await the Setup preparation pass".into(),
@@ -637,19 +794,42 @@ pub fn native_shaders_ready(
             other => other,
         };
     }
-    crate::setup::prepare_signature::readiness_for_install(game, install_root)
+    crate::setup::prepare_signature::readiness_with_layout(
+        game,
+        install_root,
+        executable,
+        prepare_layout,
+    )
 }
 
-/// Whether Setup's `shaders` step still has work to do.
+/// Whether Setup's `shaders` step still has work to do under the shared Linux layout.
 ///
 /// A complete translation allows Play while optional pipeline preparation is pending. For XB1,
 /// recorded pipeline keys require an initial preparation attempt; subsequent compatible cache
 /// growth is maintenance and does not repeat the shader step.
 pub fn native_shaders_step_complete(game: crate::game::GameKind, install_root: &Path) -> bool {
-    let readiness = native_shaders_ready(game, install_root);
+    let Ok(shader_layout) = ArchiveShaderLayout::resolve_for(game, install_root) else {
+        return false;
+    };
+    let executable = crate::setup::prepare_signature::executable_path(game, install_root);
+    let prepare_layout = default_prepare_layout(game, install_root);
+    native_shaders_step_complete_with_layout(game, &shader_layout, &executable, &prepare_layout)
+}
+
+/// [`native_shaders_step_complete`] for an explicit executable, shader layout and runtime working
+/// directory.
+pub fn native_shaders_step_complete_with_layout(
+    game: crate::game::GameKind,
+    shader_layout: &ArchiveShaderLayout,
+    executable: &Path,
+    prepare_layout: &crate::setup::prepare_signature::PrepareLayout,
+) -> bool {
+    let readiness =
+        native_shaders_ready_with_layout(game, shader_layout, executable, prepare_layout);
     if game == crate::game::GameKind::Xc1 {
-        if !pipeline_keys_recorded(game, install_root) {
-            return true;
+        let install_root = &shader_layout.install_root;
+        if !pipeline_keys_recorded_with_layout(game, install_root, prepare_layout) {
+            return readiness.translation_complete();
         }
         // No prepare attempt yet: the first Setup run records one. After an attempt, cache and key
         // growth is incremental maintenance (`Maintenance`/`PrecompilePending`), so ordinary Play
@@ -670,8 +850,17 @@ pub fn native_shaders_step_complete(game: crate::game::GameKind, install_root: &
 /// Setup must not treat the shaders step as complete while that work is pending, or the queue
 /// would never drain after the first successful run.
 pub fn shaders_pending(install_root: &Path, game: crate::game::GameKind) -> bool {
-    let layout = ArchiveShaderLayout::resolve_for(game, install_root)
-        .unwrap_or_else(|_| ArchiveShaderLayout::with_archive(install_root, PathBuf::new()));
+    let Ok(layout) = ArchiveShaderLayout::resolve_for(game, install_root) else {
+        return false;
+    };
+    shaders_pending_with_layout(&layout, game)
+}
+
+/// [`shaders_pending`] for an explicit shader layout, including a platform-specific inbox.
+pub fn shaders_pending_with_layout(
+    layout: &ArchiveShaderLayout,
+    game: crate::game::GameKind,
+) -> bool {
     if !pending_blocks(&layout.missing, &layout.cache).is_empty() {
         return true;
     }
@@ -691,7 +880,7 @@ pub fn shaders_pending(install_root: &Path, game: crate::game::GameKind) -> bool
     // or a census block without a `.spv`, is Setup work: the runtime would otherwise translate
     // the menu and field shaders on demand during Play.
     if game == crate::game::GameKind::Xc1 {
-        if let Ok(sources) = crate::setup::shader_census::sources_for(game, install_root) {
+        if let Ok(sources) = crate::setup::shader_census::sources_for(game, &layout.install_root) {
             if !sources.is_empty() {
                 let census = layout.work.join("census");
                 if !crate::setup::shader_census::is_current_sources(&sources, &census) {
@@ -1295,9 +1484,9 @@ pub fn invalidate_translated_cache(
             .unwrap_or(&layout.cache)
             .join("spirv.preload.pack"),
         layout.work.join("census").join("unresolved.tsv"),
-        // The prefill marker describes the cache the old translator produced. After a full
-        // translation reset it must not claim the rebuilt cache is complete, or the bounded
-        // discovery pass is skipped and the runtime-only blocks are never re-discovered.
+        // The prefill marker describes the cache the previous translator produced. After a full
+        // translation reset it must not mark the rebuilt cache as complete, or the bounded
+        // discovery pass is skipped and the runtime-only blocks are not re-discovered.
         layout.prefilled.clone(),
     ] {
         match fs::remove_file(&path) {
@@ -1321,14 +1510,24 @@ pub fn invalidate_translated_cache(
 /// `programs.bin`, `pipeline_keys.bin` and the driver's persisted `pipeline_cache.bin` stay.
 ///
 /// This is the explicit "Rebuild Shader Cache" action. It is destructive on purpose: the player
-/// asks for it when a cache built from older scripts or a broken translator must be replaced wholesale,
-/// and a partial retranslation would keep the artifact that caused the failure.
+/// asks for it when a cache built from different scripts or a broken translator must be replaced
+/// wholesale, and a partial retranslation would keep the artifact that caused the failure.
 pub fn reset_translated_cache(
     game: crate::game::GameKind,
     install_root: &Path,
 ) -> Result<TranslationReset, String> {
-    let layout = ArchiveShaderLayout::resolve_for(game, install_root)
-        .unwrap_or_else(|_| ArchiveShaderLayout::with_archive(install_root, PathBuf::new()));
+    reset_translated_cache_for_target(game, install_root, crate::runtime::BuildTarget::LinuxGnu)
+}
+
+/// [`reset_translated_cache`] for an explicit target. The Windows-native target removes its
+/// `work/native-windows/missing` inbox; the Linux and upstream layouts remove
+/// `work/native/missing`.
+pub fn reset_translated_cache_for_target(
+    game: crate::game::GameKind,
+    install_root: &Path,
+    target: crate::runtime::BuildTarget,
+) -> Result<TranslationReset, String> {
+    let layout = ArchiveShaderLayout::for_target(game, install_root, target)?;
     let reset = invalidate_translated_cache(install_root, &layout)?;
     for path in [
         layout.work.clone(),
@@ -1780,10 +1979,10 @@ pub fn write_prefilled(install_root: &Path, note: &str) -> Result<(), String> {
 
 /// Environment for a native headless run (discovery or `--prepare-shaders`).
 ///
-/// It is the measured reference set: the RomFS is `<install>/romfs` (not the Proton
+/// It uses the reference environment: the RomFS is `<install>/romfs` (not the Proton
 /// `game/romfs-301` junction, which `done` creates *after* the shaders step), the audio sink is
 /// silent but paced, and every Proton/Wine-only variable is removed even when a shared
-/// `launch.env` carries one. `launch.env` still wins over the measured base switches.
+/// `launch.env` carries one. `launch.env` still wins over the base switches.
 pub fn native_runtime_environment(
     install_root: &Path,
     log: &Path,
@@ -1896,7 +2095,7 @@ pub fn native_prepare_command(
     command
 }
 
-/// XB3 counterpart of [`native_run_command`]. The measured XB3 boot takes an **absolute**
+/// XB3 counterpart of [`native_run_command`]. The XB3 boot takes an **absolute**
 /// `--exefs build/exefs-patched` and runs from the install root: unlike the XB2 build script it
 /// does not create the literal `work/native/exefs\<module>` links. The environment is the XB3
 /// planner's contract (`XC2_301_BOOTPARAM/VAMM`, Japanese language, `NXRT_AOC_DIR`, the player's
@@ -2074,7 +2273,7 @@ fn tree_identity(root: &Path, out: &mut String) {
 }
 
 /// Identity of one discovery pass: the script bytes, the save tree, the executable, and the shader cache stamp. Play appending keys
-/// does not invalidate it, so a second Setup with the same inputs skips the pass instead of replaying the same 90 s.
+/// does not invalidate it, so a second Setup with the same inputs skips the pass instead of replaying an unchanged traversal.
 pub fn discovery_signature(install_root: &Path, executable: &Path, script: &Path) -> String {
     let mut hash = 0xcbf29ce484222325u64;
     if let Ok(bytes) = fs::read(script) {
@@ -2285,6 +2484,126 @@ mod tests {
     }
 
     #[test]
+    fn profile_layout_uses_only_its_own_archive_and_xb1_needs_none() {
+        use crate::game::GameKind;
+        use crate::runtime::BuildTarget;
+
+        let xb1 = TempDir::new("layout-xb1");
+        fs::create_dir_all(xb1.0.join("romfs")).unwrap();
+        let layout = ArchiveShaderLayout::resolve_for(GameKind::Xc1, &xb1.0).unwrap();
+        assert!(layout.archive.as_os_str().is_empty());
+        assert_eq!(layout.cache, xb1.0.join("shader_cache/spirv"));
+        assert_eq!(layout.work, xb1.0.join("build/shader-cache"));
+        assert_eq!(layout.prefilled, xb1.0.join("build/prefilled"));
+        assert_eq!(layout.stamp, xb1.0.join("build/shader-cache-stamp.json"));
+        // Even a different title's archive does not become the XB1 input.
+        fs::write(xb1.0.join("romfs/bf2.ard"), b"wrong title").unwrap();
+        let layout = ArchiveShaderLayout::resolve_for(GameKind::Xc1, &xb1.0).unwrap();
+        assert!(layout.archive.as_os_str().is_empty());
+        assert!(
+            crate::setup::shader_census::sources_for(GameKind::Xc1, &xb1.0)
+                .unwrap()
+                .is_empty()
+        );
+
+        for game in [GameKind::Xc2, GameKind::Xc3, GameKind::Xcx] {
+            let root = TempDir::new(&format!("layout-{}", game.profile().label));
+            let romfs = root.0.join("romfs");
+            fs::create_dir_all(&romfs).unwrap();
+            let expected = game.profile().romfs_archive.unwrap();
+            for other in ["bf2.ard", "bf3.ard", "sts.ard"]
+                .into_iter()
+                .filter(|name| *name != expected)
+            {
+                fs::write(romfs.join(other), b"wrong title").unwrap();
+            }
+            let error = ArchiveShaderLayout::resolve_for(game, &root.0).unwrap_err();
+            assert!(error.contains(expected), "{game}: {error}");
+            assert!(!error.contains("expected one of"), "{game}: {error}");
+            assert!(
+                crate::setup::shader_census::sources_for(game, &root.0).is_err(),
+                "{game}: census must not adopt another title's archive"
+            );
+            fs::write(romfs.join(expected), b"profile archive").unwrap();
+            let layout = ArchiveShaderLayout::resolve_for(game, &root.0).unwrap();
+            assert_eq!(layout.archive, romfs.join(expected), "{game}");
+        }
+
+        let no_archive = TempDir::new("layout-windows-xb1");
+        fs::create_dir_all(no_archive.0.join("romfs")).unwrap();
+        let layout = ArchiveShaderLayout::for_target(
+            GameKind::Xc1,
+            &no_archive.0,
+            BuildTarget::WindowsNative,
+        )
+        .unwrap();
+        assert!(layout.archive.as_os_str().is_empty());
+        assert_eq!(
+            layout.missing,
+            no_archive.0.join("work/native-windows/missing")
+        );
+        assert_eq!(
+            layout.prefill_log,
+            no_archive.0.join("work/native-windows/logs/prefill.log")
+        );
+    }
+
+    #[test]
+    fn target_reset_clears_only_the_selected_platform_inbox_for_every_title() {
+        use crate::game::GameKind;
+        use crate::runtime::BuildTarget;
+
+        for game in [GameKind::Xc2, GameKind::Xc3, GameKind::Xc1, GameKind::Xcx] {
+            for target in [BuildTarget::WindowsNative, BuildTarget::LinuxGnu] {
+                let root = TempDir::new(&format!("reset-{}-{target:?}", game.profile().label));
+                let romfs = root.0.join("romfs");
+                fs::create_dir_all(&romfs).unwrap();
+                if let Some(name) = game.profile().romfs_archive {
+                    fs::write(romfs.join(name), b"archive").unwrap();
+                }
+                let layout = ArchiveShaderLayout::for_target(game, &root.0, target).unwrap();
+                let windows_inbox = root.0.join("work/native-windows/missing");
+                let linux_inbox = root.0.join("work/native/missing");
+                let seed = || {
+                    fs::create_dir_all(&layout.cache).unwrap();
+                    fs::write(layout.cache.join("aaaa.spv"), b"spv").unwrap();
+                    fs::write(
+                        layout.cache.join("results.tsv"),
+                        b"hash\tstage\naaaa\tvertex\n",
+                    )
+                    .unwrap();
+                    fs::create_dir_all(&layout.work).unwrap();
+                    fs::write(layout.work.join("scratch"), b"x").unwrap();
+                    write_prefilled(&root.0, "old").unwrap();
+                    fs::create_dir_all(&windows_inbox).unwrap();
+                    fs::write(windows_inbox.join("windows.block"), b"win").unwrap();
+                    fs::create_dir_all(&linux_inbox).unwrap();
+                    fs::write(linux_inbox.join("linux.block"), b"linux").unwrap();
+                };
+
+                seed();
+                let reset = reset_translated_cache_for_target(game, &root.0, target).unwrap();
+                assert_eq!(reset.spv, 1, "{game} {target:?}");
+                assert!(!layout.cache.join("aaaa.spv").exists());
+                assert!(!layout.cache.join("results.tsv").exists());
+                assert!(!layout.work.exists());
+                assert!(!layout.prefilled.exists());
+                match target {
+                    BuildTarget::WindowsNative => {
+                        assert!(!windows_inbox.exists(), "{game} Windows inbox cleared");
+                        assert!(linux_inbox.is_dir(), "{game} Linux inbox preserved");
+                    }
+                    BuildTarget::LinuxGnu => {
+                        assert!(!linux_inbox.exists(), "{game} Linux inbox cleared");
+                        assert!(windows_inbox.is_dir(), "{game} Windows inbox preserved");
+                    }
+                    BuildTarget::WindowsGnu => {}
+                }
+            }
+        }
+    }
+
+    #[test]
     fn commands_carry_the_archive_and_never_a_proton_or_backend_argument() {
         let root = TempDir::new("commands");
         let tools = payload(&root.0, "tools/shader-cache");
@@ -2400,8 +2719,40 @@ mod tests {
     }
 
     #[test]
+    fn windows_exe_harness_manifest_uses_the_source_identity_not_a_timestamp() {
+        let root = TempDir::new("stamp-windows-manifest");
+        let dir = root.0.join("harness");
+        fs::create_dir_all(&dir).unwrap();
+        let harness = dir.join("spirv_harness.exe");
+        fs::write(&harness, b"MZ-windows-harness").unwrap();
+        let sha = format!("{:x}", Sha256::digest(fs::read(&harness).unwrap()));
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "contract": crate::toolchain::HARNESS_CONTRACT_VERSION,
+            "version": crate::toolchain::HARNESS_VERSION,
+            "source_digest": "source-windows",
+            "runtime_identifier": "win-x64",
+            "executable": "spirv_harness.exe",
+            "executable_sha256": sha,
+            "files": [{
+                "path": "spirv_harness.exe",
+                "size": fs::metadata(&harness).unwrap().len(),
+                "sha256": sha,
+            }],
+        });
+        fs::write(
+            dir.join(crate::toolchain::HARNESS_MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(harness_cache_identity(&harness), "1:source-windows");
+    }
+
+    #[test]
     fn completion_requires_spv_results_and_the_prefill_marker() {
         let root = TempDir::new("complete");
+        fs::create_dir_all(root.0.join("romfs")).unwrap();
+        fs::write(root.0.join("romfs/bf2.ard"), b"archive").unwrap();
         let cache = root.0.join("shader_cache").join("spirv");
         fs::create_dir_all(&cache).unwrap();
         assert!(!native_shaders_complete(&root.0));
@@ -2531,6 +2882,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\ncomplete: 1\n",
     #[test]
     fn pending_and_prune_only_retire_blocks_the_cache_already_has() {
         let root = TempDir::new("inbox-cache");
+        fs::create_dir_all(root.0.join("romfs")).unwrap();
+        fs::write(root.0.join("romfs/bf2.ard"), b"archive").unwrap();
         let missing = root.0.join("work/native/missing");
         let cache = root.0.join("shader_cache/spirv");
         fs::create_dir_all(&missing).unwrap();
@@ -3402,6 +3755,7 @@ Chinese,Taiwanese,Korean,SimplifiedChinese,TraditionalChinese"
             archive_size: 1,
             archive_mtime_ns: 1,
             scripts: "def".into(),
+            harness_file_identity: String::new(),
         };
         let mut archive_only = base.clone();
         archive_only.archive_mtime_ns = 2;
@@ -3417,8 +3771,54 @@ Chinese,Taiwanese,Korean,SimplifiedChinese,TraditionalChinese"
     }
 
     #[test]
+    fn a_legacy_timestamp_harness_stamp_is_adopted_once_without_retranslation() {
+        let current = ShaderStamp {
+            version: SHADER_STAMP_VERSION,
+            harness: format!("1:{}", "a".repeat(64)),
+            archive: "bf3.ard".into(),
+            archive_size: 1,
+            archive_mtime_ns: 1,
+            scripts: "def".into(),
+            harness_file_identity: "12345:678901234567890123".into(),
+        };
+        let mut legacy = current.clone();
+        legacy.harness = current.harness_file_identity.clone();
+        legacy.harness_file_identity.clear();
+        assert!(!legacy.translator_changed(&current));
+        assert!(legacy.equivalent(&current));
+
+        // A genuinely different translator source remains a different identity even when the
+        // installed harness file identity is unchanged.
+        let mut changed_source = current.clone();
+        changed_source.harness = format!("1:{}", "b".repeat(64));
+        changed_source.harness_file_identity = "99999:111111111111111111".into();
+        assert!(legacy.translator_changed(&changed_source));
+        assert!(!legacy.equivalent(&changed_source));
+
+        // A changed translation script still invalidates the legacy stamp.
+        let mut changed_scripts = current.clone();
+        changed_scripts.scripts = "changed".into();
+        assert!(legacy.translator_changed(&changed_scripts));
+
+        // A manifest change with an unchanged legacy-looking harness string is not adopted.
+        let legacy_file = ShaderStamp {
+            harness: "12345:678901234567890123".into(),
+            harness_file_identity: String::new(),
+            ..current.clone()
+        };
+        let other_file = ShaderStamp {
+            harness: "12345:678901234567890124".into(),
+            harness_file_identity: String::new(),
+            ..current
+        };
+        assert!(legacy_file.translator_changed(&other_file));
+    }
+
+    #[test]
     fn a_full_reset_removes_translations_and_preparation_but_keeps_the_inputs() {
         let root = TempDir::new("reset");
+        fs::create_dir_all(root.0.join("romfs")).unwrap();
+        fs::write(root.0.join("romfs/bf2.ard"), b"archive").unwrap();
         let layout = ArchiveShaderLayout::with_archive(&root.0, root.0.join("romfs/bf2.ard"));
         fs::create_dir_all(&layout.cache).unwrap();
         fs::write(layout.cache.join("aaaa.spv"), b"spv").unwrap();

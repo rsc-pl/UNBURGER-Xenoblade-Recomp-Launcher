@@ -29,18 +29,19 @@ use launcher_core::mods::{ModsError, ModsManager, ModsSnapshot, MoveDirection};
 use launcher_core::proton_manager::{
     ProtonConsent, ProtonInstallSession, ProtonInstallSnapshot, ProtonPaths, XdgRoots,
 };
-use launcher_core::setup::cache::{lift_is_reusable, ShaderCachePolicy};
+use launcher_core::setup::cache::ShaderCachePolicy;
 use launcher_core::setup::dump::{self, DumpReport};
 use launcher_core::setup::native_artifacts;
 use launcher_core::setup::{
     bundled_managed_python, detect_existing_install, detect_existing_nup_dump, find_native_python,
-    plan_import, restore_install_input, BootstrapSource, GameInput, InstallInputState,
+    plan_import, restore_install_input_for_target, BootstrapSource, GameInput, InstallInputState,
     InstallLayout, MaintenanceAction, MaintenanceScope, NativeLinuxSetup, NupRunState, NupSession,
     NupSessionConfig, NupSnapshot, SetupMode, SetupRequest, SetupRunOptions, SetupRunState,
     SetupSession, SetupSessionConfig, SetupSnapshot, TranslationHook,
 };
 use launcher_core::shell::{self, CommandOpener, RecordedReport};
 use launcher_core::storage::StorageLayout;
+use launcher_core::texture_packs::{TexturePackPaths, TexturePackSnapshot, TexturePacksManager};
 use launcher_core::updates::{
     LauncherReleaseRunState, LauncherReleaseSession, UpdateConsent, GITHUB_RELEASES_PAGE,
     RELEASE_INDEX_ENV,
@@ -72,9 +73,9 @@ use crate::model::{
     LauncherUpdateSummary, ModsPage, NativeLinkView, NupImportDecision, NupImportPlan,
     OperationError, OverviewView, PlayAvailability, ProtonDownloadAvailability, ProtonManagerView,
     ReadinessCheck, SchedView, SettingsPage, SetupAvailability, SetupDispatch, SetupEvidence,
-    SetupStepView, StatusMessage, StepState, TranslationSelection, TranslationView,
-    UnburgerDownloadAvailability, VoicePage, UNBURGER_MOD_NAME, UNBURGER_VOICE_NAME,
-    UNBURGER_VOICE_STEM,
+    SetupStepView, StatusMessage, StepState, TexturePacksPage, TranslationSelection,
+    TranslationView, UnburgerDownloadAvailability, VoicePage, UNBURGER_MOD_NAME,
+    UNBURGER_VOICE_NAME, UNBURGER_VOICE_STEM,
 };
 use crate::nav::Tab;
 use crate::services::GuiServices;
@@ -134,7 +135,7 @@ fn lock_prepared(slot: &PreparedAppSlotHandle) -> std::sync::MutexGuard<'_, Prep
 }
 
 /// Paths chosen in Setup. They are view state only: choosing a folder does not read, move or
-/// write anything. The setup service will consume them once process execution is wired.
+/// write anything. Setup consumes them when Start is pressed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SetupInputs {
     pub exefs: Option<PathBuf>,
@@ -189,6 +190,9 @@ pub struct App {
     pub settings_query: String,
     pub diagnostics: DiagnosticsView,
     pub mods: ModsPage,
+    /// Xenoblade 2 texture-pack view. Idle until the Mods page is opened with texture replacement
+    /// enabled or the player presses rescan; startup never scans the texture folder.
+    pub texture_packs: TexturePacksPage,
     pub voice: VoicePage,
     pub compatibility: CompatibilityFacts,
     /// The single resolved compatibility selection (backend/version/per-install prefix), shown on
@@ -205,6 +209,8 @@ pub struct App {
     pub layout: StorageLayout,
     pub proton_layout: StorageLayout,
     pub native_layout: StorageLayout,
+    /// The native Windows PE layout, with its own manifest under `build/native-windows/`.
+    pub windows_layout: StorageLayout,
     /// The backend selected on the Play page. Shared dump/mods/saves are backend-independent.
     pub selected_backend: BackendId,
     /// The game whose installation is active. XB3 is selectable (and remembered per game) but its
@@ -241,7 +247,8 @@ pub struct App {
     pub payload_root: PathBuf,
     /// A native interpreter resolved at startup, or an empty path (the doctor reports it).
     pub python: PathBuf,
-    /// Only an explicit root consents to setup. The current directory is not consent.
+    /// Setup requires an install root selected by the player; the current directory is not used
+    /// as an implicit root.
     pub install_root_explicit: bool,
     /// Whether an installation has actually been chosen and validated. The welcome screen is
     /// shown whenever this is not `Ready`.
@@ -385,6 +392,8 @@ pub struct App {
     backend_impl: Option<Arc<dyn ExecutionBackend>>,
     proton_backend: Option<Arc<dyn ExecutionBackend>>,
     native_backend: Arc<dyn ExecutionBackend>,
+    /// The native Windows backend, kept beside the native Linux one so a switch loses nothing.
+    windows_backend: Arc<dyn ExecutionBackend>,
     /// True when the composition root injected a backend that a rescan must not replace.
     backend_locked: bool,
     /// True while a location remembered in the launcher config is being validated. The successful
@@ -408,9 +417,11 @@ impl App {
         let GuiServices {
             layout,
             native_layout,
+            windows_layout,
             request,
             backend,
             native_backend,
+            windows_backend,
             preferred_backend,
             backend_locked,
             compat,
@@ -445,10 +456,10 @@ impl App {
         } else {
             preferred_backend
         };
-        let (layout, backend) = if selected_backend == BackendId::NativeLinux {
-            (native_layout.clone(), Some(native_backend.clone()))
-        } else {
-            (layout, backend)
+        let (layout, backend) = match selected_backend {
+            BackendId::NativeLinux => (native_layout.clone(), Some(native_backend.clone())),
+            BackendId::NativeWindows => (windows_layout.clone(), Some(windows_backend.clone())),
+            BackendId::Proton => (layout, backend),
         };
         let target = layout.launch_target(InstallKind::Package);
         let backend_view = match backend.as_ref() {
@@ -470,6 +481,20 @@ impl App {
             service_game,
         );
         let settings = SettingsPage::load(&SettingsPaths::from_install_root(&install_root));
+        let texture_packs = TexturePacksPage::idle(
+            &install_root,
+            settings
+                .snapshot
+                .value("settings.pbr_tex_override_dir")
+                .unwrap_or(""),
+            settings
+                .snapshot
+                .value("settings.pbr_tex_override")
+                .is_some_and(|value| {
+                    crate::model::setting_def("settings.pbr_tex_override")
+                        .is_some_and(|def| def.toggle_checked(value))
+                }),
+        );
         let runtime_build = launcher_core::setup::native_runtime::runtime_build_dir();
         let dlss_support = upscaler_dlss_support(
             &install_root,
@@ -532,7 +557,11 @@ impl App {
         } else {
             Tab::Play
         };
-        let install_input = restore_install_input(selected_game, &install_root);
+        let install_input = restore_install_input_for_target(
+            selected_game,
+            &install_root,
+            selected_backend.build_target(),
+        );
         let mut app = Self {
             tab: start_tab,
             prefs: UiPreferences::default(),
@@ -552,6 +581,7 @@ impl App {
             settings_query: String::new(),
             diagnostics,
             mods,
+            texture_packs,
             voice,
             compatibility,
             compat,
@@ -562,6 +592,7 @@ impl App {
             layout,
             proton_layout,
             native_layout,
+            windows_layout,
             selected_backend,
             selected_game,
             game_installs,
@@ -655,6 +686,7 @@ impl App {
             backend_impl: backend,
             proton_backend,
             native_backend,
+            windows_backend,
             backend_locked,
             startup_restore,
         };
@@ -1031,6 +1063,23 @@ impl App {
         self.character_customization.load(&root);
     }
 
+    /// Scan texture packs when the Mods page is opened for Xenoblade 2 with texture replacement
+    /// enabled. The default-off state keeps the folder untouched until the player presses Rescan.
+    fn ensure_texture_packs_page_use(&mut self) {
+        if self.tab != Tab::Mods || self.selected_game != GameKind::Xc2 {
+            return;
+        }
+        let enabled = saved_texture_override_enabled(self);
+        let dir = saved_texture_override_dir(self);
+        let root = self.install_root.clone();
+        if enabled {
+            self.texture_packs.refresh(&root, &dir, true);
+        } else {
+            self.texture_packs.enabled = false;
+            self.texture_packs.dir = TexturePackPaths::for_install_root(&root, &dir).root;
+        }
+    }
+
     /// True when the diagnostics page should show a report section. The voice section is display
     /// only for a title whose runtime implements the overlay. The underlying report and its log
     /// lines are still produced for the support bundle.
@@ -1166,6 +1215,7 @@ impl App {
         rebuilt.tab = tab;
         rebuilt.selected_game = game;
         rebuilt.coerce_available_tab();
+        rebuilt.ensure_texture_packs_page_use();
         // Merge: the rebuilt shell already loaded the persisted sources; keep any pick made since
         // the last save without ever borrowing another game's archive.
         for (id, path) in nup_sources {
@@ -1514,6 +1564,10 @@ impl App {
                 self.native_layout.clone(),
                 Some(self.native_backend.clone()),
             ),
+            BackendId::NativeWindows => (
+                self.windows_layout.clone(),
+                Some(self.windows_backend.clone()),
+            ),
         };
         self.layout = layout;
         self.backend_impl = backend;
@@ -1604,79 +1658,75 @@ impl App {
             .or_else(|| self.backend.selection_error.clone())
             .unwrap_or_else(|| "no backend capability report".into());
         let entry_ok = entry.is_file();
-        // XB3 records its link in the launcher-owned native manifest and its lift in
-        // `build/lift-state.json`; the Windows `install-manifest.json` pair never exists there.
-        let xb3 = self.selected_game == GameKind::Xc3;
         let xb1 = self.selected_game == GameKind::Xc1;
-        let xcx = self.selected_game == GameKind::Xcx;
-        let manifest_link = if xb3 {
-            launcher_core::setup::xb3::xb3_native_ready(&self.layout.shared.root)
-        } else if xb1 {
-            launcher_core::setup::xb1::xb1_native_ready(&self.layout.shared.root)
-        } else if xcx {
-            launcher_core::setup::xcx::xcx_native_ready(&self.layout.shared.root)
-        } else if self.selected_backend == BackendId::NativeLinux {
-            // The link entry must name the executable on disk; a manifest left beside a
-            // replacement ELF (a failed manifest write) is not a completed link.
-            launcher_core::setup::native_build::native_ready(&self.layout.shared.root)
-        } else {
-            manifest_has_link(&self.layout.platform.manifest)
+        // The link predicate is selected by execution backend/target first, then by title. A
+        // title-native ELF predicate must never judge a Windows-native install (or the reverse):
+        // each target writes its own executable suffix and manifest path.
+        let link_target = self.selected_backend.build_target();
+        let checked_manifest = launcher_core::setup::target_manifest_path(
+            &self.layout.shared.root,
+            self.selected_game,
+            link_target,
+        );
+        let checked_executable = launcher_core::setup::target_executable_path(
+            &self.layout.shared.root,
+            self.selected_game,
+            link_target,
+        );
+        let link_predicate = match self.selected_backend {
+            BackendId::NativeWindows => "native Windows manifest",
+            BackendId::NativeLinux => "native ELF manifest",
+            BackendId::Proton => "upstream manifest",
         };
+        let manifest_link = launcher_core::setup::target_link_ready(
+            &self.layout.shared.root,
+            self.selected_game,
+            link_target,
+        );
         // A manifest `link` is evidence of a link only while the artifact it names is present.
-        // An install can carry a native manifest for an `xc2_boot` that is no longer on disk;
+        // An install can carry a native manifest for an executable that is no longer on disk;
         // showing that as PASS is a false positive. Link evidence without the executable is
         // NEEDS, never PASS.
         let manifest_ok = entry_ok && manifest_link;
         let native_target = self.selected_backend == BackendId::NativeLinux;
+        let windows_native = self.selected_backend == BackendId::NativeWindows;
         // The native link consumes the lifted C++, so Play requires the recorded lift to still
         // describe the current patched ExeFS, sites and lifter. The Proton target keeps the
         // upstream manifest contract that its own engine records.
-        let lift_ok = if xb1 {
-            // XB1 lifts inside build_native_boot.sh; the lift artifact is the staged ExeFS the
-            // script reads, and the per-module lift records prove it was the input.
-            native_target
-                && launcher_core::setup::xb1::xb1_patched_exefs_complete(&self.layout.shared.root)
-                && launcher_core::setup::xb1::xb1_lift_current(&self.layout.shared.root)
-        } else if xcx {
-            // XBX uses the same staged-ExeFS lift contract with its four modules.
-            native_target
-                && launcher_core::setup::xcx::xcx_patched_exefs_complete(&self.layout.shared.root)
-                && launcher_core::setup::xcx::xcx_lift_current(&self.layout.shared.root)
-        } else {
-            match (xb3, native_target) {
-                (true, true) => {
-                    launcher_core::setup::xb3::xb3_lift_complete(&self.layout.shared.root)
-                        && launcher_core::setup::xb3::xb3_lift_current(&self.layout.shared.root)
-                }
-                (true, false) => {
-                    launcher_core::setup::xb3::xb3_lift_complete(&self.layout.shared.root)
-                }
-                (false, true) => {
-                    lift_is_reusable(&self.layout.shared.root)
-                        && launcher_core::setup::native_build::native_lift_current(
-                            &self.layout.shared.root,
-                        )
-                }
-                (false, false) => lift_is_reusable(&self.layout.shared.root),
-            }
-        };
+        let lift_ok = launcher_core::setup::target_lift_ready(
+            &self.layout.shared.root,
+            self.selected_game,
+            link_target,
+        );
         let prefill_entries = ShaderCachePolicy::for_install(&self.layout.shared.root).entries();
         // The native step is complete only when translation produced `.spv` + `results.tsv` and
         // the headless discovery wrote `build/prefilled`. A cache directory or `results.tsv`
         // alone is not Play evidence. Runtime-discovered growth (new programs, pipeline keys or a
         // marker the runtime rewrote for the same GPU/driver) is incremental maintenance that
         // Play performs itself, so it stays playable. The Proton target keeps its existing gate.
-        let native_shader_readiness = launcher_core::setup::archive_shaders::native_shaders_ready(
-            self.selected_game,
-            &self.layout.shared.root,
-        );
-        let native_prefill_ok = native_target && native_shader_readiness.playable();
-        let native_prefill_incremental = native_prefill_ok && !native_shader_readiness.is_ready();
+        // The Windows helper passes the native `.exe`, the Windows discovery inbox and the
+        // install-root working directory to the same shared readiness decision.
+        let native_shader_readiness = if windows_native {
+            launcher_core::setup::native_windows::shader_readiness(
+                &self.layout.shared.root,
+                self.selected_game,
+            )
+        } else {
+            launcher_core::setup::archive_shaders::native_shaders_ready(
+                self.selected_game,
+                &self.layout.shared.root,
+            )
+        };
+        let native_prefill_ok =
+            (native_target || windows_native) && native_shader_readiness.playable();
+        let native_prefill_incremental = (native_target || windows_native)
+            && native_prefill_ok
+            && !native_shader_readiness.is_ready();
         let native_prewarm_pending = matches!(
             native_shader_readiness,
             launcher_core::setup::prepare_signature::PrepareReadiness::PrecompilePending(_)
         );
-        let prefill_ok = if native_target {
+        let prefill_ok = if native_target || windows_native {
             native_prefill_ok
         } else {
             prefill_entries > 0
@@ -1707,6 +1757,7 @@ impl App {
                 match self.selected_backend {
                     BackendId::Proton => "Proton/UMU",
                     BackendId::NativeLinux => "Native Linux",
+                    BackendId::NativeWindows => "Native Windows",
                 }
             ),
             ok: backend_available,
@@ -1734,18 +1785,52 @@ impl App {
             label: "Install manifest (link)".into(),
             ok: manifest_ok,
             detail: if manifest_ok {
-                self.layout.platform.manifest.display().to_string()
+                format!(
+                    "{} verified against {} ({link_predicate})",
+                    checked_manifest.display(),
+                    checked_executable.display()
+                )
             } else if !entry_ok && manifest_link {
                 format!(
                     "{} has a `link` entry but the executable {} is missing; a link is only evidence together with its artifact",
-                    self.layout.platform.manifest.display(),
-                    entry.display()
+                    checked_manifest.display(),
+                    checked_executable.display()
+                )
+            } else if let Some(detail) = if windows_native {
+                launcher_core::setup::native_windows::package_stale_detail(
+                    &self.layout.shared.root,
+                    self.selected_game,
                 )
             } else {
-                format!(
-                    "{} is missing or has no completed `link` entry",
-                    self.layout.platform.manifest.display()
-                )
+                None
+            } {
+                format!("the native Windows installation does not match the current package: {detail}")
+            } else {
+                let recovery = if windows_native {
+                    Some(launcher_core::setup::native_windows::recover_windows_install_manifest(
+                        &self.layout.shared.root,
+                        self.selected_game,
+                    ))
+                } else {
+                    None
+                };
+                match recovery {
+                    Some(Ok(_)) => format!(
+                        "{} or {} is missing or incomplete, but the verified artifacts match the current package; run Setup to repair the record without recompiling",
+                        checked_manifest.display(),
+                        checked_executable.display()
+                    ),
+                    Some(Err(error)) => format!(
+                        "{} does not verify against {} and the installed artifacts cannot be recovered ({error}); run Setup to relink or repair the record",
+                        checked_manifest.display(),
+                        checked_executable.display()
+                    ),
+                    None => format!(
+                        "{} is missing or has no completed `link` entry for {} ({link_predicate}); run Setup again",
+                        checked_manifest.display(),
+                        checked_executable.display()
+                    ),
+                }
             },
         });
         checks.push(ReadinessCheck {
@@ -1773,6 +1858,15 @@ impl App {
             } else if xb1 {
                 "build/exefs-patched is missing or the recorded XB1 lift records are stale; run Setup"
                     .into()
+            } else if let Some(detail) = if windows_native {
+                launcher_core::setup::native_windows::package_stale_detail(
+                    &self.layout.shared.root,
+                    self.selected_game,
+                )
+            } else {
+                None
+            } {
+                format!("the native Windows lift is not current for the package: {detail}")
             } else {
                 "build/lift is missing, incomplete or stale; run Setup".into()
             },
@@ -1798,6 +1892,10 @@ impl App {
             } else if native_target {
                 format!(
                     "native shader translation and build/prefilled are incomplete ({native_shader_readiness}); let Setup finish the shaders step"
+                )
+            } else if windows_native {
+                format!(
+                    "the native Windows shader translation or its pipeline preparation is incomplete ({native_shader_readiness}); let Setup finish the shaders step"
                 )
             } else if prefill_entries > 0 {
                 format!("{prefill_entries} shader cache entr(y/ies) present")
@@ -1831,12 +1929,26 @@ impl App {
             BackendId::NativeLinux => {
                 format!("{} selected · backend not available", self.selected_backend)
             }
+            BackendId::NativeWindows if backend_available => {
+                format!("{} · native PE", self.selected_backend)
+            }
+            BackendId::NativeWindows => {
+                format!("{} selected · backend not available", self.selected_backend)
+            }
             BackendId::Proton => match &proton_selected {
                 Some(version) => format!("{} · {version}", self.selected_backend),
                 None => self.selected_backend.to_string(),
             },
         });
-        self.dlc_present = self.layout.shared.dlc_root.is_dir();
+        self.dlc_present = if self.selected_backend == BackendId::NativeWindows {
+            launcher_core::platform::native_windows::windows_aoc_dir(
+                &self.layout.shared.root,
+                self.selected_game,
+            )
+            .is_some()
+        } else {
+            self.layout.shared.dlc_root.is_dir()
+        };
         let selected_is_native = self.selected_backend == BackendId::NativeLinux;
         self.readiness = InstallationReadiness::evaluate(
             checks,
@@ -1875,10 +1987,12 @@ impl App {
         );
         self.proton_layout = services.layout;
         self.native_layout = services.native_layout;
+        self.windows_layout = services.windows_layout;
         self.request = services.request;
         self.compat = services.compat;
         self.proton_backend = services.backend;
         self.native_backend = services.native_backend;
+        self.windows_backend = services.windows_backend;
         self.backend_locked = services.backend_locked;
         self.config = services.config;
         self.proton = services.proton;
@@ -1959,10 +2073,16 @@ impl App {
             None
         };
         let dlc = if self.dlc_present {
-            format!(
-                "DLC payload present at {}",
-                self.layout.shared.dlc_root.display()
-            )
+            let path = if self.selected_backend == BackendId::NativeWindows {
+                launcher_core::platform::native_windows::windows_aoc_dir(
+                    &self.layout.shared.root,
+                    self.selected_game,
+                )
+                .unwrap_or_else(|| self.layout.shared.dlc_root.clone())
+            } else {
+                self.layout.shared.dlc_root.clone()
+            };
+            format!("DLC payload present at {}", path.display())
         } else {
             "No DLC payload observed".into()
         };
@@ -1988,11 +2108,22 @@ impl App {
             (None, false, _) => "Original game (no translation mod)".into(),
         };
         let voice = self.voice.summary();
+        let runtime_executable = self
+            .target
+            .executable
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.target.executable.display().to_string());
         let runtime = match (self.selected_backend, self.target.kind) {
             (BackendId::NativeLinux, _) => {
-                "Native Linux ELF · package runtime (xc2_boot)".to_string()
+                format!("Native Linux ELF · package runtime ({runtime_executable})")
             }
-            (_, InstallKind::Package) => "Proton/UMU · package runtime (xc2_boot.exe)".to_string(),
+            (BackendId::NativeWindows, _) => {
+                format!("Native Windows PE · package runtime ({runtime_executable})")
+            }
+            (_, InstallKind::Package) => {
+                format!("Proton/UMU · package runtime ({runtime_executable})")
+            }
             (_, InstallKind::Checkout) => "Developer checkout runtime".to_string(),
         };
         OverviewView {
@@ -2233,7 +2364,7 @@ impl App {
     }
 
     /// Live UNBURGER download controls. A compatible release or local archive must be selected
-    /// first; the provider validates and installs it, never the GUI.
+    /// first; the provider validates and installs it.
     pub fn unburger_download_availability(&self) -> UnburgerDownloadAvailability {
         let install_running = self
             .unburger_session
@@ -2556,7 +2687,7 @@ impl App {
         self.sync_unburger_update_view();
     }
 
-    /// The summary is one ordered list so the acceptance test and the view agree.
+    /// The summary is one ordered list so tests and the view agree.
     /// The compile/link target implied by the one selected backend. Setup, the summary, Play,
     /// Compatibility and Overview read this instead of deriving a second target from `backend`.
     pub fn setup_dispatch(&self) -> SetupDispatch {
@@ -2734,7 +2865,11 @@ impl App {
     pub fn refresh_setup(&mut self) {
         let doctor = doctor_state(&self.backend);
         let translation = translation_state(&self.translation);
-        self.install_input = restore_install_input(self.selected_game, &self.install_root);
+        self.install_input = restore_install_input_for_target(
+            self.selected_game,
+            &self.install_root,
+            self.selected_backend.build_target(),
+        );
         let evidence =
             SetupEvidence::from_layout(&self.layout, doctor, translation, self.selected_game);
         self.setup_steps = setup_checklist(
@@ -2742,17 +2877,19 @@ impl App {
             self.translation.uses_translation(),
             &evidence,
         );
-        self.native_link = if self.selected_backend.build_target()
-            == launcher_core::runtime::BuildTarget::WindowsGnu
-        {
-            native_link_view(self.host_is_linux, &self.install_root, None, true)
-        } else {
+        self.native_link = match self.selected_backend.build_target() {
+            launcher_core::runtime::BuildTarget::WindowsGnu => {
+                native_link_view(self.host_is_linux, &self.install_root, None, true)
+            }
+            launcher_core::runtime::BuildTarget::WindowsNative => NativeLinkView::not_applicable(
+                "The native Windows boot executable is produced by the launcher-hosted Setup engine (link step), not by the Linux Zig adapter. The Setup checklist reports its artifact.",
+            ),
             // The native Linux ELF target links with clang (`probe_native_build`); the Windows
             // Zig adapter never runs there. Probing it would report a missing Zig as a Setup
             // failure on an installation that Play accepts.
-            NativeLinkView::not_applicable(
+            launcher_core::runtime::BuildTarget::LinuxGnu => NativeLinkView::not_applicable(
                 "The native Linux ELF build links with clang, so the Windows Zig adapter is not probed. The backend capability and readiness checks cover this target.",
-            )
+            ),
         };
         self.existing_install = existing_install_view(
             &self.install_root,
@@ -2790,14 +2927,6 @@ pub fn owner_conflict(owner: Option<&str>, action: &str) -> Option<String> {
     owner.map(|owner| {
         format!("{owner} is running; {action} cannot own the same installation at once.")
     })
-}
-
-/// A completed link is recorded in the install manifest under the top-level `link` key. Upstream
-/// v0.3.6 writes the SHA-256 **string** from `link_inputs_hash()`, while `lift` is an object;
-/// readiness and resume must accept exactly the same shapes or a successful native link looks
-/// missing. Read only, called by the readiness probe rather than the view.
-fn manifest_has_link(path: &Path) -> bool {
-    launcher_core::setup::manifest::link_present(path)
 }
 
 fn doctor_state(backend: &BackendView) -> StepState {
@@ -2869,14 +2998,17 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
             if matches!(tab, Tab::Graphics | Tab::InGameFeatures) {
                 refresh_upscaler_support(app);
             }
+            app.ensure_texture_packs_page_use();
         }
         Message::NextTab => {
             app.tab = app.next_visible_tab();
             app.ensure_character_customization_loaded();
+            app.ensure_texture_packs_page_use();
         }
         Message::PreviousTab => {
             app.tab = app.previous_visible_tab();
             app.ensure_character_customization_loaded();
+            app.ensure_texture_packs_page_use();
         }
         Message::Keyboard(event) => {
             if let iced::keyboard::Event::KeyPressed { key, modifiers, .. } = event {
@@ -2887,6 +3019,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                                 if app.tab_available(tab) {
                                     app.tab = tab;
                                     app.ensure_character_customization_loaded();
+                                    app.ensure_texture_packs_page_use();
                                 }
                             }
                         }
@@ -2897,6 +3030,7 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
                                 app.next_visible_tab()
                             };
                             app.ensure_character_customization_loaded();
+                            app.ensure_texture_packs_page_use();
                         }
                         _ => {}
                     }
@@ -3332,6 +3466,12 @@ pub fn update(app: &mut App, message: Message) -> Task<Message> {
         Message::ModRebuildNow => mods_rebuild(app),
         Message::ModSafeModePlay => mods_safe_mode(app),
         Message::ModViewLog => mods_view_log(app),
+        Message::TexturePacksRescan => texture_packs_rescan(app),
+        Message::TexturePackToggle(folder, enabled) => {
+            texture_packs_set_enabled(app, &folder, enabled)
+        }
+        Message::TexturePackMove(folder, up) => texture_packs_move(app, &folder, up),
+        Message::TexturePacksOpenFolder => open_texture_packs_folder(app),
         Message::VoiceRefresh => refresh_voice(app),
         Message::PickVoicePack => return pick_voice_pack(),
         Message::VoicePackPicked(path) => voice_import(app, path.as_deref(), false),
@@ -3490,9 +3630,150 @@ fn select_sched_policy(app: &mut App, policy: launcher_core::sched::SchedPolicy)
     app.status = Some(StatusMessage::info(note + "."));
 }
 
+fn saved_texture_override_enabled(app: &App) -> bool {
+    app.settings
+        .snapshot
+        .value("settings.pbr_tex_override")
+        .is_some_and(|value| {
+            crate::model::setting_def("settings.pbr_tex_override")
+                .is_some_and(|def| def.toggle_checked(value))
+        })
+}
+
+fn saved_texture_override_dir(app: &App) -> String {
+    app.settings
+        .snapshot
+        .value("settings.pbr_tex_override_dir")
+        .unwrap_or("")
+        .to_string()
+}
+
+fn refresh_texture_packs_setting(app: &mut App) {
+    let enabled = saved_texture_override_enabled(app);
+    let dir = saved_texture_override_dir(app);
+    let root = TexturePackPaths::for_install_root(&app.install_root, &dir).root;
+    let dir_changed = root != app.texture_packs.dir;
+    app.texture_packs.enabled = enabled;
+    if dir_changed {
+        app.texture_packs.dir = root;
+        app.texture_packs.snapshot = None;
+        app.texture_packs.loaded = false;
+        app.texture_packs.error = None;
+        app.texture_packs.notice = None;
+    }
+    if app.selected_game == GameKind::Xc2 && app.tab == Tab::Mods && enabled {
+        load_texture_packs(app, false);
+    }
+}
+
+fn load_texture_packs(app: &mut App, announce: bool) {
+    if app.selected_game != GameKind::Xc2 {
+        return;
+    }
+    let enabled = saved_texture_override_enabled(app);
+    let dir = saved_texture_override_dir(app);
+    let root = app.install_root.clone();
+    let summary = app.texture_packs.refresh(&root, &dir, enabled);
+    if announce {
+        if let Some(error) = app.texture_packs.error.clone() {
+            app.status = Some(StatusMessage::error(format!("Texture pack scan: {error}")));
+        } else {
+            app.status = Some(StatusMessage::info(format!(
+                "Rescanned texture packs; {summary}."
+            )));
+        }
+    }
+}
+
+fn texture_packs_rescan(app: &mut App) {
+    if app.selected_game != GameKind::Xc2 {
+        app.status = Some(StatusMessage::info(
+            "Texture packs apply to Xenoblade 2 only.",
+        ));
+        return;
+    }
+    load_texture_packs(app, true);
+}
+
+fn texture_packs_consent(app: &mut App) -> bool {
+    if app.install_root_explicit {
+        return true;
+    }
+    let message = "Texture pack changes need an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker).";
+    app.texture_packs.error = Some(message.into());
+    app.status = Some(StatusMessage::error(message));
+    false
+}
+
+fn store_texture_packs_result(
+    app: &mut App,
+    result: Result<TexturePackSnapshot, launcher_core::texture_packs::TexturePacksError>,
+    action: &str,
+) {
+    match result {
+        Ok(snapshot) => {
+            app.texture_packs.dir = snapshot.root.clone();
+            app.texture_packs.loaded = true;
+            app.texture_packs.enabled = saved_texture_override_enabled(app);
+            app.texture_packs.error = snapshot.order_error.clone();
+            let summary = crate::model::texture_packs_summary(&snapshot);
+            app.texture_packs.snapshot = Some(snapshot);
+            let message = format!("{action} texture pack; {summary}.");
+            app.texture_packs.notice = Some(message.clone());
+            app.status = Some(StatusMessage::info(message));
+        }
+        Err(error) => {
+            let message = error.to_string();
+            app.texture_packs.error = Some(message.clone());
+            app.status = Some(StatusMessage::error(message));
+        }
+    }
+}
+
+fn texture_packs_set_enabled(app: &mut App, folder: &str, enabled: bool) {
+    if !texture_packs_consent(app) {
+        return;
+    }
+    let dir = saved_texture_override_dir(app);
+    let manager = TexturePacksManager::from_install_root(&app.install_root, &dir);
+    let result = manager.set_enabled(folder, enabled);
+    store_texture_packs_result(app, result, if enabled { "Enabled" } else { "Disabled" });
+}
+
+fn texture_packs_move(app: &mut App, folder: &str, up: bool) {
+    if !texture_packs_consent(app) {
+        return;
+    }
+    let dir = saved_texture_override_dir(app);
+    let manager = TexturePacksManager::from_install_root(&app.install_root, &dir);
+    let result = manager.move_pack(folder, up);
+    store_texture_packs_result(app, result, "Reordered");
+}
+
+fn open_texture_packs_folder(app: &mut App) {
+    if app.selected_game != GameKind::Xc2 {
+        return;
+    }
+    if !texture_packs_consent(app) {
+        return;
+    }
+    let configured = saved_texture_override_dir(app);
+    let dir = TexturePackPaths::for_install_root(&app.install_root, &configured).root;
+    app.texture_packs.dir = dir.clone();
+    match shell::open_directory(&opener(), &dir, true) {
+        Ok(path) => {
+            app.status = Some(StatusMessage::info(format!(
+                "Opened the texture pack folder {}.",
+                path.display()
+            )))
+        }
+        Err(error) => app.status = Some(StatusMessage::error(error)),
+    }
+}
+
 fn save_settings(app: &mut App) {
     if !app.install_root_explicit {
-        let message = "Saving settings needs an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker). The current directory is not treated as consent.";
+        let message = "Choose an installation folder before saving settings; an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker) is required.";
         app.settings.error = Some(message.into());
         app.status = Some(StatusMessage::error(message));
         return;
@@ -3529,6 +3810,7 @@ fn save_settings(app: &mut App) {
         Ok(report) => {
             app.settings.reload(&paths);
             app.reload_character_customization_if_loaded();
+            refresh_texture_packs_setting(app);
             refresh_upscaler_support(app);
             if let Ok(text) = std::fs::read_to_string(&app.layout.shared.config) {
                 app.config = ConfigView::from_text(app.layout.shared.config.clone(), &text);
@@ -3829,10 +4111,13 @@ fn start_setup_with(app: &mut App, reset_shader_cache: bool) {
         None
     };
     if reset_shader_cache {
-        if let Err(detail) = launcher_core::setup::archive_shaders::reset_translated_cache(
-            app.selected_game,
-            &app.install_root,
-        ) {
+        if let Err(detail) =
+            launcher_core::setup::archive_shaders::reset_translated_cache_for_target(
+                app.selected_game,
+                &app.install_root,
+                app.selected_backend.build_target(),
+            )
+        {
             app.status = Some(StatusMessage::error(format!(
                 "Could not rebuild the shader cache: {detail}"
             )));
@@ -4048,7 +4333,7 @@ fn request_restart(app: &mut App) {
 
 fn confirm_restart(app: &mut App) -> Task<Message> {
     if !app.restart_pending {
-        let message = "Press Restart launcher first; a single click is not consent.".to_string();
+        let message = "Select Restart launcher before confirming.".to_string();
         app.restart_notice = Some(message.clone());
         app.status = Some(StatusMessage::error(message));
         return Task::none();
@@ -4934,7 +5219,7 @@ fn pick_nup() -> Task<Message> {
 fn consent(app: &mut App, what: &str) -> bool {
     if !app.install_root_explicit {
         let message = format!(
-            "{what} needs an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker); the current directory is not consent."
+            "Choose an installation folder before {what}; an explicitly chosen install root (XC2_INSTALL_ROOT or a folder picker) is required."
         );
         app.status = Some(StatusMessage::error(message));
         return false;
@@ -5070,7 +5355,7 @@ fn mods_open_folder(app: &mut App, name: &str) {
 }
 
 fn record_report_action(app: &mut App) {
-    if !consent(app, "Recording a report") {
+    if !consent(app, "recording a report") {
         return;
     }
     match shell::record_report(&app.layout, app.selected_game) {
@@ -5093,7 +5378,7 @@ fn saves_import(app: &mut App, path: Option<&Path>) {
         ));
         return;
     };
-    if !consent(app, "Importing saves") {
+    if !consent(app, "importing saves") {
         return;
     }
     match shell::import_saves(&app.layout, path) {
@@ -5150,7 +5435,7 @@ fn nup_import(app: &mut App, path: Option<&Path>) {
     match plan.decision {
         NupImportDecision::Extract => {
             app.pending_nup = None;
-            if !consent(app, "Importing a .nup package") {
+            if !consent(app, "importing a .nup package") {
                 return;
             }
             app.nup_sources
@@ -5245,7 +5530,7 @@ fn nup_switch_game(app: &mut App) {
         ));
         return;
     }
-    if !consent(app, "Importing a .nup package") {
+    if !consent(app, "importing a .nup package") {
         return;
     }
     app.nup_sources
@@ -5378,7 +5663,7 @@ fn validate_dump(app: &mut App) {
     let summary = report.summary();
     let usable = report.usable();
     app.dump_report = Some(report);
-    if usable && consent(app, "Saving the game-files path") {
+    if usable && consent(app, "saving the game-files path") {
         if let Err(error) = dump::save_dump_path(&app.install_root, &path) {
             app.status = Some(StatusMessage::error(error));
             return;
@@ -5394,7 +5679,7 @@ fn validate_dump(app: &mut App) {
 }
 
 fn record_game_files(app: &mut App) {
-    if !consent(app, "Recording the game-files paths") {
+    if !consent(app, "recording the game-files paths") {
         return;
     }
     let (Some(exefs), Some(romfs)) = (
@@ -5430,7 +5715,7 @@ fn record_game_files(app: &mut App) {
 }
 
 fn add_to_steam(app: &mut App) {
-    if !consent(app, "Preparing a Steam shortcut") {
+    if !consent(app, "preparing a Steam shortcut") {
         return;
     }
     let shortcut = shell::SteamShortcut::new(
@@ -5526,7 +5811,7 @@ fn request_steam_write(app: &mut App) {
 fn confirm_steam_write(app: &mut App) {
     if !app.steam_write_pending {
         app.status = Some(StatusMessage::error(
-            "Press Write to selected account first; one click is not consent.",
+            "Select Write to selected account before confirming.",
         ));
         return;
     }
@@ -5612,7 +5897,7 @@ fn request_steam_remove(app: &mut App) {
 fn confirm_steam_remove(app: &mut App) {
     if !app.steam_remove_pending {
         app.status = Some(StatusMessage::error(
-            "Press Remove from selected account first; one click is not consent.",
+            "Select Remove from selected account before confirming.",
         ));
         return;
     }
@@ -5663,7 +5948,7 @@ fn confirm_steam_remove(app: &mut App) {
 }
 
 fn deploy_runtime_dlls(app: &mut App) {
-    if !consent(app, "Deploying runtime DLLs") {
+    if !consent(app, "deploying runtime DLLs") {
         return;
     }
     match native_artifacts::deploy_runtime_dlls(&app.layout, false) {
@@ -5678,7 +5963,7 @@ fn deploy_runtime_dlls(app: &mut App) {
 }
 
 fn apply_recompile(app: &mut App) {
-    if !consent(app, "Applying a pending rebuild") {
+    if !consent(app, "applying a pending rebuild") {
         return;
     }
     if let Some(message) = owner_conflict(app.install_owner(), "a recompile") {
@@ -5758,7 +6043,7 @@ fn locale_selected(app: &mut App, code: &str) {
 }
 
 fn start_upscaler(app: &mut App, kind: UpscalerKind) {
-    if !consent(app, "Downloading an upscaler") {
+    if !consent(app, "downloading an upscaler") {
         return;
     }
     let route = upscaler_route(app.selected_backend);
@@ -5813,7 +6098,7 @@ fn start_upscaler(app: &mut App, kind: UpscalerKind) {
 /// Install both NVIDIA components behind one action. The plan verifies every pinned file before
 /// it skips a component, so a repeated press fetches only what is missing or mismatched.
 fn install_dlss_components(app: &mut App) {
-    if !consent(app, "Installing the DLSS components") {
+    if !consent(app, "installing the DLSS components") {
         return;
     }
     let route = upscaler_route(app.selected_backend);
@@ -5976,7 +6261,8 @@ fn picked_status(label: &str, path: &Option<PathBuf>) -> StatusMessage {
     }
 }
 
-/// Mod mutations require an explicit install root; the current directory is not consent.
+/// Mod mutations require an install root selected by the player; the current directory is not
+/// used as an implicit root.
 fn mods_consent(app: &mut App) -> bool {
     if !app.install_root_explicit {
         let message = crate::model::MODS_CONSENT_REASON;
@@ -6367,9 +6653,10 @@ fn pick_voice_pack() -> Task<Message> {
     )
 }
 
-/// Voice mutations require an explicit install root; the current directory is not consent. They
-/// also require the selected title to implement the overlay, so a stale control or an inherited
-/// shortcut cannot write the XB2-only `[xc2]` keys into another title's ini.
+/// Voice mutations require an install root selected by the player; the current directory is not
+/// used as an implicit root. They also require the selected title to implement the overlay, so a
+/// stale control or an inherited shortcut cannot write the XB2-only `[xc2]` keys into another
+/// title's ini.
 fn voice_consent(app: &mut App) -> bool {
     if !app.voice_subtitles_supported() {
         let message = format!(
@@ -6576,7 +6863,7 @@ fn auto_enable_voice(app: &mut App) {
     app.voice_auto_from_translation = true;
     if !app.install_root_explicit {
         app.voice.notice = Some(format!(
-            "{UNBURGER_VOICE_NAME} will be installed and activated during Setup; the current directory is not treated as consent."
+            "Choose an installation folder to install and activate {UNBURGER_VOICE_NAME} during Setup."
         ));
         return;
     }

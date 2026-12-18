@@ -2,9 +2,18 @@
 // Synthetic tests for the XB1 DE identity adapter. No game data is read: the facts asserted here
 // are the ones the adapter records. The play-mode table is registered; the scene, probe and
 // prompt tables stay absent until each is verified for this title.
+#include <cstdlib>
 #include <cstring>
+#include <string>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include "nxrt/win_compat.h"
+#endif
 
 #include "xc1de_game.h"
+#include "nxrt/config.h"
 #include "nxrt/game.h"
 #include "nxrt/services.h"
 #include "test_framework.h"
@@ -100,6 +109,36 @@ NXTEST(core_registers_identity_and_play_defaults) {
     CHECK(g.play_defaults != nullptr);   // the keyboard/mouse table; its content is checked by play_xc1_defaults
     CHECK(g.prompts == nullptr);
     CHECK(g.title_defaults != nullptr);
+}
+
+NXTEST(title_defaults_set_the_enforced_display_version) {
+    const nxrt::game::Info& g = core_info();
+    REQUIRE(g.title_defaults != nullptr);
+    nxrt::services::TitleProfile profile;
+    g.title_defaults(profile);
+    CHECK(profile.display_version == "2.0.0");
+    CHECK_EQ(profile.program_id, 0x0100FF500E34A000ull);
+
+    // Without config or environment overrides the service profile answers the title's 2.0.0.
+    std::string saved;
+    const char* previous = std::getenv("NXRT_TITLE_DISPLAY_VERSION");
+    if (previous) saved = previous;
+    _putenv_s("NXRT_TITLE_DISPLAY_VERSION", "");
+    nxrt::config_clear();
+    nxrt::services::profile_reload();
+    CHECK(nxrt::services::profile().display_version == "2.0.0");
+
+    // An environment value from another title's base set replaces the title default because the
+    // config layer resolves NXRT_TITLE_DISPLAY_VERSION above the title defaults. That makes
+    // GetDisplayVersion disagree with the add-on's dlcver.bin ("2.0.0") and raises 2162-0102.
+    _putenv_s("NXRT_TITLE_DISPLAY_VERSION", "3.0.1");
+    nxrt::services::profile_reload();
+    CHECK(nxrt::services::profile().display_version == "3.0.1");
+
+    _putenv_s("NXRT_TITLE_DISPLAY_VERSION", saved.c_str());
+    nxrt::config_clear();
+    nxrt::services::profile_reload();
+    CHECK(nxrt::services::profile().display_version == (saved.empty() ? "2.0.0" : saved));
 }
 
 NXTEST(languages_cover_the_definitive_edition_set) {

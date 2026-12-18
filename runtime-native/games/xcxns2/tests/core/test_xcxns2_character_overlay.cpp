@@ -752,8 +752,8 @@ NXTEST(the_provider_resource_resolves_a_party_character) {
     stop_surface();
 }
 
-NXTEST(the_baseline_table_matches_the_audited_data_and_records_provenance) {
-    const uint8_t audited[23][3] = {
+NXTEST(the_baseline_table_matches_the_reference_data_and_records_provenance) {
+    const uint8_t reference[23][3] = {
         {0, 0, 0},       {100, 100, 100}, {100, 100, 100}, {100, 100, 100},
         {100, 100, 100}, {100, 100, 100}, {100, 100, 100}, {100, 100, 100},
         {100, 100, 100}, {100, 100, 100}, {100, 100, 100}, {100, 100, 100},
@@ -765,7 +765,7 @@ NXTEST(the_baseline_table_matches_the_audited_data_and_records_provenance) {
         float got[3] = {};
         CHECK(nxrt::games::xcxns2::character_baseline_for_pc_id(pc_id, got));
         for (int axis = 0; axis < 3; ++axis) {
-            CHECK_EQ(got[axis], static_cast<float>(audited[pc_id][axis]) / 100.0f);
+            CHECK_EQ(got[axis], static_cast<float>(reference[pc_id][axis]) / 100.0f);
         }
     }
     float missing[3] = {};

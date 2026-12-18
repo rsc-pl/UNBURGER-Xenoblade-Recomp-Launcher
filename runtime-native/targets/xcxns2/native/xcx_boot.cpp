@@ -43,6 +43,7 @@
 #include <string>
 
 #include "nxrt/config.h"
+#include "nxrt/display_plan.h"
 #include "nxrt/diag.h"
 #include "nxrt/dispatch.h"
 #include "nxrt/gfx.h"
@@ -64,13 +65,19 @@
 #include "xc2_modules.h"
 
 extern "C" {
+#ifndef XC2_RT_DLL
 extern const NxModule nxmod_main, nxmod_sdk, nxmod_subsdk0, nxmod_rtld;
 extern const uint32_t nxmod_main_abi, nxmod_sdk_abi, nxmod_subsdk0_abi, nxmod_rtld_abi;
+#endif
 // The XC2-sdk audio and Opus shims are linked but not armed below: their entry points are found by
 // export name, and this title's sdk image has not been validated for them.
 void xc2_opus301_install();
 void xc2_audio301_install();
 }
+
+#ifndef XCX_BUILD_STAMP
+#define XCX_BUILD_STAMP "dev"
+#endif
 
 namespace {
 
@@ -79,6 +86,21 @@ constexpr uint64_t kRtldBase = 0x7700000000ull;
 
 uint32_t g_main_handle = 0;
 
+// The module table: with XC2_RT_DLL the executable owns it and hands it over; without the define
+// this is the exe entry and the table below is the one the file always carried. A small range
+// wrapper lets the loops read both the same way.
+struct ModuleTable {
+    const ModEntry* first;
+    int count;
+    const ModEntry* begin() const { return first; }
+    const ModEntry* end() const { return first + count; }
+};
+
+#ifdef XC2_RT_DLL
+static const ModEntry* g_modules = nullptr;
+static int g_module_count = 0;
+static ModuleTable module_table() { return ModuleTable{g_modules, g_module_count}; }
+#else
 // The console loader's order: rtld first (it is the entry), then main, subsdk0, sdk.
 const ModEntry kModules[] = {
     {"rtld", &nxmod_rtld, &nxmod_rtld_abi},
@@ -86,6 +108,8 @@ const ModEntry kModules[] = {
     {"subsdk0", &nxmod_subsdk0, &nxmod_subsdk0_abi},
     {"sdk", &nxmod_sdk, &nxmod_sdk_abi},
 };
+static ModuleTable module_table() { return ModuleTable{kModules, int(sizeof(kModules) / sizeof(kModules[0]))}; }
+#endif
 
 [[noreturn]] void die(const char* fmt, ...) {
     va_list ap;
@@ -102,7 +126,7 @@ bool file_exists(const std::string& path) {
 }
 
 const ModEntry* module_by_name(const char* name) {
-    for (const ModEntry& module : kModules) {
+    for (const ModEntry& module : module_table()) {
         if (!std::strcmp(module.file, name)) return &module;
     }
     die("the module table has no %s", name);
@@ -153,7 +177,17 @@ bool run_shader_prepare(bool force, const std::string& programs_file) {
 
 }  // namespace
 
+#ifdef XC2_RT_DLL
+// The exe half owns the module table and hands it over before the entry runs.
+extern "C" __declspec(dllexport) void xcx_rt_set_modules(const ModEntry* mods, int count) {
+    g_modules = mods;
+    g_module_count = count;
+}
+extern "C" __declspec(dllexport) const char* xcx_rt_build_stamp() { return XCX_BUILD_STAMP; }
+extern "C" __declspec(dllexport) int xcx_rt_main(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     std::string exefs;
     std::string link = "host";
     std::string entry_mode = "rtld";
@@ -226,19 +260,15 @@ int main(int argc, char** argv) {
             const bool borderless = display.window_mode == "borderless";
             const bool exclusive = display.window_mode == "exclusive";
             const bool fullscreen = borderless || exclusive;
-            int64_t width = nxrt::config_get_int("gfx", "window_width", 0);
-            int64_t height = nxrt::config_get_int("gfx", "window_height", 0);
-            if (!fullscreen && (width <= 0 || height <= 0) && display.width >= 320 &&
-                display.height >= 240) {
-                width = display.width;
-                height = display.height;
-            }
-            if (fullscreen || width <= 0 || height <= 0) {
-                width = 1280;
-                height = 720;
-            }
-            window_desc.width = static_cast<int>(width);
-            window_desc.height = static_cast<int>(height);
+            int desktop_w = 0, desktop_h = 0;
+            nxrt::platform::desktop_size(&desktop_w, &desktop_h);
+            const nxrt::display_plan::BootWindow boot = nxrt::display_plan::boot_window_size(
+                fullscreen,
+                static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0)),
+                static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0)),
+                display.width, display.height, desktop_w, desktop_h);
+            window_desc.width = boot.width;
+            window_desc.height = boot.height;
             NXLOG_I("boot", "window %dx%d (%s)", window_desc.width, window_desc.height,
                     display.window_mode.c_str());
             if (!nxrt::platform::create_window(window_desc)) die("cannot create the window");
@@ -301,7 +331,7 @@ int main(int argc, char** argv) {
     // path uses only when no other layer set a value, so an explicit choice always wins.
     if (!nxrt::config_has("system", "region")) nxrt::config_set("system", "region", "USA");
 
-    for (const ModEntry& module : kModules) {
+    for (const ModEntry& module : module_table()) {
         const std::string path = exefs + "/" + module.file;
         if (!file_exists(path)) die("module file not found: %s", path.c_str());
         nxrt::LoadOptions options;

@@ -27,6 +27,7 @@
 #include <string>
 
 #include "nxrt/config.h"
+#include "nxrt/display_plan.h"
 #include "nxrt/diag.h"
 #include "nxrt/render_quality.h"
 #include "nxrt/dispatch.h"
@@ -103,7 +104,7 @@ struct ModuleTable {
 #ifdef XC2_RT_DLL
 static const ModEntry *g_modules = nullptr;
 static int g_module_count = 0;
-extern "C" __declspec(dllexport) void xc2_rt_set_modules(const ModEntry *mods, int count) {
+extern "C" __declspec(dllexport) void xc3_rt_set_modules(const ModEntry *mods, int count) {
     g_modules = mods;
     g_module_count = count;
 }
@@ -2394,8 +2395,15 @@ static bool run_shader_prepare(bool interactive, bool force, const std::string& 
     return !res.cancelled && res.failed == 0;
 }
 
+#ifndef XC2_BUILD_STAMP
+#define XC2_BUILD_STAMP "dev"
+#endif
 #ifdef XC2_RT_DLL
-extern "C" __declspec(dllexport) int xc2_rt_main(int argc, char **argv) {
+// The exe half compares this stamp with its own so a runtime and stub from two builds are caught
+// before the game starts. The DLL exports the Xenoblade 3 prefix; the boot source was derived from
+// the Xenoblade 2 one and the lifted-module ABI header keeps its original file name.
+extern "C" __declspec(dllexport) const char* xc3_rt_build_stamp() { return XC2_BUILD_STAMP; }
+extern "C" __declspec(dllexport) int xc3_rt_main(int argc, char **argv) {
 #else
 int main(int argc, char **argv) {
 #endif
@@ -2449,30 +2457,24 @@ int main(int argc, char **argv) {
         start_borderless = (play_disp.window_mode == "borderless");
         start_exclusive = (play_disp.window_mode == "exclusive");
         const bool start_fullscreen = start_borderless || start_exclusive;
-        int win_w = static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0));
-        int win_h = static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0));
-        const char* size_src = "[gfx] window_width/height";
-        if (!start_fullscreen && (win_w <= 0 || win_h <= 0) && play_disp.width >= 320 && play_disp.height >= 240) {
-            win_w = play_disp.width;
-            win_h = play_disp.height;
-            size_src = "controls.ini";
-        }
-        if (start_fullscreen || win_w <= 0 || win_h <= 0) {
 #ifdef _WIN32
-            win_w = ::GetSystemMetrics(SM_CXSCREEN);
-            win_h = ::GetSystemMetrics(SM_CYSCREEN);
+        const int desktop_w = ::GetSystemMetrics(SM_CXSCREEN);
+        const int desktop_h = ::GetSystemMetrics(SM_CYSCREEN);
 #else
-            win_w = 0;   // SDL picks the desktop mode for the fullscreen switch; 0 takes the 1280x720 fallback below
-            win_h = 0;
+        int desktop_w = 0, desktop_h = 0;
+        nxrt::platform::desktop_size(&desktop_w, &desktop_h);
 #endif
-            if (win_w < 320 || win_h < 240) { win_w = 1280; win_h = 720; }   // no desktop mode to ask (session 0)
-            // Cap default windowed size at 1440p preserving aspect ratio so 4K desktops stay sharp without blowing VRAM at first boot.
-            if (!start_fullscreen && win_h > 1440) {
-                win_w = (std::max)(320, static_cast<int>(static_cast<long long>(win_w) * 1440 / win_h));
-                win_h = 1440;
-            }
-            size_src = "auto display";
-        }
+        const nxrt::display_plan::BootWindow boot = nxrt::display_plan::boot_window_size(
+            start_fullscreen,
+            static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0)),
+            static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0)),
+            play_disp.width, play_disp.height, desktop_w, desktop_h);
+        const char* size_src = "[gfx] window_width/height";
+        if (boot.source == nxrt::display_plan::WindowSizeSource::ControlsIni) size_src = "controls.ini";
+        else if (boot.source == nxrt::display_plan::WindowSizeSource::Display ||
+                 boot.source == nxrt::display_plan::WindowSizeSource::Fallback) size_src = "auto display";
+        const int win_w = boot.width;
+        const int win_h = boot.height;
         wd.width = win_w;
         wd.height = win_h;
         NXLOG_I("boot", "window %dx%d (%s, %s)", win_w, win_h, play_disp.window_mode.c_str(), size_src);

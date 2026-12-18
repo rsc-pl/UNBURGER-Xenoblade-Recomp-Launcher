@@ -7,7 +7,7 @@
 // header-only so the game adapter (xc3ns2_core.cpp), the native boot and the runtime tests all describe
 // the same table.
 //
-// The layout follows Xenoblade 2's accepted production scheme so a player moving between the two games keeps
+// The layout follows Xenoblade 2's default bindings so a player moving between the two games keeps
 // the same muscle memory: WASD/arrows move, IJKL turn the camera, E / left mouse / Enter confirm,
 // Space / Backspace / Esc cancel, the number row carries the face buttons, Q/R are ZL/ZR, Tab is +,
 // V is -, the wheel scrolls, Z/C drive d-pad left/right. The mouse camera is implemented in the boot

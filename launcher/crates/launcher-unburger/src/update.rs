@@ -19,12 +19,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use launcher_core::platform::fs::{HostFs, SystemHostFs};
+
 use crate::ips;
 use crate::profile::GithubRelease;
 
 /// Release metadata is reused for one hour unless the player asks for a manual check.
 pub const CACHE_TTL_SECS: u64 = 3600;
-const CACHE_SCHEMA: u32 = 1;
+/// Version 2 rejects caches written with a future timestamp by an older launcher.
+const CACHE_SCHEMA: u32 = 2;
 
 /// How the installed release should follow the repository.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,8 +238,16 @@ pub fn read_cache(path: &Path, repo: &str) -> Option<(u64, Vec<GithubRelease>)> 
     Some((document.fetched_at, document.releases))
 }
 
-/// Replace the cache atomically. A cache write failure is reported to the caller but never
-/// prevents an otherwise valid answer.
+/// A cache timestamp later than `now` is not fresh: it can come from a clock that moved backwards, a
+/// dual-boot time skew or a copied file. Treating it as fresh would pin an older release catalog for
+/// as long as the clock stays behind it.
+fn cache_is_fresh(fetched_at: u64, now: u64) -> bool {
+    fetched_at <= now && now - fetched_at <= CACHE_TTL_SECS
+}
+
+/// Replace the cache atomically using a unique temporary file, with retries on Windows
+/// if the destination is locked.
+/// A cache write failure is reported to the caller but never prevents an otherwise valid answer.
 pub fn write_cache(
     path: &Path,
     repo: &str,
@@ -249,13 +260,10 @@ pub fn write_cache(
         fetched_at,
         releases: releases.to_vec(),
     };
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
     let text = serde_json::to_string_pretty(&document).map_err(|error| error.to_string())?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, text).map_err(|error| error.to_string())?;
-    fs::rename(&temporary, path).map_err(|error| error.to_string())
+    SystemHostFs
+        .atomic_write(path, text.as_bytes())
+        .map_err(|error| error.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -585,10 +593,12 @@ where
         return UpdateCheck::not_installed(repo);
     };
 
-    let cache = read_cache(cache_path, repo);
+    // A future-dated cache is ignored for both the fast path and the failed-fetch fallback. It
+    // cannot prove when the catalog was fetched, so it must never hide a newer release.
+    let cache = read_cache(cache_path, repo).filter(|(fetched_at, _)| *fetched_at <= now);
     if !manual {
         if let Some((fetched_at, releases)) = &cache {
-            if now.saturating_sub(*fetched_at) <= CACHE_TTL_SECS {
+            if cache_is_fresh(*fetched_at, now) {
                 return evaluate_update(
                     repo,
                     Some(installed),

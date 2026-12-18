@@ -2,22 +2,21 @@
 //! The XBX (Xenoblade X Definitive Edition - Nintendo Switch 2 Edition) UNBURGER
 //! provider.
 //!
-//! The official Switch 2 archive uses the same audited shape as XB1 DE: a loose
-//! `romfs/ub/*.bdat` override plus one `exefs/<build-id>.ips`. Only the repository, release and
-//! Build ID facts differ:
+//! The Xenoblade X Definitive Edition provider accepts a Switch 2 archive containing
+//! `romfs/ub/*.bdat` and an IPS for the installed main Build ID. The archive uses the same layout
+//! as Xenoblade 1 Definitive Edition; the repository, release and Build ID facts are:
 //!
 //! ```text
-//! rsc-pl/Xenoblade-X-DE-Unburger  V0.5.0
-//! Xenoblade-X-DE-Unburger-SW2-0-5-0.zip
+//! Reference release: rsc-pl/Xenoblade-X-DE-Unburger  V0.5.0
+//! Asset: Xenoblade-X-DE-Unburger-SW2-0-5-0.zip
 //!   Xenoblade X DE Unburger SW2/
 //!     romfs/ub/*.bdat               1,802 BDAT files (RomFS override)
 //!     exefs/CECD4049...BBBB2.ips    classic IPS, offset/size records
 //! ```
 //!
-//! The Switch 1 archive is named `...-SW1-...` and is rejected, never converted. Nothing here
-//! runs the game, a lifter or a patcher. An install stages the validated RomFS and IPS under
-//! `<install>/mods/UNBURGER`, records the official archive digest and switches the Japanese
-//! language slot. The native Setup applies the IPS before it lifts and links the game.
+//! The Switch 1 archive is named `...-SW1-...` and is rejected. The provider stages the validated
+//! RomFS and IPS under `<install>/mods/UNBURGER`, records the archive digest and switches the
+//! Japanese language slot. The native Setup applies the IPS before it lifts and links the game.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -42,7 +41,7 @@ pub const REPO_URL: &str = "https://github.com/rsc-pl/Xenoblade-X-DE-Unburger";
 pub const RELEASES_API: &str =
     "https://api.github.com/repos/rsc-pl/Xenoblade-X-DE-Unburger/releases?per_page=100";
 
-/// Switch 2 Edition version this provider is audited against.
+/// Switch 2 Edition game version this provider targets.
 pub const TARGET_GAME_VERSION: &str = "2.0.0";
 /// The `main` Build ID the official Switch 2 IPS targets (40 hex, uppercase like upstream).
 pub const TARGET_BUILD_ID_40: &str = "CECD404955035A51747C746CFA652E10D3EBBBB2";
@@ -52,27 +51,28 @@ pub const TARGET_BUILD_ID_40: &str = "CECD404955035A51747C746CFA652E10D3EBBBB2";
 pub const REQUIRED_LANGUAGE: &str = "Japanese";
 pub const MOD_DIR_NAME: &str = "UNBURGER";
 
-/// The audited V0.5.0 Switch 2 release. A matching digest is reported as pinned evidence; a
-/// different archive is still validated structurally and by Build ID, because a future release
-/// may legitimately change bytes.
+/// The V0.5.0 Switch 2 reference release. Its SHA-256 and byte count identify the recorded
+/// archive; a different archive is still validated structurally and by Build ID, because a newer
+/// release may change the bytes.
 pub const RELEASE_050_TAG: &str = "V0.5.0";
 pub const RELEASE_050_VERSION: &str = "0.5.0";
 pub const RELEASE_050_ASSET: &str = "Xenoblade-X-DE-Unburger-SW2-0-5-0.zip";
 pub const RELEASE_050_SHA256: &str =
     "0f7cca0660d66f6f60f810af8163a7fa84ba49df1278fc99462ca842bf7ce739";
 pub const RELEASE_050_BYTES: u64 = 7_116_323;
-/// The audited archive's BDAT count. Reported in the manifest; not a hard install gate.
+/// BDAT file count of the V0.5.0 reference archive. Reported in the manifest; not an install
+/// requirement.
 pub const RELEASE_050_BDAT_FILES: usize = 1_802;
 
 /// Xenoblade X Definitive Edition asset stems. The shared classifier accepts the long and short
-/// edition markers; the Switch 1 archive is still never offered as the Switch 2 translation.
+/// edition markers; the Switch 1 archive is not offered as the Switch 2 translation.
 pub const ASSET_STEMS: RepositoryAssetStems = RepositoryAssetStems {
     translation: "xenoblade-x-de-unburger",
     voice: None,
 };
 
-/// Classify an XBX asset by its real name. The Switch 1 archive is a distinct edition and is
-/// never offered as the Switch 2 translation.
+/// Classify an XBX asset by its real name. The Switch 1 archive is a distinct edition and is not
+/// offered as the Switch 2 translation.
 pub fn classify_asset(name: &str) -> AssetKind {
     crate::profile::classify_repository_asset(name, ASSET_STEMS)
 }
@@ -85,7 +85,8 @@ pub fn is_switch2_translation(name: &str) -> bool {
 }
 
 /// The result of inspecting one XBX archive. `pinned_release_verified` records whether the bytes
-/// are the audited V0.5.0 asset; it never makes an otherwise incompatible archive installable.
+/// match the V0.5.0 reference release archive; a matching digest does not make an incompatible
+/// archive installable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XcxValidatedPackage {
     pub archive_sha256: String,
@@ -139,7 +140,7 @@ pub fn inspect_archive(
     };
     let reason = if !validated.structure.is_switch2_layout() {
         Some(if validated.structure.romfs_bdat_jp_files > 0 {
-            "Switch 1 layout (romfs/bdat) or missing Switch 2 IPS; never install this into the Switch 2 recomp".into()
+            "Switch 1 layout (romfs/bdat) or missing Switch 2 IPS; not installable into the Switch 2 recomp".into()
         } else {
             "missing the Switch 2 romfs/ub BDAT folder or exefs/<build-id>.ips".into()
         })
@@ -300,7 +301,8 @@ fn copy_tree(source: &Path, dest: &Path) -> Result<(), String> {
 
 /// Install a validated Switch 2 archive into the XBX install root. The RomFS override and IPS
 /// are staged under `mods/UNBURGER`, the mod is enabled in `nxrt.ini`, the Japanese slot is
-/// selected and the provider manifest records the exact digest.
+/// selected and the provider manifest records the exact digest. The native Setup lift step
+/// applies the IPS to the staging ExeFS before linking `xcx_boot`.
 pub fn install_archive(
     paths: &XcxPaths,
     archive_path: &Path,
@@ -325,7 +327,7 @@ pub fn install_archive(
     let mut warnings = Vec::new();
     if !validated.pinned_release_verified {
         warnings.push(
-            "the archive is not the audited V0.5.0 asset; it was accepted by structure and Build ID"
+            "the archive differs from the V0.5.0 reference release digest; it was accepted by structure and Build ID"
                 .to_string(),
         );
     }
@@ -762,8 +764,9 @@ pub struct XcxSelectedPackage {
 }
 
 /// Discovery, download and install for the official repository. Only
-/// `https://github.com/rsc-pl/Xenoblade-X-DE-Unburger` is contacted; a Switch 1 asset is never a
-/// candidate and never a fallback.
+/// `https://github.com/rsc-pl/Xenoblade-X-DE-Unburger` is contacted; a Switch 1 asset is not a
+/// candidate or fallback. The provider stages the RomFS override and the IPS under
+/// `mods/UNBURGER`; Setup applies the IPS during the native lift.
 pub struct XcxProvider {
     paths: XcxPaths,
     http: Box<dyn HttpClient>,
@@ -1145,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn the_official_release_identity_matches_the_audited_archive() {
+    fn the_official_release_identity_matches_the_reference_archive() {
         assert_eq!(REPO, "rsc-pl/Xenoblade-X-DE-Unburger");
         assert_eq!(TARGET_GAME_VERSION, "2.0.0");
         assert_eq!(

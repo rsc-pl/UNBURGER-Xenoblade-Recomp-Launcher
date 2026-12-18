@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The runtime's own interface language (nxrt/ui_language.h): controls.ini [fps] menu_lang, the F1
-// overlay setting, else the host display language. It never reads or changes the title's
-// [system] language slot, so UNBURGER's required Japanese slot no longer forces Japanese chrome.
+// overlay setting, with American English as the default when the key is absent. An explicit
+// "zh" stays Simplified Chinese. It never reads or changes the title's [system] language slot or
+// the host display language, so UNBURGER's required Japanese slot cannot force Japanese chrome
+// and a non-English host locale cannot select the overlay language.
 //
 // The accessor runs in per-frame HUD code (the navigation overlay resolves its strings every draw),
 // so the answer is cached: the ini is read once, then served from memory while a metadata stamp
@@ -104,8 +106,9 @@ bool same(const Stamp& a, const Stamp& b) {
 }
 
 // controls.ini [fps] menu_lang, normalized to "en" / "zh", or "" when the key is absent or names
-// something the F1 menu does not offer. The file is the same one play_config.cpp reads and writes;
-// reading it here keeps the accessor usable before (and independently of) the play settings load.
+// something the F1 menu does not offer (American English is then used). The file is the same one
+// play_config.cpp reads and writes; reading it here keeps the accessor usable before (and
+// independently of) the play settings load.
 std::string read_menu_lang(const std::string& full) {
     char buf[32] = {};
     GetPrivateProfileStringA("fps", "menu_lang", "", buf, sizeof buf, full.c_str());
@@ -214,43 +217,15 @@ EnglishTerminology detect_terminology() {
     return unburger_effective() ? EnglishTerminology::Unburger : EnglishTerminology::Standard;
 }
 
-// The languages the chrome tables actually ship (the NavStrings tables in the upstream overlay).
-// Everything else - Dutch, Portuguese, Brazilian Portuguese, Russian, any future id - resolves to
-// American English here, so no consumer needs a default of its own and the accessor never hands
-// out a language it cannot draw.
-services::Language clamp_chrome(services::Language l) {
-    using L = services::Language;
-    switch (l) {
-    case L::Japanese:
-    case L::SimplifiedChinese:
-    case L::TraditionalChinese:
-    case L::Chinese:              // generic Chinese: the chrome draws it with the traditional table
-    case L::Taiwanese:
-    case L::Korean:
-    case L::French:
-    case L::CanadianFrench:
-    case L::German:
-    case L::Italian:
-    case L::Spanish:
-    case L::LatinAmericanSpanish:
-    case L::AmericanEnglish:
-    case L::BritishEnglish:       // an English variant the chrome draws with kNavEn
-        return l;
-    default:
-        return L::AmericanEnglish;
-    }
-}
-
 // Fills the cache from the file (one open) and records the stamp it was read at. Caller holds g_mu.
 void rebuild(const std::string& controls, const std::string& full) {
     g_controls = controls;
     g_answer.code = full.empty() ? std::string() : read_menu_lang(full);
-    if (g_answer.code == "en")
-        g_answer.language = services::Language::AmericanEnglish;
-    else if (g_answer.code == "zh")
-        g_answer.language = services::Language::SimplifiedChinese;
-    else
-        g_answer.language = clamp_chrome(services::host_language());   // unset: the OS language, never the game slot
+    // An absent or unrecognized key uses the overlay menu default (American English), the same
+    // language play_config.cpp uses for an absent [fps] menu_lang. Only an explicit zh selects
+    // Simplified Chinese; the host locale and the game's [system] language are never consulted.
+    g_answer.language = (g_answer.code == "zh") ? services::Language::SimplifiedChinese
+                                                : services::Language::AmericanEnglish;
     g_answer.terminology = detect_terminology();                       // independent of menu_lang and the game slot
     g_stamp = stamp_of(full);
     g_checked_ms = steady_ms();

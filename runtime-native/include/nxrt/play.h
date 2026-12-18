@@ -65,6 +65,7 @@ void set_picker_enabled(bool on);                                       // persi
 bool picker_enabled();                                                   // the current picker switch
 void toggle_picker();                                                    // toggle destination picker window
 bool overlay_blocks_game();                 // true while the F1 overlay (or on-screen keyboard) wants keyboard/mouse/pad input
+bool overlay_wants_cursor();                // true while any overlay (including standalone End PBR panel) needs a free mouse pointer
 
 // The binding engine's contribution at `now_ns`: Switch buttons plus stick deflection in -1..1. Play mode installs its
 // own input source (PlaySource) that already merges this, but a game whose own source replaces it (xc2_boot's LiveInput

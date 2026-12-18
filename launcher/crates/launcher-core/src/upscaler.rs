@@ -88,6 +88,14 @@ pub fn route(backend: BackendId) -> UpscalerRoute {
             native_ngx: false,
             native_fsr_embedded: false,
         },
+        // The native Windows PE runs on a Windows host, so it uses the Windows Streamline and
+        // FidelityFX DLLs rather than the Linux NGX path.
+        BackendId::NativeWindows => UpscalerRoute {
+            windows_dlss: true,
+            windows_fsr: true,
+            native_ngx: false,
+            native_fsr_embedded: false,
+        },
     }
 }
 

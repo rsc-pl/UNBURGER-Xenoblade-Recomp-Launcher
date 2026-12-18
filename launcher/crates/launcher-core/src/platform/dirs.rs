@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Host directory resolution shared by Linux and Windows.
 //!
-//! Linux keeps the existing XDG behavior unchanged. Windows maps the roaming profile to the
-//! launcher configuration directory and the local profile to data, cache, state, logs, tools,
-//! runtime builds, the shader harness and the release channel. Explicit absolute override
-//! variables name the final per-role directory; relative or empty values are ignored with a
-//! recorded warning. Missing required Windows bases are explicit errors, never `/`.
+//! On Linux, [`HostDirs::resolve`] maps the supplied home directory and optional XDG base
+//! directories to the launcher directory bases. On Windows, the roaming AppData base holds the
+//! launcher configuration directory and the local AppData base holds launcher data; cache and
+//! state default beneath the data directory, and logs, tools, runtime builds, the shader harness
+//! and the release channel are derived beneath the data or state directories. Known Folder values
+//! take precedence over environment fallbacks.
+//!
+//! Explicit absolute override variables name the final per-role directory. Relative values are
+//! ignored with a recorded warning; empty values are treated as unset. Missing required Windows
+//! bases are explicit errors, never `/`.
 //!
 //! [`HostDirs::resolve_windows`] is a pure resolver so the Windows mapping can be exercised on any
 //! host with synthetic environment values; [`HostDirs::from_host_environment`] reads the real
@@ -15,8 +20,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// Directory name under the platform config/data roots. Kept identical to the Linux value so
-/// both hosts find the same launcher-owned folder name.
+/// Directory name used beneath the platform configuration and data roots.
 pub const LAUNCHER_DIR: &str = "xenoblade-launcher";
 
 /// Explicit override variable names. Each names the final role directory, not a base path.
@@ -51,8 +55,8 @@ impl fmt::Display for HostDirsError {
 
 impl std::error::Error for HostDirsError {}
 
-/// Explicit environment overrides. `None` means the variable is unset; `Some("")` is treated the
-/// same as unset by the resolver.
+/// Explicit Windows environment overrides. `None` means the variable is unset; `Some("")` is
+/// treated the same as unset by the resolver.
 #[derive(Clone, Debug, Default)]
 pub struct HostOverrides<'a> {
     pub config_dir: Option<&'a OsStr>,
@@ -100,8 +104,8 @@ pub struct HostDirs {
 }
 
 impl HostDirs {
-    /// Existing deterministic constructor: base directories with XDG defaults. Linux callers and
-    /// tests keep the exact previous behavior.
+    /// Resolve XDG base directories using the supplied home directory and optional overrides.
+    /// Missing overrides use `.config`, `.local/share`, `.cache` and `.local/state` under `home`.
     pub fn resolve(
         home: &Path,
         config: Option<&Path>,
@@ -128,8 +132,12 @@ impl HostDirs {
         }
     }
 
-    /// Production resolver. Linux reads `HOME`/`XDG_*` exactly as before; Windows prefers the
-    /// Known Folder API and falls back to `%APPDATA%`, `%LOCALAPPDATA%` and `%USERPROFILE%`.
+    /// Resolve host directories from the process environment.
+    ///
+    /// Linux reads the absolute `HOME` path and `XDG_*` base directories, falling back to `/`
+    /// when `HOME` is unset or relative. Windows reads the Known Folder API first, then the
+    /// `%APPDATA%`, `%LOCALAPPDATA%` and `%USERPROFILE%` environment values, and applies the
+    /// explicit `XC2_LAUNCHER_*_DIR` overrides as final role directories.
     pub fn from_host_environment() -> Result<Self, HostDirsError> {
         #[cfg(not(windows))]
         {
@@ -180,8 +188,9 @@ impl HostDirs {
         }
     }
 
-    /// Pure Windows mapping. Known Folder values win over environment variables; a required base
-    /// that is absent or not absolute is a `MissingBase` error.
+    /// Pure Windows mapping. Known Folder values win over environment variables, and absolute
+    /// overrides replace the final role directories; a required base that is absent or not
+    /// absolute is a `MissingBase` error.
     pub fn resolve_windows(env: &HostEnv<'_>) -> Result<Self, HostDirsError> {
         let config_base = env
             .known

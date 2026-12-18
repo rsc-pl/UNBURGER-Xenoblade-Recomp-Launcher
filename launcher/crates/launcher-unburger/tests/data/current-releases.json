@@ -1,0 +1,353 @@
+{
+  "xc2": [
+    {
+      "tag_name": "V0.9.5",
+      "name": "V0.9.5",
+      "published_at": "2026-12-14T00:12:54Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "x2-wiki-local-companion-userscript-v1.0.0.zip",
+          "size": 2775813,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.5/x2-wiki-local-companion-userscript-v1.0.0.zip",
+          "digest": "sha256:dbcdfc2416d375dc48b0b8af1a33382d46db5cac8c4757a20990a62a45089b3a",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-2-Unburger-SW1-0-9.5.zip",
+          "size": 4385612,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.5/Xenoblade-2-Unburger-SW1-0-9.5.zip",
+          "digest": "sha256:0229e4297a97deb51ce021aaa3792d6780cf6e8e9c790afc9e6effb58c09bec9",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-2-Unburger-SW2-0-9.5.zip",
+          "size": 3944986,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.5/Xenoblade-2-Unburger-SW2-0-9.5.zip",
+          "digest": "sha256:e7e21a1a6a3cfc42f3f3eba57cf32d6baadd0cdf4d45904b7b1146aefbc1a0c5",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-5-.zip",
+          "size": 387869,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.5/Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-5-.zip",
+          "digest": "sha256:f03e88fd3069e60e747540dcd5cf780dfe2b0dd039e29701545355b5b893af67",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "V0.9.4",
+      "name": "V0.9.4",
+      "published_at": "2026-12-04T01:35:57Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "x2-wiki-local-companion-userscript-v1.0.0.zip",
+          "size": 2775813,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/x2-wiki-local-companion-userscript-v1.0.0.zip",
+          "digest": "sha256:dbcdfc2416d375dc48b0b8af1a33382d46db5cac8c4757a20990a62a45089b3a",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-2-Unburger-Switch1-0-9-4.zip",
+          "size": 4386180,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Unburger-Switch1-0-9-4.zip",
+          "digest": "sha256:c83b31d03c22f4d5b05625beee4d15db0d4d919238efcaeb180377e513b29df2",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-2-Unburger-Switch2-0-9-4.zip",
+          "size": 3945406,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Unburger-Switch2-0-9-4.zip",
+          "digest": "sha256:e5cebbba750689f6c575f532761ed12017d863a34fc83f91359156fb5ac2ffbc",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip",
+          "size": 387869,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.4/Xenoblade-2-Voice-Subtitles-Unburger-Switch2-0-9-4-.zip",
+          "digest": "sha256:f03e88fd3069e60e747540dcd5cf780dfe2b0dd039e29701545355b5b893af67",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.9.3",
+      "name": "v0.9.3",
+      "published_at": "2026-11-26T20:06:59Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-2-Unburger-Switch1-0-9-3.zip",
+          "size": 4385863,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/v0.9.3/Xenoblade-2-Unburger-Switch1-0-9-3.zip",
+          "digest": "sha256:f6276adce7866d8dbcb738f6843242563e7d4107d88481e20aa2f6652bf0f408",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-2-Unburger-Switch2-0-9-3.zip",
+          "size": 3945166,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/v0.9.3/Xenoblade-2-Unburger-Switch2-0-9-3.zip",
+          "digest": "sha256:ad8b50391180a98fabdb3adc26eb0bb6fc29853db49cd01a5faa414dea393e7f",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "V0.9.2",
+      "name": "V0.9.2 - Switch 2 Compability Release",
+      "published_at": "2026-11-12T00:01:52Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "x2-wiki-local-companion-userscript-v1.0.0.zip",
+          "size": 2775813,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.2/x2-wiki-local-companion-userscript-v1.0.0.zip",
+          "digest": "sha256:dbcdfc2416d375dc48b0b8af1a33382d46db5cac8c4757a20990a62a45089b3a",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-2-Unburger-0-9-2.zip",
+          "size": 4387253,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.2/Xenoblade-2-Unburger-0-9-2.zip",
+          "digest": "sha256:a06dc0f2dfd24efb570c7a9395995b47fed418ae7dbd4d70d7d2d9ad089348aa",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-2-Unburger-Switch2-0-9-2.zip",
+          "size": 3945936,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/V0.9.2/Xenoblade-2-Unburger-Switch2-0-9-2.zip",
+          "digest": "sha256:5203552d0c198573211582caa67dab48f451431d64a0fdd18935fd07f819302a",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "0.9.1",
+      "name": "V0.9.1",
+      "published_at": "2026-11-08T08:58:15Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-2-Unburger-0-9-1.zip",
+          "size": 4344137,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-2-Unburger/releases/download/0.9.1/Xenoblade-2-Unburger-0-9-1.zip",
+          "digest": "sha256:626a37be4b48ba27f342066050a2ad78b81d8f833f437f0d9a9d8f38c342f849",
+          "content_type": "application/zip"
+        }
+      ]
+    }
+  ],
+  "xc3": [
+    {
+      "tag_name": "V0.6.0",
+      "name": "V0.6.0",
+      "published_at": "2026-12-14T00:20:34Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-3-Unburger-SW1-0-6.0.zip",
+          "size": 4280761,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-3-Unburger/releases/download/V0.6.0/Xenoblade-3-Unburger-SW1-0-6.0.zip",
+          "digest": "sha256:a9e61739c0bb6ae8861b9a41f690a842b468d34d9ad17d780724a1aa3b24db1b",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-3-Unburger-SW2-0-6.0.zip",
+          "size": 4295370,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-3-Unburger/releases/download/V0.6.0/Xenoblade-3-Unburger-SW2-0-6.0.zip",
+          "digest": "sha256:f73b110b75d987ba1b9c822825803e3d566bc10f96dc37a4c13af9122f044656",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.5.0",
+      "name": "v0.5.0",
+      "published_at": "2026-12-05T23:55:50Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-3-Unburger-Switch1-0.5.0.zip",
+          "size": 4280086,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-3-Unburger/releases/download/v0.5.0/Xenoblade-3-Unburger-Switch1-0.5.0.zip",
+          "digest": "sha256:e45d00d0fb6ca768579e56040298a878448933a4f191d33d17feb079229db9bb",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-3-Unburger-Switch2-0.5.0.zip",
+          "size": 4294633,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-3-Unburger/releases/download/v0.5.0/Xenoblade-3-Unburger-Switch2-0.5.0.zip",
+          "digest": "sha256:49b815135395c849767d30c2e682a996955734b91db000faa0c6729a509a7c53",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.3.0",
+      "name": "v0.3.0",
+      "published_at": "2026-09-27T08:35:13Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-3-Unburger-0-3-0.zip",
+          "size": 4224699,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-3-Unburger/releases/download/v0.3.0/Xenoblade-3-Unburger-0-3-0.zip",
+          "digest": "sha256:31d6d2cff8b7dc78660cb41a6790c32c12cee695549c3525f667c8850b726c4f",
+          "content_type": "application/zip"
+        }
+      ]
+    }
+  ],
+  "xc1": [
+    {
+      "tag_name": "V0.3.0",
+      "name": "V0.3.0",
+      "published_at": "2026-12-14T00:26:49Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-1-DE-Unburger-SW1-0-3.0.zip",
+          "size": 1500209,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-DE-Unburger/releases/download/V0.3.0/Xenoblade-1-DE-Unburger-SW1-0-3.0.zip",
+          "digest": "sha256:15d60389a60714a758de59a8dba15667c0b95ac7736997457042fd39e0523739",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-1-DE-Unburger-SW2-0-3-0.zip",
+          "size": 1515593,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-DE-Unburger/releases/download/V0.3.0/Xenoblade-1-DE-Unburger-SW2-0-3-0.zip",
+          "digest": "sha256:37b9b49784bb19c9125a39afd6609584e40998d20bd4a249cba8310a9e62cdb3",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "V0.2.0",
+      "name": "V0.2.0",
+      "published_at": "2026-11-20T00:29:44Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-1-DE-Unburger-SW1-0-2.zip",
+          "size": 1546997,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-DE-Unburger/releases/download/V0.2.0/Xenoblade-1-DE-Unburger-SW1-0-2.zip",
+          "digest": "sha256:c8f3743c873c07b48ae76d6b70bb0f1b841104c868efa68bd7f489cbc4b05630",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-1-DE-Unburger-SW2-0-2.zip",
+          "size": 1562465,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-DE-Unburger/releases/download/V0.2.0/Xenoblade-1-DE-Unburger-SW2-0-2.zip",
+          "digest": "sha256:18abd804d7e05fd629a9f0b8209476999adeea29a76e15769eaf94eebc1016ab",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.1.0-fix",
+      "name": "v0.1.0-fix",
+      "published_at": "2026-09-27T08:33:36Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-1-DE-Unburger-0-1-fix.zip",
+          "size": 1549582,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-DE-Unburger/releases/download/v0.1.0-fix/Xenoblade-1-DE-Unburger-0-1-fix.zip",
+          "digest": "sha256:f2e34655665019e6fd2dc7a8c8b80db1de32f1a65ba3de0120004f6bd5167897",
+          "content_type": "application/zip"
+        }
+      ]
+    }
+  ],
+  "xcx": [
+    {
+      "tag_name": "V0.6.0",
+      "name": "V0.6.0",
+      "published_at": "2026-12-14T00:22:13Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-X-DE-Unburger-SW1-0-6.0.zip",
+          "size": 7007237,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-X-DE-Unburger/releases/download/V0.6.0/Xenoblade-X-DE-Unburger-SW1-0-6.0.zip",
+          "digest": "sha256:0a70506fc1283c6a6db3249944b17b8377035906662dbcac5975055501a019de",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-X-DE-Unburger-SW2-0-6.0.zip",
+          "size": 6971032,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-X-DE-Unburger/releases/download/V0.6.0/Xenoblade-X-DE-Unburger-SW2-0-6.0.zip",
+          "digest": "sha256:ffa58ff7072cfabe5770c1540c7f19b88c77d34f7ef924978163eb7f7561f8ae",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "V0.5.0",
+      "name": "V0.5.0",
+      "published_at": "2026-11-18T01:14:37Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-X-DE-Unburger-SW1-0-5-0.zip",
+          "size": 7152508,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-X-DE-Unburger/releases/download/V0.5.0/Xenoblade-X-DE-Unburger-SW1-0-5-0.zip",
+          "digest": "sha256:654654e0a1b0564fd5f4d2733a4290d137e50029bfde0739a025e711cdd4353c",
+          "content_type": "application/zip"
+        },
+        {
+          "name": "Xenoblade-X-DE-Unburger-SW2-0-5-0.zip",
+          "size": 7116323,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-X-DE-Unburger/releases/download/V0.5.0/Xenoblade-X-DE-Unburger-SW2-0-5-0.zip",
+          "digest": "sha256:0f7cca0660d66f6f60f810af8163a7fa84ba49df1278fc99462ca842bf7ce739",
+          "content_type": "application/zip"
+        }
+      ]
+    },
+    {
+      "tag_name": "v0.3.2",
+      "name": "v0.3.2",
+      "published_at": "2026-09-27T08:34:22Z",
+      "body": null,
+      "draft": false,
+      "prerelease": false,
+      "assets": [
+        {
+          "name": "Xenoblade-X-DE-Unburger-0-3-2.zip",
+          "size": 7092797,
+          "browser_download_url": "https://github.com/rsc-pl/Xenoblade-X-DE-Unburger/releases/download/v0.3.2/Xenoblade-X-DE-Unburger-0-3-2.zip",
+          "digest": "sha256:25a1cff76f1605c978f4cc0995762192e8183ab551bf58b4391b7a73b1adf508",
+          "content_type": "application/zip"
+        }
+      ]
+    }
+  ]
+}

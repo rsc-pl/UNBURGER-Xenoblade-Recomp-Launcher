@@ -251,6 +251,11 @@ pub struct PrepareInputs {
     /// `[nvn] prepare_cache`; `false` means the prepare does not persist, so the cache presence
     /// term is not meaningful and the launcher must not force a rebuild for it.
     pub prepare_cache: bool,
+    /// Identity of an out-of-executable runtime library the preparation loaded, such as the shared
+    /// native Windows runtime DLL. Empty on the Linux target, where the executable contains the
+    /// runtime. An older Windows signature has no value and is stale once.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runtime_library: String,
 }
 
 /// What the launcher recorded after a successful prepare. `state_sha256` is the exact bytes of
@@ -430,6 +435,43 @@ pub fn runtime_work_dir(game: GameKind, install_root: &Path) -> PathBuf {
     }
 }
 
+/// The runtime working directory and the earlier directories whose recorded key-file path still
+/// names the same file. A platform whose Play working directory differs from the Linux default
+/// passes its own layout explicitly; the legacy entry accepts a signature written before that
+/// layout was corrected without accepting a change to the configured key file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrepareLayout {
+    pub work_dir: PathBuf,
+    pub legacy_work_dirs: Vec<PathBuf>,
+    /// Recorded identity of the shared runtime library the preparation loaded, when the platform
+    /// keeps the runtime outside the executable (native Windows). `None` leaves the field empty.
+    pub runtime_library: Option<String>,
+}
+
+impl PrepareLayout {
+    pub fn for_work_dir(work_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            work_dir: work_dir.into(),
+            legacy_work_dirs: Vec::new(),
+            runtime_library: None,
+        }
+    }
+
+    pub fn with_legacy_work_dir(mut self, work_dir: impl Into<PathBuf>) -> Self {
+        self.legacy_work_dirs.push(work_dir.into());
+        self
+    }
+
+    pub fn with_runtime_library(mut self, identity: impl Into<String>) -> Self {
+        self.runtime_library = Some(identity.into());
+        self
+    }
+}
+
+fn default_layout(game: GameKind, install_root: &Path) -> PrepareLayout {
+    PrepareLayout::for_work_dir(runtime_work_dir(game, install_root))
+}
+
 fn ini_value(install_root: &Path, section: &str, key: &str) -> Option<String> {
     let path = install_root.join("nxrt.ini");
     let text = fs::read_to_string(path).ok()?;
@@ -462,24 +504,46 @@ fn resolve_relative(work: &Path, install_root: &Path, configured: &str) -> PathB
     in_work
 }
 
+fn configured_value(install_root: &Path, key: &str, default: &str) -> String {
+    ini_value(install_root, "nvn", key)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// Resolve the files the runtime reads for preparation, using the same defaults and the same
+/// relative-root rule as `nvn_gpl.cpp`, against an explicit working directory.
+pub fn prepare_paths_with_work_dir(work: &Path, install_root: &Path) -> (PathBuf, PathBuf) {
+    let configured = configured_value(install_root, "pipeline_keys", "pipeline_keys.bin");
+    let keys = resolve_relative(work, install_root, &configured);
+    let cache_name = configured_value(install_root, "pipeline_cache", "pipeline_cache.bin");
+    let cache = resolve_relative(work, install_root, &cache_name);
+    (keys, cache)
+}
+
 /// Resolve the files the runtime reads for preparation, using the same defaults and the same
 /// relative-root rule as `nvn_gpl.cpp`.
 pub fn prepare_paths(game: GameKind, install_root: &Path) -> (PathBuf, PathBuf) {
-    let work = runtime_work_dir(game, install_root);
-    let configured = ini_value(install_root, "nvn", "pipeline_keys")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "pipeline_keys.bin".into());
-    let keys = resolve_relative(&work, install_root, &configured);
-    let cache_name = ini_value(install_root, "nvn", "pipeline_cache")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "pipeline_cache.bin".into());
-    let cache = resolve_relative(&work, install_root, &cache_name);
-    (keys, cache)
+    prepare_paths_with_work_dir(&runtime_work_dir(game, install_root), install_root)
 }
 
 /// The identity of the inputs as they are right now.
 pub fn prepare_inputs(game: GameKind, install_root: &Path, executable: &Path) -> PrepareInputs {
-    let (keys, cache) = prepare_paths(game, install_root);
+    prepare_inputs_with_layout(
+        game,
+        install_root,
+        executable,
+        &default_layout(game, install_root),
+    )
+}
+
+/// The identity of the inputs under an explicit runtime working directory.
+pub fn prepare_inputs_with_layout(
+    _game: GameKind,
+    install_root: &Path,
+    executable: &Path,
+    layout: &PrepareLayout,
+) -> PrepareInputs {
+    let (keys, cache) = prepare_paths_with_work_dir(&layout.work_dir, install_root);
     let salt = ini_value(install_root, "nvn", "spirv_salt").unwrap_or_default();
     let prepare_cache = bool_value(ini_value(install_root, "nvn", "prepare_cache"), true);
     PrepareInputs {
@@ -496,22 +560,39 @@ pub fn prepare_inputs(game: GameKind, install_root: &Path, executable: &Path) ->
             "missing".into()
         },
         prepare_cache,
+        runtime_library: layout.runtime_library.clone().unwrap_or_default(),
     }
 }
 
 /// The identity to record after a successful prepare. The content hash distinguishes a genuine
 /// relink from a timestamp-only rewrite, so a later resume does not ask for preparation the
 /// executable does not need.
-fn prepare_inputs_recorded(
+fn prepare_inputs_recorded_with_layout(
     game: GameKind,
     install_root: &Path,
     executable: &Path,
+    layout: &PrepareLayout,
 ) -> PrepareInputs {
-    let mut inputs = prepare_inputs(game, install_root, executable);
+    let mut inputs = prepare_inputs_with_layout(game, install_root, executable, layout);
     if inputs.executable != "missing" {
         inputs.executable_sha256 = file_sha256_streaming(executable);
     }
     inputs
+}
+
+/// Path spellings recorded by the pre-layout launcher for the same configured key file. These
+/// describe the same file only; a different configured path remains an incompatibility.
+fn legacy_key_file_paths(layout: &PrepareLayout, install_root: &Path) -> Vec<String> {
+    let configured = configured_value(install_root, "pipeline_keys", "pipeline_keys.bin");
+    let path = Path::new(&configured);
+    if path.is_absolute() {
+        return Vec::new();
+    }
+    layout
+        .legacy_work_dirs
+        .iter()
+        .map(|work| work.join(path).to_string_lossy().into_owned())
+        .collect()
 }
 
 /// A recorded executable identity still describes the current file. The `size:mtime_ns` term is
@@ -544,12 +625,18 @@ fn compatibility_inputs_match(
     recorded: &PrepareInputs,
     current: &PrepareInputs,
     executable: &Path,
+    legacy_key_file_paths: &[String],
 ) -> bool {
+    let key_path_matches = recorded.key_file_path == current.key_file_path
+        || legacy_key_file_paths
+            .iter()
+            .any(|legacy| legacy == &recorded.key_file_path);
     recorded.version == current.version
-        && recorded.key_file_path == current.key_file_path
+        && key_path_matches
         && recorded.salt == current.salt
         && recorded.pipeline_cache == current.pipeline_cache
         && recorded.prepare_cache == current.prepare_cache
+        && recorded.runtime_library == current.runtime_library
         && executable_matches(recorded, current, executable)
 }
 
@@ -587,10 +674,19 @@ fn prepare_key_compatible(recorded: &str, current: &str) -> bool {
 /// `prepare_state_ready` would say "already ready" and skip rebuilding, so the launcher has to ask
 /// for `--force-prepare` in exactly this case (and only when the prepare actually persists).
 pub fn pipeline_cache_missing(game: GameKind, install_root: &Path) -> bool {
+    pipeline_cache_missing_with_layout(game, install_root, &default_layout(game, install_root))
+}
+
+/// [`pipeline_cache_missing`] for an explicit runtime working directory.
+pub fn pipeline_cache_missing_with_layout(
+    _game: GameKind,
+    install_root: &Path,
+    layout: &PrepareLayout,
+) -> bool {
     if !bool_value(ini_value(install_root, "nvn", "prepare_cache"), true) {
         return false;
     }
-    let (_, cache) = prepare_paths(game, install_root);
+    let (_, cache) = prepare_paths_with_work_dir(&layout.work_dir, install_root);
     !cache.is_file()
 }
 
@@ -625,6 +721,21 @@ pub fn write_signature(
     install_root: &Path,
     executable: &Path,
 ) -> Result<PrepareInputs, String> {
+    write_signature_with_layout(
+        game,
+        install_root,
+        executable,
+        &default_layout(game, install_root),
+    )
+}
+
+/// [`write_signature`] for an explicit runtime working directory.
+pub fn write_signature_with_layout(
+    game: GameKind,
+    install_root: &Path,
+    executable: &Path,
+    layout: &PrepareLayout,
+) -> Result<PrepareInputs, String> {
     let state = read_state_bytes(install_root).ok_or_else(|| {
         format!(
             "{} does not exist",
@@ -639,7 +750,7 @@ pub fn write_signature(
             parsed.complete, parsed.failed, parsed.prepared, parsed.programs, parsed.missing
         ));
     }
-    let inputs = prepare_inputs_recorded(game, install_root, executable);
+    let inputs = prepare_inputs_recorded_with_layout(game, install_root, executable, layout);
     let signature = PrepareSignature {
         version: PREPARE_SIGNATURE_VERSION,
         state_sha256: sha256_hex(&state),
@@ -677,10 +788,27 @@ pub fn write_failure(
     executable: &Path,
     reason: &str,
 ) -> Result<(), String> {
+    write_failure_with_layout(
+        game,
+        install_root,
+        executable,
+        reason,
+        &default_layout(game, install_root),
+    )
+}
+
+/// [`write_failure`] for an explicit runtime working directory.
+pub fn write_failure_with_layout(
+    game: GameKind,
+    install_root: &Path,
+    executable: &Path,
+    reason: &str,
+    layout: &PrepareLayout,
+) -> Result<(), String> {
     let failure = PrepareFailure {
         version: PREPARE_FAILURE_VERSION,
         reason: reason.to_string(),
-        inputs: prepare_inputs_recorded(game, install_root, executable),
+        inputs: prepare_inputs_recorded_with_layout(game, install_root, executable, layout),
     };
     let path = prepare_failure_path(install_root);
     if let Some(parent) = path.parent() {
@@ -719,12 +847,17 @@ pub fn clear_failure(install_root: &Path) -> Result<bool, String> {
 /// Every input the failed attempt consumed, including the program and key-file contents. A change
 /// to any of them is a different attempt, so the pending state no longer describes the current
 /// installation and Setup may try again.
-fn failure_matches(failure: &PrepareFailure, current: &PrepareInputs, executable: &Path) -> bool {
+fn failure_matches(
+    failure: &PrepareFailure,
+    current: &PrepareInputs,
+    executable: &Path,
+    legacy_key_file_paths: &[String],
+) -> bool {
     // The optional-pass record describes a preparation attempt, not a translation. Play appending
     // programs or pipeline keys after the attempt is growth: the same compatibility inputs still
     // describe the installation, and the runtime prepares the new entries on launch. Only a
     // deleted program list or key file is a missing artifact that invalidates the record.
-    compatibility_inputs_match(&failure.inputs, current, executable)
+    compatibility_inputs_match(&failure.inputs, current, executable, legacy_key_file_paths)
         && failure.version == PREPARE_FAILURE_VERSION
         && (current.programs != "missing" || failure.inputs.programs == "missing")
         && (current.key_file != "missing" || failure.inputs.key_file == "missing")
@@ -732,22 +865,43 @@ fn failure_matches(failure: &PrepareFailure, current: &PrepareInputs, executable
 
 /// The complete readiness decision used by the Setup resume/artifact gate.
 pub fn readiness(game: GameKind, install_root: &Path, executable: &Path) -> PrepareReadiness {
-    let raw = readiness_raw(game, install_root, executable);
+    readiness_with_layout(
+        game,
+        install_root,
+        executable,
+        &default_layout(game, install_root),
+    )
+}
+
+/// [`readiness`] for an explicit runtime working directory.
+pub fn readiness_with_layout(
+    game: GameKind,
+    install_root: &Path,
+    executable: &Path,
+    layout: &PrepareLayout,
+) -> PrepareReadiness {
+    let raw = readiness_raw_with_layout(game, install_root, executable, layout);
     if raw.playable() {
         return raw;
     }
     // A failed optional pass leaves no finished marker (or a stale one). When the recorded failure
     // names the same inputs, report `PrecompilePending` instead of a permanent blocker.
     if let Some(failure) = read_failure(install_root) {
-        let current = prepare_inputs(game, install_root, executable);
-        if failure_matches(&failure, &current, executable) {
+        let current = prepare_inputs_with_layout(game, install_root, executable, layout);
+        let legacy = legacy_key_file_paths(layout, install_root);
+        if failure_matches(&failure, &current, executable, &legacy) {
             return PrepareReadiness::PrecompilePending(failure.reason);
         }
     }
     raw
 }
 
-fn readiness_raw(game: GameKind, install_root: &Path, executable: &Path) -> PrepareReadiness {
+fn readiness_raw_with_layout(
+    game: GameKind,
+    install_root: &Path,
+    executable: &Path,
+    layout: &PrepareLayout,
+) -> PrepareReadiness {
     let Some(bytes) = read_state_bytes(install_root) else {
         return PrepareReadiness::MissingState;
     };
@@ -758,6 +912,8 @@ fn readiness_raw(game: GameKind, install_root: &Path, executable: &Path) -> Prep
         Ok(state) => state,
         Err(error) => return PrepareReadiness::InvalidState(error.to_string()),
     };
+    let current = prepare_inputs_with_layout(game, install_root, executable, layout);
+    let legacy = legacy_key_file_paths(layout, install_root);
     if !state.is_ready() {
         // A signature that recorded this installation still governs compatibility. A device or
         // scheme change stays Stale even when the runtime wrote an empty marker; an empty marker
@@ -769,8 +925,7 @@ fn readiness_raw(game: GameKind, install_root: &Path, executable: &Path) -> Prep
                     signature.version
                 ));
             }
-            let current = prepare_inputs(game, install_root, executable);
-            if !compatibility_inputs_match(&signature.inputs, &current, executable) {
+            if !compatibility_inputs_match(&signature.inputs, &current, executable, &legacy) {
                 return PrepareReadiness::Stale(describe_input_change(
                     &signature.inputs,
                     &current,
@@ -813,14 +968,15 @@ fn readiness_raw(game: GameKind, install_root: &Path, executable: &Path) -> Prep
         ));
     }
     let state_sha = sha256_hex(&bytes);
-    let current = prepare_inputs(game, install_root, executable);
-    if !compatibility_inputs_match(&signature.inputs, &current, executable) {
+    if !compatibility_inputs_match(&signature.inputs, &current, executable, &legacy) {
         return PrepareReadiness::Stale(describe_input_change(
             &signature.inputs,
             &current,
             executable,
         ));
     }
+    let records_missing = (current.programs == "missing" && signature.inputs.programs != "missing")
+        || (current.key_file == "missing" && signature.inputs.key_file != "missing");
     if signature.state_sha256 != state_sha {
         // The runtime rewrote the marker after the launcher stamped it. That is normal after a
         // Play session prepared the shader programs and pipeline keys it discovered. It is a
@@ -834,14 +990,20 @@ fn readiness_raw(game: GameKind, install_root: &Path, executable: &Path) -> Prep
                     .into(),
             );
         }
-        if prepare_key_compatible(&signature.state_key, &state.key) {
-            return PrepareReadiness::Maintenance(
-                "the runtime prepared new shader or pipeline data after Setup wrote its signature"
+        if !prepare_key_compatible(&signature.state_key, &state.key) {
+            return PrepareReadiness::Stale(
+                "the runtime preparation identity changed (GPU, driver, pipeline-cache UUID, scheme or salt)"
                     .into(),
             );
         }
-        return PrepareReadiness::Stale(
-            "the runtime preparation identity changed (GPU, driver, pipeline-cache UUID, scheme or salt)"
+        if records_missing {
+            return PrepareReadiness::Stale(
+                "programs.bin or pipeline_keys.bin is missing; the shader records must be prepared again"
+                    .into(),
+            );
+        }
+        return PrepareReadiness::Maintenance(
+            "the runtime prepared new shader or pipeline data after Setup wrote its signature"
                 .into(),
         );
     }
@@ -850,7 +1012,7 @@ fn readiness_raw(game: GameKind, install_root: &Path, executable: &Path) -> Prep
     {
         // A deleted program list or key file is not growth: the runtime would have to rebuild the
         // records the preparation promised. Only an added or changed file is prepared on demand.
-        if current.programs == "missing" || current.key_file == "missing" {
+        if records_missing {
             return PrepareReadiness::Stale(
                 "programs.bin or pipeline_keys.bin is missing; the shader records must be prepared again"
                     .into(),
@@ -891,6 +1053,13 @@ fn describe_input_change(
     }
     if recorded.prepare_cache != current.prepare_cache {
         changed.push("prepare_cache");
+    }
+    if recorded.runtime_library != current.runtime_library {
+        if recorded.runtime_library.is_empty() {
+            changed.push("runtime library identity (not recorded by the older signature)");
+        } else {
+            changed.push("runtime library identity");
+        }
     }
     if changed.is_empty() {
         "the signature no longer matches".into()
@@ -1159,6 +1328,104 @@ programs: 2\nprepared: 2\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             GOOD_STATE.replace("complete: 1", "complete: 0").as_bytes(),
         );
         assert!(!readiness(GameKind::Xc2, root.path(), &exe).playable());
+    }
+
+    #[test]
+    fn a_windows_install_root_key_file_is_play_growth() {
+        let (root, exe) = installed("windows-root-keys");
+        let layout = PrepareLayout::for_work_dir(root.path())
+            .with_legacy_work_dir(root.path().join("work/native"));
+        write_signature_with_layout(GameKind::Xc2, root.path(), &exe, &layout).unwrap();
+        let recorded = read_signature(root.path()).unwrap();
+        assert_eq!(
+            recorded.inputs.key_file_path,
+            root.path().join("pipeline_keys.bin").to_string_lossy()
+        );
+        assert!(readiness_with_layout(GameKind::Xc2, root.path(), &exe, &layout).is_ready());
+
+        // Play creates the key file in the Windows install-root working directory and rewrites the
+        // marker for the same device, driver and cache identity.
+        write(&root.path().join("pipeline_keys.bin"), b"NXPKEYS2play");
+        let growth = readiness_with_layout(GameKind::Xc2, root.path(), &exe, &layout);
+        assert!(
+            matches!(growth, PrepareReadiness::Maintenance(_)),
+            "{growth:?}"
+        );
+        assert!(growth.playable());
+        write(
+            &root.path().join("shader_cache/prepare.state"),
+            GOOD_STATE
+                .replace("programs=2 rasters=2", "programs=3 rasters=2")
+                .replace("keyrecords=7", "keyrecords=9")
+                .replace("keys=0123456789abcdef", "keys=ffffffffffffffff")
+                .replace("programs: 2\nprepared: 2", "programs: 3\nprepared: 3")
+                .as_bytes(),
+        );
+        let rewritten = readiness_with_layout(GameKind::Xc2, root.path(), &exe, &layout);
+        assert!(
+            matches!(rewritten, PrepareReadiness::Maintenance(_)),
+            "{rewritten:?}"
+        );
+        assert!(rewritten.playable());
+    }
+
+    #[test]
+    fn a_legacy_windows_key_file_path_is_accepted_only_for_the_same_file() {
+        let (root, exe) = installed("windows-legacy-key-path");
+        let legacy = PrepareLayout::for_work_dir(root.path().join("work/native"));
+        write_signature_with_layout(GameKind::Xc2, root.path(), &exe, &legacy).unwrap();
+        assert!(read_signature(root.path())
+            .unwrap()
+            .inputs
+            .key_file_path
+            .ends_with("work/native/pipeline_keys.bin"));
+        write(&root.path().join("pipeline_keys.bin"), b"NXPKEYS2play");
+        let fixed = PrepareLayout::for_work_dir(root.path())
+            .with_legacy_work_dir(root.path().join("work/native"));
+        let grown = readiness_with_layout(GameKind::Xc2, root.path(), &exe, &fixed);
+        assert!(
+            matches!(grown, PrepareReadiness::Maintenance(_)),
+            "{grown:?}"
+        );
+        assert!(grown.playable());
+        let plain = PrepareLayout::for_work_dir(root.path());
+        let stale = readiness_with_layout(GameKind::Xc2, root.path(), &exe, &plain);
+        assert!(matches!(stale, PrepareReadiness::Stale(_)), "{stale:?}");
+        // Changing the configured key file is a real key-path change, not the legacy alias.
+        write(
+            &root.path().join("nxrt.ini"),
+            b"[nvn]\nprepare_cache = 1\npipeline_keys = other_keys.bin\n",
+        );
+        write(&root.path().join("other_keys.bin"), b"NXPKEYS2other");
+        let changed = readiness_with_layout(GameKind::Xc2, root.path(), &exe, &fixed);
+        assert!(
+            matches!(&changed, PrepareReadiness::Stale(detail) if detail.contains("pipeline_keys.bin")),
+            "{changed:?}"
+        );
+        assert!(!changed.playable());
+    }
+
+    #[test]
+    fn a_missing_key_file_stays_stale_after_a_marker_rewrite() {
+        let (root, exe) = installed("missing-after-rewrite");
+        write(
+            &root.path().join("work/native/pipeline_keys.bin"),
+            b"NXPKEYS2setup",
+        );
+        write_signature(GameKind::Xc2, root.path(), &exe).unwrap();
+        write(
+            &root.path().join("shader_cache/prepare.state"),
+            GOOD_STATE
+                .replace("programs=2 rasters=2", "programs=3 rasters=2")
+                .as_bytes(),
+        );
+        fs::remove_file(root.path().join("work/native/pipeline_keys.bin")).unwrap();
+        let missing = readiness(GameKind::Xc2, root.path(), &exe);
+        assert!(
+            matches!(&missing, PrepareReadiness::Stale(detail) if detail.contains("missing")),
+            "{missing:?}"
+        );
+        assert!(!missing.playable());
     }
 
     #[test]

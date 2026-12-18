@@ -9,12 +9,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -143,7 +145,7 @@ void set_scaled_non_display(TexGpu* g, bool want) {
 
 std::atomic<int64_t> g_scaled_tex_count{0};
 nxrt::GaugeCounter g_gauge_textures_live("nvn.textures_live");               // TexGpu objects alive (g_live_set)
-nxrt::GaugeCounter g_gauge_texture_snapshots("nvn.texture_snapshots");       // debug snapshots kept (g_snaps; the list never shrinks)
+nxrt::GaugeCounter g_gauge_texture_snapshots("nvn.texture_snapshots");       // snapshot readbacks awaiting export
 
 // Logs a message only the first time its key is seen (render thread only).
 bool first_time(const std::string& key) {
@@ -640,7 +642,7 @@ TexGpu* create_texture_gpu(Texture* t, float want_scale) {
         g->fmt->nvn == NVN_FORMAT_DEPTH16 &&
         s.type == VK_IMAGE_TYPE_2D && !s.cube && s.samples == 1 &&
         s.base.width == s.base.height && s.base.width >= 256 &&
-        extras::world_override_live().csm_d32_depth) {
+        extras::world_csm_d32_enabled()) {
         static const bool d32_linear_ok = []() {
             VkFormatProperties fp = {};
             vkGetPhysicalDeviceFormatProperties(device().physical(), VK_FORMAT_D32_SFLOAT, &fp);
@@ -2915,15 +2917,8 @@ static uint32_t dump_bpp(VkFormat f, VkImageAspectFlags* aspect) {
         case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: return 2;
         case VK_FORMAT_R8_UNORM: return 1;
         case VK_FORMAT_D16_UNORM: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 2;
-        // DEPTH24_STENCIL8 / DEPTH32F_STENCIL8: copy both aspects, so the stencil the game's passes are gated on is in the
-        // dump (the light bitmask t50 is built with "stencil EQUAL 64" -). Depth-only copies left it as filler
-        // (0x3F) and made "is the mark set here?" unanswerable.
-        // The texel size is the one of the *combined* format, not of the depth component: DEPTH24_STENCIL8 is 4 bytes
-        // (D24 in bytes 0..2, S8 in byte 3) but DEPTH32F_STENCIL8 is 8 bytes (D32 in bytes 0..3, S8 in byte 4, 3 pad).
-        // A single 4-byte stride here copied only the first half of a DEPTH32F_STENCIL8 image and made convert_png_impl read
-        // depth and stencil interleaved (mean exactly 0.5, "min 0 max 1").
-        case VK_FORMAT_D24_UNORM_S8_UINT: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; return 4;
-        case VK_FORMAT_D32_SFLOAT_S8_UINT: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; return 8;
+        // Four bytes of depth per texel. Snapshot staging reserves a separate byte for stencil.
+        case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_D32_SFLOAT_S8_UINT: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT; return 4;
         case VK_FORMAT_D32_SFLOAT: *aspect = VK_IMAGE_ASPECT_DEPTH_BIT; return 4;
         default: return 0;
     }
@@ -2952,14 +2947,22 @@ int snapshot_record(Texture* t, Frame& fr) {
     const bool is3d = g->type == VK_IMAGE_TYPE_3D;
     const uint32_t slices = is3d ? full.depth : std::max<uint32_t>(1, g->layers);   // a 3D texture's slices or an array's layers, stacked into one tall image
     s.e = {full.width, full.height * slices, 1};
-    const uint64_t size = static_cast<uint64_t>(s.e.width) * s.e.height * s.bpp;
+    const uint64_t pixels = static_cast<uint64_t>(s.e.width) * s.e.height;
+    const bool stencil = (s.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    const uint64_t size = pixels * (s.bpp + (stencil ? 1u : 0u));
     if (device().create_buffer(size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, gfx::MemoryUse::Readback, &s.buf, "nvn snapshot") != VK_SUCCESS) return -1;
     const VkImageLayout prev = g->layout;
     move_layout(fr, *g, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy r = {};
-    r.imageSubresource = {s.aspect, 0, 0, is3d ? 1u : slices};
-    r.imageExtent = {full.width, full.height, is3d ? slices : 1u};
-    vkCmdCopyImageToBuffer(fr.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.buf.buffer, 1, &r);
+    // Each image-to-buffer region must select exactly one aspect.
+    VkBufferImageCopy regions[2] = {};
+    regions[0].imageSubresource = {s.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, is3d ? 1u : slices};
+    regions[0].imageExtent = {full.width, full.height, is3d ? slices : 1u};
+    if (stencil) {
+        regions[1] = regions[0];
+        regions[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+        regions[1].bufferOffset = pixels * s.bpp;
+    }
+    vkCmdCopyImageToBuffer(fr.cb, g->img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s.buf.buffer, stencil ? 2u : 1u, regions);
     move_layout(fr, *g, prev);
     g_snaps.push_back(std::move(s));
     g_gauge_texture_snapshots.add(1);
@@ -3051,36 +3054,97 @@ void trace_dump_prepared(Texture* t, const std::string& dir) {
     }
 }
 
-bool snapshot_write(int index, const std::string& path, std::string* stats) {
-    if (index < 0 || index >= static_cast<int>(g_snaps.size())) return false;
-    Snapshot& s = g_snaps[static_cast<size_t>(index)];
-    if (!s.buf) return false;
-    device().invalidate_buffer(s.buf);
+// Only CPU conversion and file I/O run on workers. No Vulkan calls or changes to the snapshot list.
+static bool write_snapshot_file(const Snapshot& s, const std::string& path, std::string* stats) {
     if (s.raw) {
         bool wrote = false;
         if (FILE* f = std::fopen(path.c_str(), "wb")) {
             wrote = std::fwrite(s.buf.mapped, 1, static_cast<size_t>(s.e.width), f) == s.e.width;   // e.width holds the byte count of a raw copy
-            std::fclose(f);
+            if (std::fclose(f) != 0) wrote = false;
         }
         if (stats) *stats = "raw " + std::to_string(s.e.width) + " bytes";
-        device().destroy_buffer(s.buf);
-        s.buf = gfx::Buffer();
         return wrote;
     }
-    const bool ok = convert_png_impl(static_cast<const uint8_t*>(s.buf.mapped), s.format, s.e, s.bpp, s.aspect, path, stats);
+    const size_t pixels = static_cast<size_t>(s.e.width) * s.e.height;
+    auto* data = static_cast<uint8_t*>(s.buf.mapped);
+    const auto* stencil = data + pixels * s.bpp;
+    if (s.format == VK_FORMAT_D24_UNORM_S8_UINT) {
+        // Preserve packed D24S8 dumps. The depth copy leaves the high byte undefined.
+        for (size_t i = 0; i < pixels; ++i) data[4 * i + 3] = stencil[i];
+    }
+    bool ok = convert_png_impl(static_cast<const uint8_t*>(s.buf.mapped), s.format, s.e, s.bpp, s.aspect, path, stats);
     const bool hdr = s.format == VK_FORMAT_R16G16B16A16_SFLOAT || s.format == VK_FORMAT_R16_SFLOAT || s.format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
                      s.format == VK_FORMAT_R32_SFLOAT || s.format == VK_FORMAT_R16G16_SFLOAT;
     // integer targets too (the light-probe list t50 is RG32UI; a PNG keeps 8 of the 32 bits per channel)
     const bool integer = s.format == VK_FORMAT_R32G32_UINT || s.format == VK_FORMAT_R32_UINT || s.format == VK_FORMAT_R32G32B32A32_UINT;
     if ((s.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || s.format == VK_FORMAT_R16G16B16A16_UNORM || hdr || integer) {   // depth, 16-bit colour, float: the texel bytes too (<path>.bin), an 8-bit PNG loses the precision
-        if (FILE* f = std::fopen((path + ".bin").c_str(), "wb")) {
-            std::fwrite(s.buf.mapped, 1, static_cast<size_t>(s.e.width) * s.e.height * s.bpp, f);
-            std::fclose(f);
-        }
+        auto write_plane = [&](const char* suffix, const uint8_t* bytes, size_t size) {
+            FILE* f = std::fopen((path + suffix).c_str(), "wb");
+            if (!f) return false;
+            const bool complete = std::fwrite(bytes, 1, size, f) == size;
+            return std::fclose(f) == 0 && complete;
+        };
+        if (!write_plane(".bin", data, pixels * s.bpp)) ok = false;
+        // D32 has no spare byte. Keep the float file tightly packed.
+        if (s.format == VK_FORMAT_D32_SFLOAT_S8_UINT && !write_plane(".stencil.u8", stencil, pixels)) ok = false;
     }
-    device().destroy_buffer(s.buf);
-    s.buf = gfx::Buffer();
     return ok;
+}
+
+void snapshot_flush(std::vector<TraceSnap>& ready, bool drain) {
+    static std::deque<TraceSnap> pending;
+    if (ready.empty() && pending.empty()) return;
+    // Consecutive traces need backpressure: never carry more than one capture's staging buffers
+    // over to the next present. An isolated trace can use the entire gap before the next capture.
+    const size_t carry_limit = ready.empty() ? pending.size() : ready.size();
+    for (auto& sn : ready) pending.push_back(std::move(sn));
+    ready.clear();
+
+    // One frame can produce hundreds of large PNGs. Limit both scratch memory and the time spent
+    // between presents. A wave always finishes before we release buffers or resume replay.
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const size_t before = pending.size();
+    constexpr size_t max_jobs = 6;
+    const size_t jobs = std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 1, max_jobs);
+    do {
+        struct Result { std::string stats; bool ok = false; };
+        std::array<Result, max_jobs> results;
+        std::array<std::future<void>, max_jobs> workers;
+        size_t count = 0;
+        while (count < jobs && count < pending.size()) {
+            const TraceSnap& sn = pending[count];
+            // A sampled texture can also be explicitly requested. Preserve last-writer order.
+            bool duplicate = false;
+            for (size_t j = 0; j < count; ++j) duplicate |= pending[j].name == sn.name;
+            if (duplicate) break;
+            Snapshot& s = g_snaps[static_cast<size_t>(sn.index)];
+            device().invalidate_buffer(s.buf);
+            auto write = [&s, &sn, &result = results[count]] {
+                result.ok = write_snapshot_file(s, sn.name, &result.stats);
+            };
+            if (count + 1 == jobs || count + 1 == pending.size()) write();
+            else workers[count] = std::async(std::launch::async | std::launch::deferred, write);
+            ++count;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (workers[i].valid()) workers[i].get();
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const TraceSnap& sn = pending.front();
+            const auto& result = results[i];
+            NXLOG_I("nvn.trace", "snapshot after draw %d: %s -> %s: %s", sn.draw, sn.desc.c_str(),
+                    result.ok ? sn.name.c_str() : "(not written)", result.ok ? result.stats.c_str() : "");
+            Snapshot& s = g_snaps[static_cast<size_t>(sn.index)];
+            device().destroy_buffer(s.buf);
+            s.buf = gfx::Buffer();
+            pending.pop_front();
+        }
+        g_gauge_texture_snapshots.sub(static_cast<int64_t>(count));
+    } while (!pending.empty() && (drain || pending.size() > carry_limit || Clock::now() - start < std::chrono::milliseconds(500)));
+    if (pending.empty()) g_snaps.clear();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    NXLOG_I("nvn.trace", "snapshot export: %zu processed, %zu pending, %lld ms", before - pending.size(), pending.size(), static_cast<long long>(ms));
 }
 
 bool dump_texture(Texture* t, const std::string& path, std::string* stats) {

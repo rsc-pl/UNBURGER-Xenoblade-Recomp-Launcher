@@ -16,6 +16,12 @@ wgpu = ["iced/wgpu"]
 [dependencies]
 launcher-core = { path = "../launcher-core" }
 launcher-unburger = { path = "../launcher-unburger" }
+serde_json = "1"
+
+# Window-system features are per host. Wayland, X11 and Linux theme detection are POSIX-only;
+# Windows uses the winit Win32 backend and its own theme query. File dialogs use the native
+# Windows picker and need no portal.
+[target.'cfg(target_os = "linux")'.dependencies]
 iced = { version = "=0.14.0", default-features = false, features = [
     "wayland",
     "x11",
@@ -24,7 +30,13 @@ iced = { version = "=0.14.0", default-features = false, features = [
     "crisp",
 ] }
 rfd = { version = "=0.15.4", default-features = false, features = ["xdg-portal", "async-std"] }
-serde_json = "1"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+iced = { version = "=0.14.0", default-features = false, features = [
+    "thread-pool",
+    "crisp",
+] }
+rfd = { version = "=0.15.4", default-features = false, features = ["async-std"] }
 
 [lib]
 name = "launcher_gui"

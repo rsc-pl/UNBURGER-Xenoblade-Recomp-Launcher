@@ -860,6 +860,7 @@ void Renderer::end_frame(SubmitPrefix* prefix) {
     }
     s.info.scene_depth_view = VK_NULL_HANDLE;
     s.info.scene_depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    s.info.has_scene_vp = false;
 
     const bool capturing = s.cap_pending.load(std::memory_order_acquire) && (s.headless || s.capture_supported);
     Buffer cap;
@@ -1147,6 +1148,15 @@ void Renderer::set_scene_depth(VkImageView view, VkImageLayout layout, bool flip
     impl_->info.scene_depth_layout = layout;
     impl_->info.scene_depth_flip_y = flip_y;
     impl_->info.scene_depth_mode = depth_mode;
+}
+
+void Renderer::set_scene_camera(const float vp[16]) {
+    if (!vp) {
+        impl_->info.has_scene_vp = false;
+        return;
+    }
+    std::memcpy(impl_->info.scene_vp, vp, sizeof impl_->info.scene_vp);
+    impl_->info.has_scene_vp = true;
 }
 
 bool Renderer::set_present_mode(PresentMode m) {

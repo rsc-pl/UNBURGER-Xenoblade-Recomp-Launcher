@@ -3,13 +3,12 @@
 //!
 //! The Switch 2 `.nup` import writes the program-title ExeFS and the program index 0 RomFS under
 //! `nup_dump/`. Setup must expose that tree at `<install>/exefs` and `<install>/romfs` before any
-//! later step reads it. Unlike XB2, XB1 never hands the dump to the pinned XC2 engine, whose
-//! `step_ingest` is hard-coded to `bf2.ard`; this module proves the profile's module set and the
-//! `main` Build ID itself, then creates read-only directory links without copying or re-extracting
-//! the dump.
+//! later step reads it. Unlike XB2, XB1 does not use the upstream XC2 engine's `step_ingest`,
+//! which is hard-coded to `bf2.ard`; this module validates the profile's module set and the
+//! `main` Build ID, then creates read-only directory links without copying or re-extracting the
+//! dump.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::game::GameKind;
@@ -24,17 +23,29 @@ pub struct Xb1IngestReport {
     pub created: Vec<&'static str>,
 }
 
-/// The shared XB1 DE ingest. It proves the profile's ExeFS modules and `main` Build ID and the
-/// non-empty program-0 RomFS, then exposes them at `<install>/exefs` and `<install>/romfs`.
+/// The shared XB1 DE ingest. It validates the profile's ExeFS modules, the `main` Build ID and
+/// the non-empty program-0 RomFS, then exposes them at `<install>/exefs` and `<install>/romfs`.
 pub fn xb1_ingest(install_root: &Path, input: &GameInput) -> Result<Xb1IngestReport, String> {
     let (exefs_source, romfs_source) = xb1_ingest_sources(install_root, input)?;
     validate_xb1_exefs(&exefs_source)?;
     validate_xb1_romfs(&romfs_source)?;
     let mut created = Vec::new();
-    if ensure_directory_link(install_root, "exefs", &exefs_source, exefs_has_main)? {
+    if crate::platform::fs::ensure_directory_link(
+        install_root,
+        "exefs",
+        &exefs_source,
+        exefs_has_main,
+        "XB1 DE",
+    )? {
         created.push("exefs");
     }
-    if ensure_directory_link(install_root, "romfs", &romfs_source, romfs_has_content)? {
+    if crate::platform::fs::ensure_directory_link(
+        install_root,
+        "romfs",
+        &romfs_source,
+        romfs_has_content,
+        "XB1 DE",
+    )? {
         created.push("romfs");
     }
     // Later steps read the install-root view, so validate that view and not only the source.
@@ -169,74 +180,6 @@ fn romfs_has_content(dir: &Path) -> bool {
             .unwrap_or(false)
 }
 
-#[cfg(unix)]
-fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn link_directory(target: &Path, link: &Path) -> io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn link_directory(_target: &Path, _link: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "this host has no directory-link primitive",
-    ))
-}
-
-/// Make `<install>/<name>` a read-only link to `source`. An existing valid link or directory is
-/// kept (the player's own layout wins); an empty directory is replaced; anything else is refused
-/// instead of being deleted.
-fn ensure_directory_link(
-    install_root: &Path,
-    name: &'static str,
-    source: &Path,
-    valid: impl Fn(&Path) -> bool,
-) -> Result<bool, String> {
-    let link = install_root.join(name);
-    match fs::symlink_metadata(&link) {
-        Ok(meta) => {
-            if valid(&link) {
-                return Ok(false);
-            }
-            if meta.is_dir() && !meta.file_type().is_symlink() {
-                let empty = fs::read_dir(&link)
-                    .map(|mut entries| entries.next().is_none())
-                    .unwrap_or(false);
-                if empty {
-                    fs::remove_dir(&link)
-                        .map_err(|error| format!("could not remove {}: {error}", link.display()))?;
-                } else {
-                    return Err(format!(
-                        "{} already exists but does not contain the expected XB1 DE data; move it aside and run Setup again",
-                        link.display()
-                    ));
-                }
-            } else {
-                return Err(format!(
-                    "{} already exists but is not a usable XB1 DE {name} link; move it aside and run Setup again",
-                    link.display()
-                ));
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("could not inspect {}: {error}", link.display())),
-    }
-    fs::create_dir_all(install_root)
-        .map_err(|error| format!("could not create {}: {error}", install_root.display()))?;
-    link_directory(source, &link).map_err(|error| {
-        format!(
-            "could not link {} -> {}: {error}",
-            link.display(),
-            source.display()
-        )
-    })?;
-    Ok(true)
-}
-
 // ---------------------------------------------------------------------------------------------
 // Native build, lift evidence and boot plan
 // ---------------------------------------------------------------------------------------------
@@ -255,11 +198,12 @@ use crate::setup::native_link::{is_elf, AdapterCommand};
 
 /// The native boot executable the XB1 build script writes at the install root.
 pub const XB1_EXECUTABLE: &str = "xc1_boot";
-/// The launcher-owned native manifest, separate from the Windows `build/install-manifest.json`.
+/// The launcher-owned native manifest, separate from the shared legacy
+/// `build/install-manifest.json`.
 pub const XB1_NATIVE_MANIFEST_REL: &str = "build/native/install-manifest.json";
 /// The shared shader cache directory every native target uses.
 pub const XB1_SHADER_CACHE_REL: &str = "shader_cache/spirv";
-/// The runtime language slot the UNBURGER Switch 2 package expects.
+/// The runtime language slot required by the UNBURGER Switch 2 translation.
 pub const XB1_REQUIRED_LANGUAGE: &str = "Japanese";
 /// Relative path of the XB1 native build driver inside the launcher source tree.
 pub const XB1_NATIVE_BUILD_SCRIPT_REL: &str =
@@ -388,7 +332,7 @@ impl Xb1BootPlan {
 }
 
 /// The environment every XB1 runtime process receives. Paths, the Japanese language slot and the
-/// player's own RomFS/DLC root; no Proton/UMU/Wine variable.
+/// player's own RomFS/add-on root; no Proton/UMU/Wine variable.
 fn xb1_runtime_env(paths: &Xb1Paths, log: &Path) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("NXRT_LOG".into(), log.to_string_lossy().into_owned());
@@ -475,7 +419,7 @@ pub fn boot_plan(install_root: &Path, gfx: Xb1Gfx, session_stamp: u64) -> Xb1Boo
         format!("cwd: {}", paths.root.display()),
     ];
     if paths.aoc_dir().is_none() {
-        notes.push("no add-on folder: NXRT_AOC_DIR is omitted (DLC is not claimed)".into());
+        notes.push("No add-on directory found; NXRT_AOC_DIR is unset".into());
     }
 
     Xb1BootPlan {
@@ -645,7 +589,7 @@ pub fn xb1_verified_lift(install_root: &Path) -> Result<LiftInputs, String> {
             .and_then(Value::as_str);
         if wanted != found {
             return Err(format!(
-                "lift mismatch for {module}: the recorded input ({}) does not describe the current patched ExeFS and sites ({})",
+                "Native lift verification failed for {module}: recorded lift input does not match current patched ExeFS or sites. Native link cannot be verified or reused; run the lift step again. Recorded: {}; current: {}",
                 found.unwrap_or("<missing>"),
                 wanted.unwrap_or("<missing>")
             ));
@@ -1415,6 +1359,35 @@ mod tests {
     }
 
     #[test]
+    fn ingest_recovers_empty_link_directories_and_refuses_foreign_content() {
+        let temp = TempDir::new("links-recover");
+        let install = temp.0.join("install");
+        let dump = install.join("nup_dump");
+        write_dump(&dump, BUILD_ID);
+        fs::create_dir_all(install.join("exefs")).unwrap();
+        fs::create_dir_all(install.join("romfs")).unwrap();
+        let report = xb1_ingest(&install, &GameInput::Dump(dump.clone())).expect("ingest");
+        assert_eq!(report.created, vec!["exefs", "romfs"]);
+        assert!(xb1_ingest_complete(&install));
+
+        let other = TempDir::new("links-foreign");
+        let install = other.0.join("install");
+        write_dump(&other.0.join("nup_dump"), BUILD_ID);
+        fs::create_dir_all(install.join("exefs")).unwrap();
+        fs::write(install.join("exefs").join("foreign"), b"keep").unwrap();
+        let error = xb1_ingest(&install, &GameInput::Dump(other.0.join("nup_dump")))
+            .expect_err("foreign directory");
+        assert!(
+            error.contains("does not contain the expected XB1 DE data"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read(install.join("exefs").join("foreign")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
     fn a_dump_for_another_title_is_refused() {
         let temp = TempDir::new("wrong-id");
         let install = temp.0.join("install");
@@ -1543,5 +1516,27 @@ mod tests {
         let env: BTreeMap<String, String> = command.env.into_iter().collect();
         assert_eq!(env.get("NXRT_LIFT_JOBS").map(String::as_str), Some("6"));
         assert_eq!(env.get("NXRT_BUILD_JOBS").map(String::as_str), Some("6"));
+    }
+
+    /// The renderer defaults come from the runtime's title and vendor layer, so a fresh install
+    /// must not pin either key. A value the player wrote survives the path rewrite.
+    #[test]
+    fn nxrt_ini_leaves_renderer_defaults_to_the_runtime() {
+        let temp = TempDir::new("ini-renderer-defaults");
+        let root = &temp.0;
+        ensure_xb1_nxrt_ini(root).unwrap();
+        let text = fs::read_to_string(root.join("nxrt.ini")).unwrap();
+        assert!(!text.contains("mirror_capture"), "{text}");
+        assert!(!text.contains("present_ahead"), "{text}");
+
+        fs::write(
+            root.join("nxrt.ini"),
+            "[nvn]\nmirror_capture = off\npresent_ahead = 0\n",
+        )
+        .unwrap();
+        ensure_xb1_nxrt_ini(root).unwrap();
+        let text = fs::read_to_string(root.join("nxrt.ini")).unwrap();
+        assert!(text.contains("mirror_capture = off"), "{text}");
+        assert!(text.contains("present_ahead = 0"), "{text}");
     }
 }

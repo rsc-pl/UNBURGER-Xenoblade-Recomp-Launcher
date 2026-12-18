@@ -18,6 +18,53 @@ use crate::version::LAUNCHER_PRODUCT_VERSION;
 
 pub const NATIVE_WINDOWS_TARGET: &str = "native-windows";
 pub const NATIVE_WINDOWS_MANIFEST_REL: &str = "build/native-windows/install-manifest.json";
+pub const WINDOWS_PACKAGE_IDENTITY_SCHEMA: u32 = 1;
+
+/// The package-side identity the installed Windows artifacts were built from.
+///
+/// It records the small identities already present in the package manifest (runtime source
+/// closure digest, the title's runtime DLL/import-library/map hashes, the shader-harness identity
+/// and the managed-Python payload identity), plus the digest of the package site lists. An update
+/// that changes any of them makes the installed lift, link, shader preparation and Play readiness
+/// stale until Setup refreshes the affected artifact. Launcher-only changes and unchanged files
+/// leave every term equal, so an ordinary re-Setup reuses the complete installation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackageIdentitySection {
+    pub schema: u32,
+    pub runtime_sources_digest: String,
+    pub runtime_dll_sha256: String,
+    pub runtime_import_lib_sha256: String,
+    pub runtime_map_sha256: String,
+    pub runtime_abi_version: u64,
+    pub site_lists_digest: String,
+    pub shader_harness: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub python_payload: String,
+}
+
+impl PackageIdentitySection {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != WINDOWS_PACKAGE_IDENTITY_SCHEMA {
+            return Err(format!(
+                "package identity schema {} is not {WINDOWS_PACKAGE_IDENTITY_SCHEMA}",
+                self.schema
+            ));
+        }
+        for (name, value) in [
+            ("runtime_sources_digest", &self.runtime_sources_digest),
+            ("runtime_dll_sha256", &self.runtime_dll_sha256),
+            ("runtime_import_lib_sha256", &self.runtime_import_lib_sha256),
+            ("runtime_map_sha256", &self.runtime_map_sha256),
+            ("site_lists_digest", &self.site_lists_digest),
+        ] {
+            hex64_field(&format!("package.{name}"), value)?;
+        }
+        if self.shader_harness.trim().is_empty() {
+            return Err("package.shader_harness must not be empty".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WindowsInstallManifest {
@@ -34,6 +81,15 @@ pub struct WindowsInstallManifest {
     pub artifact: ArtifactSection,
     #[serde(default)]
     pub lift_reused_from: Option<String>,
+    /// Executable link identity that excludes the runtime DLL bytes. A package update that changes
+    /// only the runtime DLL can publish a new DLL/map and manifest without relinking the boot
+    /// executable while this identity and the verified artifact stay equal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_link: Option<String>,
+    /// Package identity recorded from the package manifest and site lists. Older manifests have
+    /// no value; a discoverable package treats them as stale once instead of reusing them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<PackageIdentitySection>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -100,9 +156,8 @@ pub struct ArtifactSection {
     pub sha256: String,
 }
 
-/// Report the first Windows CRT runtime DLL imported by a PE image. Runtime DLLs and the boot
-/// executable use the static CRT; a dynamic import is a release blocker rather than a supported
-/// prerequisite unless the policy records an explicit exception.
+/// Report the first redistributable Windows CRT runtime DLL imported by a PE image. Runtime DLLs
+/// must use the static CRT, so this rejects `vcruntime*`, `msvcp*` and `msvcr*` everywhere.
 pub fn forbidden_crt_import(identity: &PeIdentity) -> Option<String> {
     for import in &identity.imports {
         let dll = import
@@ -115,6 +170,29 @@ pub fn forbidden_crt_import(identity: &PeIdentity) -> Option<String> {
             || dll.starts_with("msvcr")
             || dll == "ucrtbase.dll"
             || dll.starts_with("api-ms-win-crt-");
+        if forbidden {
+            return Some(import.clone());
+        }
+    }
+    None
+}
+
+/// Report a redistributable CRT DLL imported by a Setup-built native Windows boot executable.
+///
+/// Zig's `x86_64-windows-gnu` link imports the inbox UCRT API sets (`ucrtbase.dll`,
+/// `api-ms-win-crt-*`). Those ship with Windows 10 and later, so the boot executable may use them
+/// without bundling anything. A redistributable (`vcruntime*`, `msvcp*`, `msvcr*`) is still a
+/// release blocker, and every runtime DLL and the package launcher keep the strict
+/// [`forbidden_crt_import`] rule.
+pub fn forbidden_boot_crt_import(identity: &PeIdentity) -> Option<String> {
+    for import in &identity.imports {
+        let dll = import
+            .split('!')
+            .next()
+            .unwrap_or(import)
+            .to_ascii_lowercase();
+        let forbidden =
+            dll.starts_with("vcruntime") || dll.starts_with("msvcp") || dll.starts_with("msvcr");
         if forbidden {
             return Some(import.clone());
         }
@@ -241,6 +319,32 @@ impl WindowsInstallManifest {
         }
         hex64_field("stub", &self.stub)?;
         hex64_field("closure", &self.closure)?;
+        if let Some(executable_link) = &self.executable_link {
+            hex64_field("executable_link", executable_link)?;
+        }
+        if let Some(package) = &self.package {
+            package.validate()?;
+            if package.runtime_abi_version != self.runtime.abi_version {
+                return Err(
+                    "package runtime_abi_version does not match runtime.abi_version".into(),
+                );
+            }
+            if !package
+                .runtime_dll_sha256
+                .eq_ignore_ascii_case(&self.runtime.dll.sha256)
+            {
+                return Err("package runtime_dll_sha256 does not match runtime.dll.sha256".into());
+            }
+            if !package
+                .runtime_import_lib_sha256
+                .eq_ignore_ascii_case(&self.runtime.import_lib.sha256)
+            {
+                return Err(
+                    "package runtime_import_lib_sha256 does not match runtime.import_lib.sha256"
+                        .into(),
+                );
+            }
+        }
         let dll = &self.runtime.dll;
         if !dll.path.ends_with(".dll") {
             return Err("runtime dll path must end .dll".into());
@@ -373,7 +477,10 @@ impl WindowsInstallManifest {
                 self.artifact.subsystem
             ));
         }
-        if let Some(import) = forbidden_crt_import(&identity) {
+        // A Setup-built boot executable links with Zig's windows-gnu runtime, which imports the
+        // inbox UCRT API sets. That is an OS component, not a redistributable; the runtime DLL
+        // checks below keep the strict static-CRT rule.
+        if let Some(import) = forbidden_boot_crt_import(&identity) {
             return Err(format!(
                 "{} imports dynamic CRT {import}",
                 executable.display()
@@ -447,6 +554,13 @@ pub struct WindowsPackageManifest {
     pub runtime_sources: PackageRuntimeSources,
     pub windows_runtime: PackageWindowsRuntime,
     pub notices: PackageNotices,
+    /// The managed Windows Python payload. Optional so an older package that predates it still
+    /// validates; a package that names it must also carry the archive and every recorded identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_payload: Option<PackagePythonPayload>,
+    /// The pinned Zig toolchain archive. Optional for the same reason as `python_payload`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolchain: Option<PackageToolchain>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -515,6 +629,35 @@ pub struct RuntimeNativeNotices {
     pub license: String,
     pub third_party: String,
     pub codec_notices: String,
+}
+
+/// The managed Windows Python payload shipped inside the portable package.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackagePythonPayload {
+    pub version: String,
+    pub abi: String,
+    pub archive: String,
+    pub archive_sha256: String,
+    pub archive_size: u64,
+    pub manifest: String,
+    pub manifest_sha256: String,
+    pub tree_digest: String,
+    pub licenses_digest: String,
+}
+
+/// The pinned Windows Zig toolchain shipped inside the portable package.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackageToolchain {
+    pub zig: PackageZig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PackageZig {
+    pub version: String,
+    pub archive: String,
+    pub archive_sha256: String,
+    pub archive_size: u64,
+    pub license: String,
 }
 
 impl WindowsPackageManifest {
@@ -616,6 +759,42 @@ impl WindowsPackageManifest {
             "notices.shader_harness_licenses.digest",
             &self.notices.shader_harness_licenses.digest,
         )?;
+        if let Some(payload) = &self.python_payload {
+            if payload.version.trim().is_empty() || payload.abi != "cp313-win_amd64" {
+                return Err("python_payload must name CPython for cp313-win_amd64".into());
+            }
+            for (role, path) in [
+                ("python_payload.archive", &payload.archive),
+                ("python_payload.manifest", &payload.manifest),
+            ] {
+                if !safe_relative_path(path) || !path.starts_with("share/python-payload/") {
+                    return Err(format!("{role} must be a safe share/python-payload path"));
+                }
+            }
+            hex64_field("python_payload.archive_sha256", &payload.archive_sha256)?;
+            hex64_field("python_payload.manifest_sha256", &payload.manifest_sha256)?;
+            hex64_field("python_payload.tree_digest", &payload.tree_digest)?;
+            hex64_field("python_payload.licenses_digest", &payload.licenses_digest)?;
+            if payload.archive_size == 0 {
+                return Err("python_payload.archive_size must be positive".into());
+            }
+        }
+        if let Some(toolchain) = &self.toolchain {
+            let zig = &toolchain.zig;
+            if zig.version.trim().is_empty() {
+                return Err("toolchain.zig.version must not be empty".into());
+            }
+            if !safe_relative_path(&zig.archive) || !zig.archive.starts_with("share/toolchain/") {
+                return Err("toolchain.zig.archive must be a safe share/toolchain path".into());
+            }
+            if !safe_relative_path(&zig.license) {
+                return Err("toolchain.zig.license must be a safe relative path".into());
+            }
+            hex64_field("toolchain.zig.archive_sha256", &zig.archive_sha256)?;
+            if zig.archive_size == 0 {
+                return Err("toolchain.zig.archive_size must be positive".into());
+            }
+        }
         let text = serde_json::to_string(self).map_err(|error| error.to_string())?;
         if let Some(needle) = manifest_text_has_forbidden_fragment(&text) {
             return Err(format!("manifest contains forbidden fragment {needle:?}"));
@@ -753,6 +932,29 @@ impl WindowsPackageManifest {
         ] {
             verify_manifest_file(root, path, role)?;
         }
+        if let Some(payload) = &self.python_payload {
+            verify_sha(
+                root,
+                &payload.archive,
+                &payload.archive_sha256,
+                "managed Python payload archive",
+            )?;
+            verify_sha(
+                root,
+                &payload.manifest,
+                &payload.manifest_sha256,
+                "managed Python payload manifest",
+            )?;
+        }
+        if let Some(toolchain) = &self.toolchain {
+            verify_sha(
+                root,
+                &toolchain.zig.archive,
+                &toolchain.zig.archive_sha256,
+                "Zig toolchain archive",
+            )?;
+            verify_manifest_file(root, &toolchain.zig.license, "Zig licence")?;
+        }
         Ok(())
     }
 }
@@ -797,4 +999,49 @@ pub fn discover_portable_package(root: &Path) -> PortablePackageState {
         return PortablePackageState::ManualReplaceRequired(error);
     }
     PortablePackageState::Portable(Box::new(manifest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(imports: &[&str]) -> PeIdentity {
+        PeIdentity {
+            format: "PE32+".into(),
+            machine: 0x8664,
+            subsystem: 3,
+            is_dll: false,
+            high_entropy_va: false,
+            size: 1,
+            imports: imports.iter().map(|name| (*name).to_string()).collect(),
+            exports: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_boot_predicate_allows_the_inbox_ucrt_and_the_strict_predicate_does_not() {
+        let boot = identity(&[
+            "KERNEL32.dll!GetProcAddress",
+            "api-ms-win-crt-runtime-l1-1-0.dll!malloc",
+            "ucrtbase.dll!free",
+        ]);
+        assert!(forbidden_boot_crt_import(&boot).is_none());
+        assert_eq!(
+            forbidden_crt_import(&boot).as_deref(),
+            Some("api-ms-win-crt-runtime-l1-1-0.dll!malloc")
+        );
+    }
+
+    #[test]
+    fn both_predicates_reject_a_redistributable_crt() {
+        for name in [
+            "VCRUNTIME140.dll!_CxxThrowException",
+            "MSVCP140.dll!std",
+            "msvcr120.dll!x",
+        ] {
+            let identity = identity(&[name]);
+            assert_eq!(forbidden_boot_crt_import(&identity).as_deref(), Some(name));
+            assert_eq!(forbidden_crt_import(&identity).as_deref(), Some(name));
+        }
+    }
 }

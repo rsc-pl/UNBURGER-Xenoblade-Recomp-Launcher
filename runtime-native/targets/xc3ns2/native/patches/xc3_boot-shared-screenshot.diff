@@ -1,6 +1,6 @@
 --- a/xc3_boot.cpp
 +++ b/xc3_boot.cpp
-@@ -168,8 +168,6 @@
+@@ -169,8 +169,6 @@
      }
  }
  
@@ -9,7 +9,7 @@
  // ---- live input: keyboard and the first gamepad ---------------------------------------------------------------
  // The base runtime puts its real input into the hid service from play mode, and play mode pumps the SDL queue on the
  // game's main thread - a site XC2 never declares ("the game lists no frame-step sites", docs/FORK-PLAN). So the SDL
-@@ -196,53 +194,10 @@
+@@ -197,53 +195,10 @@
      static bool tapped(int vk) { return (::GetAsyncKeyState(vk) & 0x0001) != 0; }
      void live(nxrt::hid::InputSnapshot &out);
  
@@ -63,7 +63,7 @@
  void LiveInput::live(nxrt::hid::InputSnapshot &out) {
      using namespace nxrt::hid;
      static const bool off = std::getenv("XC2_NO_INPUT") != nullptr;
-@@ -287,43 +242,6 @@
+@@ -288,43 +243,6 @@
          if (down(VK_CONTROL)) kb |= btn(kBtnStickR);
      }
      if (focused) {
@@ -107,7 +107,7 @@
          // F9 or Ctrl+F11: trace the next presented frame (plain F11 is fullscreen toggle in play mode).
          const bool trace_key = (down(VK_F9) || tapped(VK_F9)) || (down(VK_CONTROL) && (down(VK_F11) || tapped(VK_F11)));
          if (trace_key && !f11_was_down) {
-@@ -340,7 +258,7 @@
+@@ -341,7 +259,7 @@
              }
          }
          f11_was_down = trace_key;
@@ -116,7 +116,7 @@
          // a hotkey is held but the window does not have the focus: say so once, so a session log can tell it apart from
          // "the hotkey is broken"
          static bool said = false;
-@@ -2550,7 +2468,6 @@
+@@ -2552,7 +2470,6 @@
              if (start_borderless) nxrt::platform::set_fullscreen(nxrt::platform::FullscreenMode::Borderless);
              else if (start_exclusive) nxrt::platform::set_fullscreen(nxrt::platform::FullscreenMode::Exclusive);
          }
@@ -124,7 +124,7 @@
          // Use play mode's shared FrameLimiter so the F1 overlay, corner FPS counter, present-mode switches and
          // arm_frame_rate all observe the same presented frames.
          nxrt::FrameLimiter *frame_limiter = nxrt::play::limiter();
-@@ -2608,7 +2525,7 @@
+@@ -2610,7 +2527,7 @@
          std::fprintf(stderr,
                       "input: live keyboard/gamepad on (WASD or arrows = move, IJKL = camera, Space/Enter = A, "
                       "Backspace/Esc = B, U = X, O = Y, Q = L, E = R, 1/2 = ZL/ZR, Tab or + = PLUS, - = MINUS, "

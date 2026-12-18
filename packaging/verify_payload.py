@@ -50,26 +50,50 @@ PYTHON_PAYLOAD_REL = "usr/share/xenoblade-launcher/python-payload"
 PYTHON_PAYLOAD_VERSION = "3.13.18"
 PYTHON_PAYLOAD_ABI = "cpython-313-x86_64-linux-gnu"
 PYTHON_PAYLOAD_MANIFEST_SHA256 = (
-    "7ed5cf0981c9a25527a5e36616f299179b55dd803c90289a28439f784f11400a"
+    "515323c0b0f108a10be65955a024b3ab7629f1e362b81925c2602d161861ee27"
 )
 PYTHON_PAYLOAD_TREE_DIGEST = (
-    "0b54fc94cc535f985a785959ca283acb600d176dce004d781378fe55a37c6a11"
+    "18a5466729a9a560a7fea7dab50e5c6c30af9f382c72af0b0fccdbb6c465591e"
 )
 PYTHON_PAYLOAD_LICENSES_DIGEST = (
-    "25cac80778568839fb3a741812ab85a32cdd312ac0578c2f0510d76fe697c2c4"
+    "3c389af8e3996aa1f0f281fce1c1ee00069fae09203e60504f90721f3eff21a4"
 )
 PYTHON_PAYLOAD_DEPENDENCIES = {
     "capstone": "5.0.9",
     "lz4": "4.4.5",
     "zstandard": "0.25.0",
+    "pillow": "12.3.0",
+    "numpy": "2.3.5",
 }
-PYTHON_PAYLOAD_REQUIRED_IMPORTS = ("capstone", "lz4.block", "zstandard", "nxrecomp")
+PYTHON_PAYLOAD_REQUIRED_IMPORTS = (
+    "capstone", "lz4.block", "zstandard", "nxrecomp", "PIL", "numpy",
+)
+PYTHON_PAYLOAD_REQUIRED_FILES = (
+    "tools/python/bin/python3",
+    "tools/python/lib/python3.13/site-packages/capstone/__init__.py",
+    "tools/python/lib/python3.13/site-packages/lz4/__init__.py",
+    "tools/python/lib/python3.13/site-packages/lz4/block/__init__.py",
+    "tools/python/lib/python3.13/site-packages/zstandard/__init__.py",
+    "tools/python/lib/python3.13/site-packages/PIL/__init__.py",
+    "tools/python/lib/python3.13/site-packages/PIL/_imaging.cpython-313-x86_64-linux-gnu.so",
+    "tools/python/lib/python3.13/site-packages/numpy/__init__.py",
+    "tools/python/lib/python3.13/site-packages/numpy/_core/_multiarray_umath.cpython-313-x86_64-linux-gnu.so",
+    "tools/python/lib/python3.13/site-packages/numpy.libs/libscipy_openblas64_-fdde5778.so",
+    "tools/python/lib/python3.13/site-packages/nxrecomp/__init__.py",
+    "tools/python/lib/python3.13/site-packages/games/xc2ns2/config.py",
+)
 PYTHON_PAYLOAD_REQUIRED_NOTICES = (
     "tools/python/LICENSE.txt",
     "licenses/BUNDLED_TOOLS.txt",
     "licenses/PYTHON-PSF.txt",
+    "licenses/capstone-LICENSE.TXT",
+    "licenses/lz4-LICENSE",
+    "licenses/zstandard-LICENSE",
+    "licenses/pillow-LICENSE",
+    "licenses/numpy-LICENSE",
     "licenses/nxrecomp-GPL-3.0.txt",
     "licenses/NXRECOMP-PROVENANCE.txt",
+    "licenses/DEPENDENCY-PROVENANCE.txt",
 )
 
 ALLOWED_TOP_LEVEL = {
@@ -157,7 +181,12 @@ BASELINE_SYSTEM_LIBRARIES = frozenset({
     "ld-linux-x86-64.so.2",
 })
 FIRST_PARTY_SYSTEM_LIBRARIES = BASELINE_SYSTEM_LIBRARIES
-THIRD_PARTY_SYSTEM_LIBRARIES = BASELINE_SYSTEM_LIBRARIES | {"libstdc++.so.6"}
+# Third-party payloads may also link the system C++ runtime and, through Pillow's
+# manylinux extensions, the system zlib that every supported glibc baseline provides.
+THIRD_PARTY_SYSTEM_LIBRARIES = BASELINE_SYSTEM_LIBRARIES | {
+    "libstdc++.so.6",
+    "libz.so.1",
+}
 OPTIONAL_THIRD_PARTY_DEPENDENCIES = {
     ("libcoreclrtraceptprovider.so", "liblttng-ust.so.0"):
         "the .NET event tracing provider links liblttng-ust and is not loaded for normal "
@@ -648,10 +677,17 @@ def library_family(name: str) -> str | None:
     return match.group(1) if match else None
 
 
+AUDITWHEEL_LIBRARY_RE = re.compile(r"^lib.+?(?:-[0-9a-f]{8,})+(?:\.so(?:\.[0-9.]+)?)$")
+
+
 def is_host_library_name(name: str) -> bool:
     if library_family(name) in HOST_LIBRARY_FAMILIES:
         return True
     base = PurePosixPath(name).name
+    # auditwheel vendors a private copy under a hash-suffixed filename. Such a name cannot
+    # collide with the distribution library; the unhashed name below is still rejected.
+    if AUDITWHEEL_LIBRARY_RE.fullmatch(base):
+        return False
     return any(base.startswith(prefix) for prefix in HOST_DRIVER_PREFIXES)
 
 
@@ -1281,6 +1317,9 @@ def verify_python_payload(root: Path, report: Report) -> None:
         if entry.get("version") != version:
             report.add("python-payload-dependency", PYTHON_PAYLOAD_REL + "/manifest.json",
                        f"{name} version {entry.get('version')!r} is not {version!r}")
+        if not isinstance(entry.get("url"), str) or not entry.get("url"):
+            report.add("python-payload-dependency", PYTHON_PAYLOAD_REL + "/manifest.json",
+                       f"{name} has no wheel URL")
         license_file = entry.get("license_file")
         if isinstance(license_file, str):
             path = payload_root / license_file
@@ -1362,6 +1401,15 @@ def verify_python_payload(root: Path, report: Report) -> None:
     elif not os.access(python_path, os.X_OK) or not is_elf(python_path):
         report.add("python-payload-interpreter-invalid", PYTHON_PAYLOAD_REL + "/tools/python/bin/python3",
                    "the managed Python interpreter is not an executable ELF")
+    for rel in PYTHON_PAYLOAD_REQUIRED_FILES:
+        if not (payload_root / rel).is_file():
+            report.add("python-payload-required-missing", PYTHON_PAYLOAD_REL + "/" + rel,
+                       "required managed Python payload file is missing")
+    for module in PYTHON_PAYLOAD_REQUIRED_IMPORTS:
+        top = module.split(".")[0]
+        if not (payload_root / "tools/python/lib/python3.13/site-packages" / top).is_dir():
+            report.add("python-payload-import", PYTHON_PAYLOAD_REL + "/tools/python/lib/python3.13/site-packages/" + top,
+                       f"required import {module} has no package directory")
     for rel in PYTHON_PAYLOAD_REQUIRED_NOTICES:
         path = payload_root / rel
         if not path.is_file() or path.stat().st_size == 0:
@@ -1748,6 +1796,14 @@ def selftest() -> int:
         evaluate_dependencies([host_lib], work, {host_lib.rel: "third-party"}, report)
         check("bundled host library rejected",
               any(f["code"] == "bundled-host-library" for f in report.findings))
+        vendored = ElfInfo(
+            rel="dist/libfreetype-9fc94c80.so.6.20.6",
+            soname="libfreetype-9fc94c80.so.6.20.6", needed=["libc.so.6"],
+        )
+        report = Report()
+        evaluate_dependencies([vendored], work, {vendored.rel: "third-party"}, report)
+        check("hash-suffixed auditwheel library accepted",
+              not any(f["code"] == "bundled-host-library" for f in report.findings))
         vk_driver = ElfInfo(rel="dist/libvulkan_lvp.so", soname="libvulkan_lvp.so",
                             needed=["libc.so.6"])
         report = Report()

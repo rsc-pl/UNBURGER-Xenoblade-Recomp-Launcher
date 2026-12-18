@@ -23,17 +23,21 @@
 //! Isolated (per backend and compile target):
 //!
 //! ```text
-//! <install>/artifacts/<backend>/<target>/runtime
-//! <install>/artifacts/<backend>/<target>/build
-//! <install>/artifacts/<backend>/<target>/shader_cache
-//! <install>/artifacts/<backend>/<target>/logs
-//! <install>/artifacts/<backend>/<target>/prefix
+//! <install>/artifacts
+//!   <backend>/<target>/runtime
+//!   <backend>/<target>/build
+//!   <backend>/<target>/shader_cache
+//!   <backend>/<target>/logs
+//!   <backend>/<target>/prefix
 //! ```
 //!
 //! The upstream package layout keeps the Proton runtime at the install root because the Windows
 //! loader only searches beside the executable and because `game/romfs-301`, `save/` and
 //! `shader_cache/` are literal paths baked into the engine. [`StorageLayout::proton_package`]
-//! reproduces that layout. [`StorageLayout::isolated`] is the reserved fully isolated shape.
+//! reproduces that layout. [`StorageLayout::native_package_for`] keeps the same shared data and
+//! moves the native ELF products under `build/native/` and `work/native/`.
+//! [`StorageLayout::native_windows_package_for`] does the same for the native Windows PE.
+//! [`StorageLayout::isolated`] is the reserved fully isolated shape.
 
 use std::path::{Path, PathBuf};
 
@@ -46,9 +50,9 @@ pub struct SharedLayout {
     pub root: PathBuf,
     pub exefs: PathBuf,
     pub romfs: PathBuf,
-    /// `game/romfs-301`: what `NXRT_FS_ROMFS` names.
+    /// `game/romfs-301`: the Proton layout mount; native targets use [`Self::romfs`].
     pub romfs_mount: PathBuf,
-    /// `game/dlc-301`: what `NXRT_AOC_DIR` names.
+    /// `game/dlc-301`: the normalized add-on root.
     pub dlc_root: PathBuf,
     pub mods: PathBuf,
     pub voice_subtitles: PathBuf,
@@ -192,6 +196,67 @@ impl StorageLayout {
         Self { shared, platform }
     }
 
+    /// The native Windows layout for one game. It keeps the shared game data at the install root
+    /// and names the PE artifacts explicitly:
+    ///
+    /// ```text
+    /// <install>/<title>_boot.exe               the PE32+ boot executable, beside its runtime DLLs
+    /// <install>/build/native-windows/          native Windows build products and manifest
+    /// <install>/work/native-windows/           objects, logs, missing-shader dumps and state
+    /// <install>/shader_cache/spirv             shared shader cache (reused; rebuilt only when the
+    ///                                          translator inputs change or the player asks for it)
+    /// ```
+    ///
+    /// These paths match [`crate::platform::native_windows::NativeWindowsLayout`], so the
+    /// platform planner, Play, the GUI and diagnostics cannot disagree. The manifest is separate
+    /// from `build/install-manifest.json` (Proton) and `build/native/install-manifest.json`
+    /// (native ELF), so one target can never overwrite another's `link` evidence. `prefix_dir`
+    /// names `work/native-windows/state`; the backend never creates a Wine prefix.
+    pub fn native_windows_package_for(
+        game: crate::game::GameKind,
+        install_root: impl Into<PathBuf>,
+    ) -> Self {
+        let root: PathBuf = install_root.into();
+        let shared = SharedLayout {
+            exefs: root.join("exefs"),
+            romfs: root.join("romfs"),
+            romfs_mount: root.join("game").join("romfs-301"),
+            dlc_root: root.join("game").join("dlc-301"),
+            mods: root.join("mods"),
+            voice_subtitles: root.join("voice_subtitles"),
+            save: root.join("save"),
+            config: root.join("nxrt.ini"),
+            launch_env: root.join("launch.env"),
+            launcher_dir: root.clone(),
+            root: root.clone(),
+        };
+        let platform_root = root.join("work").join("native-windows").join("state");
+        let platform = PlatformLayout {
+            backend: BackendId::NativeWindows,
+            target: BuildTarget::WindowsNative,
+            platform_root: platform_root.clone(),
+            runtime_dir: root.clone(),
+            executable: root.join(format!("{}.exe", game.profile().executable)),
+            build_dir: root.join("build").join("native-windows"),
+            shader_cache: root.join("shader_cache").join("spirv"),
+            missing_shaders: root.join("work").join("native-windows").join("missing"),
+            logs_dir: root.join("work").join("native-windows").join("logs"),
+            prefix_dir: platform_root,
+            manifest: root
+                .join("build")
+                .join("native-windows")
+                .join("install-manifest.json"),
+        };
+        Self { shared, platform }
+    }
+
+    /// The native Windows layout for Xenoblade 2. A caller that knows the game must use
+    /// [`Self::native_windows_package_for`], or another title would be probed for an `xc2_boot`
+    /// that will never exist.
+    pub fn native_windows_package(install_root: impl Into<PathBuf>) -> Self {
+        Self::native_windows_package_for(crate::game::GameKind::Xc2, install_root)
+    }
+
     /// Reserved shape for a backend whose artifacts must not collide with another backend's.
     ///
     /// No caller builds this in v0.1; it exists so a future backend (or a second Proton line)
@@ -240,14 +305,21 @@ impl StorageLayout {
 
     /// Build the backend's data view. Shared fields come only from [`SharedLayout`]; artifact
     /// fields come only from [`PlatformLayout`]. No module needs to know the concrete layout.
+    ///
+    /// Proton keeps the upstream `game/romfs-301` mount. Native Linux and Native Windows read the
+    /// install-root `romfs` folder that ingest, `nxrt.ini`, shader preparation and Play share.
     pub fn launch_target(&self, kind: InstallKind) -> LaunchTarget {
+        let romfs = match self.platform.backend {
+            BackendId::Proton => self.shared.romfs_mount.clone(),
+            BackendId::NativeLinux | BackendId::NativeWindows => self.shared.romfs.clone(),
+        };
         LaunchTarget {
             kind,
             executable: self.platform.executable.clone(),
             run_dir: self.shared.root.clone(),
             launcher_dir: self.shared.launcher_dir.clone(),
             exefs: self.shared.exefs.clone(),
-            romfs: self.shared.romfs_mount.clone(),
+            romfs,
             save_dir: self.shared.save.clone(),
             shader_cache: self.platform.shader_cache.clone(),
             missing_shaders: self.platform.missing_shaders.clone(),
@@ -327,6 +399,8 @@ mod tests {
             s.platform.manifest,
             PathBuf::from("/g/build/install-manifest.json")
         );
+        let target = s.launch_target(InstallKind::Package);
+        assert_eq!(target.romfs, PathBuf::from("/g/game/romfs-301"));
     }
 
     #[test]
@@ -351,7 +425,7 @@ mod tests {
         assert!(native
             .platform
             .executable
-            .starts_with("/g/artifacts/native-linux/x86_64-unknown-linux-gnu"));
+            .starts_with(&native.platform.platform_root));
     }
 
     #[test]
@@ -384,11 +458,89 @@ mod tests {
         let target = native.launch_target(InstallKind::Package);
         assert_eq!(target.executable, PathBuf::from("/g/xc2_boot"));
         assert_eq!(target.run_dir, PathBuf::from("/g"));
+        assert_eq!(target.romfs, PathBuf::from("/g/romfs"));
         assert_eq!(target.platform_root, PathBuf::from("/g/work/native/state"));
         assert_eq!(target.logs_dir, PathBuf::from("/g/work/native/logs"));
         assert_eq!(target.shader_cache, PathBuf::from("/g/shader_cache/spirv"));
         // The native layout is deliberately not the isolated artifact tree: it reuses the
         // install-root executable and shared shader cache, exactly like the Proton package.
         assert!(!native.artifacts_are_isolated());
+    }
+
+    #[test]
+    fn native_windows_layout_matches_the_platform_planner_paths() {
+        for game in crate::game::GameKind::ALL {
+            let layout = StorageLayout::native_windows_package_for(game, "/g");
+            let platform =
+                crate::platform::native_windows::NativeWindowsLayout::for_game(game, "/g");
+            assert_eq!(layout.platform.backend, BackendId::NativeWindows);
+            assert_eq!(layout.platform.target, BuildTarget::WindowsNative);
+            assert_eq!(layout.platform.executable, platform.executable, "{game}");
+            assert_eq!(layout.platform.build_dir, platform.build_dir, "{game}");
+            assert_eq!(
+                layout.platform.platform_root, platform.platform_root,
+                "{game}"
+            );
+            assert_eq!(layout.platform.runtime_dir, platform.runtime_dir, "{game}");
+            assert_eq!(
+                layout.platform.shader_cache, platform.shader_cache,
+                "{game}"
+            );
+            assert_eq!(
+                layout.platform.missing_shaders, platform.missing_shaders,
+                "{game}"
+            );
+            assert_eq!(layout.platform.logs_dir, platform.logs_dir, "{game}");
+            assert_eq!(layout.platform.prefix_dir, platform.platform_root, "{game}");
+            assert_eq!(layout.platform.manifest, platform.manifest, "{game}");
+            assert_eq!(layout.shared.exefs, platform.exefs, "{game}");
+            assert_eq!(layout.shared.romfs, platform.romfs, "{game}");
+            assert_eq!(layout.shared.romfs_mount, platform.romfs_mount, "{game}");
+            assert_eq!(layout.shared.dlc_root, platform.dlc_root, "{game}");
+            assert_eq!(layout.shared.mods, platform.mods, "{game}");
+            assert_eq!(
+                layout.shared.voice_subtitles, platform.voice_subtitles,
+                "{game}"
+            );
+            assert_eq!(layout.shared.save, platform.save, "{game}");
+            assert_eq!(layout.shared.config, platform.config, "{game}");
+            assert_eq!(layout.shared.launch_env, platform.launch_env, "{game}");
+            assert_eq!(layout.shared.launcher_dir, platform.launcher_dir, "{game}");
+            assert_eq!(layout.platform.executable, platform.executable, "{game}");
+            assert_eq!(
+                layout.platform.executable,
+                PathBuf::from("/g").join(format!("{}.exe", game.profile().executable))
+            );
+            assert_eq!(
+                layout.platform.manifest,
+                PathBuf::from("/g/build/native-windows/install-manifest.json")
+            );
+            assert_eq!(
+                layout.platform.logs_dir,
+                PathBuf::from("/g/work/native-windows/logs")
+            );
+            assert_eq!(
+                layout.platform.shader_cache,
+                PathBuf::from("/g/shader_cache/spirv")
+            );
+            // Shared player data is identical to the other package layouts.
+            let proton = StorageLayout::proton_package("/g", "/g/compatdata/pfx");
+            assert_eq!(layout.shared, proton.shared);
+
+            let target = layout.launch_target(InstallKind::Package);
+            assert_eq!(target.executable, platform.executable);
+            assert_eq!(target.romfs, platform.romfs);
+            assert_eq!(
+                target.platform_root,
+                PathBuf::from("/g/work/native-windows/state")
+            );
+            assert_eq!(
+                target.logs_dir,
+                PathBuf::from("/g/work/native-windows/logs")
+            );
+        }
+        let xc2 = StorageLayout::native_windows_package("/g");
+        assert_eq!(xc2.platform.executable, PathBuf::from("/g/xc2_boot.exe"));
+        assert!(!xc2.artifacts_are_isolated());
     }
 }

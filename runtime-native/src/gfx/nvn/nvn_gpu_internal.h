@@ -367,12 +367,14 @@ VkSampler sampler_for(const SamplerInfo& s);
 // formats show their low bytes as colour) and its per-channel statistics. Render thread; waits for the GPU. False: not dumpable.
 bool dump_texture(Texture* t, const std::string& png_path, std::string* stats);
 // Debug: records, into the frame being replayed, a copy of level 0 / layer 0 of the texture (no pass may be open) and keeps it until
-// snapshot_write(): returns an index (-1: not copyable). snapshot_write writes it as dump_texture does and frees the buffer.
+// snapshot_flush(): returns an index (-1: not copyable). The staging buffer lives until its file is written.
 int snapshot_record(Texture* t, Frame& f);
-bool snapshot_write(int index, const std::string& png_path, std::string* stats);
+struct TraceSnap { int index; int draw; std::string name; std::string desc; };
+// After GPU completion, enqueue the new readbacks and service a slice of pending writes. Drain before device teardown.
+void snapshot_flush(std::vector<TraceSnap>& ready, bool drain);
 // [nvn] trace_dump_tex = <dir>: writes the data prepare_texture builds for t (raw blocks of every level and layer) as t<id>.bin with a t<id>.txt describing it, once per texture.
 void trace_dump_prepared(Texture* t, const std::string& dir);
-int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_write writes the bytes
+int snapshot_record_raw(Texture* t, Frame& f);   // block-compressed level 0 as the GPU holds it; snapshot_flush writes the bytes
 void tex_destroy(TexGpu* g);      // render thread
 void tex_shutdown();              // frees samplers and dummy resources (device idle)
 // Image formats chosen: bool descriptor for tests and logs
@@ -397,6 +399,7 @@ gfx::Renderer* renderer();
 FrameLimiter* limiter();
 PresentPass* present_pass();
 Ref<Texture> take_scene_depth(int* out_depth_mode);
+bool take_scene_camera(float out_vp[16], bool consume = true);
 extras::OutputPass* output_pass();
 bool keep_aspect();
 

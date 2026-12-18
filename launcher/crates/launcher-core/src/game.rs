@@ -167,8 +167,6 @@ pub struct UnburgerTarget {
     pub required_game_version: &'static str,
     /// The `main` Build ID (40 hex) the Switch 2 IPS must target.
     pub main_build_id_40: &'static str,
-    /// The Switch 2 asset name used for release selection.
-    pub switch2_asset_prefix: &'static str,
     /// Required runtime language slot (`Japanese` for the supported UNBURGER releases).
     pub required_language: &'static str,
     /// Number of loose RomFS `.bdat` files the Switch 2 archive carries, when known.
@@ -312,7 +310,6 @@ pub static XC2: GameProfile = GameProfile {
         repo: "rsc-pl/Xenoblade-2-Unburger",
         required_game_version: "3.0.1",
         main_build_id_40: "8bef68ed1eebc24bf7278040e63b83f6e417e2e2",
-        switch2_asset_prefix: "xenoblade-2-unburger-switch2-",
         required_language: "Japanese",
         bdat_files: None,
         support_files: &[],
@@ -341,7 +338,6 @@ pub static XC3: GameProfile = GameProfile {
         repo: "rsc-pl/Xenoblade-3-Unburger",
         required_game_version: "3.0.0",
         main_build_id_40: "d93b70bcb9347c11c815f29b6f18bda0c4acbef1",
-        switch2_asset_prefix: "xenoblade-3-unburger-switch2-",
         required_language: "Japanese",
         bdat_files: Some(4200),
         support_files: &["sortkey.bin"],
@@ -375,7 +371,6 @@ pub static XC1: GameProfile = GameProfile {
         repo: "rsc-pl/Xenoblade-DE-Unburger",
         required_game_version: "2.0.0",
         main_build_id_40: "bb7b2f62784f5faa1282aa5f5c61ef168763dcd7",
-        switch2_asset_prefix: "xenoblade-1-de-unburger-sw2-",
         required_language: "Japanese",
         bdat_files: Some(60),
         support_files: &[],
@@ -415,7 +410,6 @@ pub static XBX: GameProfile = GameProfile {
         repo: "rsc-pl/Xenoblade-X-DE-Unburger",
         required_game_version: "2.0.0",
         main_build_id_40: "cecd404955035a51747c746cfa652e10d3ebbbb2",
-        switch2_asset_prefix: "xenoblade-x-de-unburger-sw2-",
         required_language: "Japanese",
         bdat_files: Some(1802),
         support_files: &[],

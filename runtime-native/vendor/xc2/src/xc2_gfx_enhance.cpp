@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Optional Model LOD, Procedural Grass Distance + Heap Expansion, Town-Safe NPC Pop-In,
-// and 4K Cascaded / Character Shadow Resolution Enhancements for XC2 (Switch 2 Edition 3.0.1).
+// Optional Model LOD, Procedural Grass Distance, and Town-Safe NPC Pop-In Enhancements for XC2 (Switch 2 Edition 3.0.1).
 #include "xc2_gfx_enhance.h"
 #include "xc2_gfx_enhance_logic.h"
 
@@ -10,9 +9,11 @@
 #include <cstring>
 
 #include "nxrt/config.h"
+#include "nxrt/extras.h"
 #include "nxrt/hooks.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "play_types.h"
 
 namespace xc2::gfx_enhance {
 namespace {
@@ -22,31 +23,11 @@ struct AtomicConfig {
     std::atomic<float> lod_dist_mult{3.0f};
     std::atomic<bool> lod_smart_cap{true};
     std::atomic<bool> lod_affect_shadow{false};
-    std::atomic<float> grass_dist_mult{2.0f};
-    std::atomic<int> grass_heap_extra_mb{8};
-    std::atomic<float> npc_dist_mult{2.0f};
+    std::atomic<float> npc_dist_mult{1.0f};
     std::atomic<bool> npc_pool_guard{true};
-
-    std::atomic<bool> shadow_enhance{false};
-    std::atomic<int> shadow_res_mode{2};
-    std::atomic<int> char_shadow_mode{2};
-    std::atomic<bool> shadow_full_res{true};
 };
 
 AtomicConfig g_cfg;
-std::atomic<bool> g_heap_expanded{false};
-std::atomic<bool> g_heap_alloc_ok{false};
-std::atomic<uint64_t> g_heap_extra_bytes{0};
-std::atomic<bool> g_shw_pool_4k_ok{false};
-std::atomic<uint64_t> g_grass_dirty_bits{0};
-
-uint64_t g_shw_env_ptr = 0;
-uint8_t g_shw_env_half_vanilla = 0;
-
-bool g_prev_draw_distance = false;
-float g_prev_grass_mult = 2.0f;
-
-thread_local float g_tl_grass_inner_r = kVanillaRingInnerMeters;
 
 Config load_snapshot() {
     Config c;
@@ -54,31 +35,22 @@ Config load_snapshot() {
     c.lod_dist_mult = g_cfg.lod_dist_mult.load(std::memory_order_relaxed);
     c.lod_smart_cap = g_cfg.lod_smart_cap.load(std::memory_order_relaxed);
     c.lod_affect_shadow = g_cfg.lod_affect_shadow.load(std::memory_order_relaxed);
-    c.grass_dist_mult = g_cfg.grass_dist_mult.load(std::memory_order_relaxed);
-    c.grass_heap_extra_mb = g_cfg.grass_heap_extra_mb.load(std::memory_order_relaxed);
     c.npc_dist_mult = g_cfg.npc_dist_mult.load(std::memory_order_relaxed);
     c.npc_pool_guard = g_cfg.npc_pool_guard.load(std::memory_order_relaxed);
-    c.shadow_enhance = g_cfg.shadow_enhance.load(std::memory_order_relaxed);
-    c.shadow_res_mode = g_cfg.shadow_res_mode.load(std::memory_order_relaxed);
-    c.char_shadow_mode = g_cfg.char_shadow_mode.load(std::memory_order_relaxed);
-    c.shadow_full_res = g_cfg.shadow_full_res.load(std::memory_order_relaxed);
     return c;
 }
 
 Config read_config_from_ini() {
     Config c;
-    c.draw_distance = nxrt::config_get_bool("xc2", "draw_distance", false);
+    // Unified master switch: [pbr] world in F1 > Graphics; fall back to legacy [xc2] draw_distance only when [pbr] world is absent.
+    const bool world_on = nxrt::extras::world_lod_enabled();
+    const bool world_explicit = !nxrt::config_get_str("pbr", "world", "").empty();
+    c.draw_distance = world_explicit ? world_on : (world_on || nxrt::config_get_bool("xc2", "draw_distance", false));
     c.lod_dist_mult = static_cast<float>(nxrt::config_get_double("xc2", "lod_dist_mult", 3.0));
     c.lod_smart_cap = nxrt::config_get_bool("xc2", "lod_smart_cap", true);
     c.lod_affect_shadow = nxrt::config_get_bool("xc2", "lod_affect_shadow", false);
-    c.grass_dist_mult = static_cast<float>(nxrt::config_get_double("xc2", "grass_dist_mult", 2.0));
-    c.grass_heap_extra_mb = static_cast<int>(nxrt::config_get_int("xc2", "grass_heap_extra_mb", 8));
-    c.npc_dist_mult = static_cast<float>(nxrt::config_get_double("xc2", "npc_dist_mult", 2.0));
+    c.npc_dist_mult = static_cast<float>(nxrt::config_get_double("xc2", "npc_dist_mult", 1.0));
     c.npc_pool_guard = nxrt::config_get_bool("xc2", "npc_pool_guard", true);
-    c.shadow_enhance = nxrt::config_get_bool("xc2", "shadow_enhance", false);
-    c.shadow_res_mode = static_cast<int>(nxrt::config_get_int("xc2", "shadow_res_mode", 2));
-    c.char_shadow_mode = static_cast<int>(nxrt::config_get_int("xc2", "char_shadow_mode", 2));
-    c.shadow_full_res = nxrt::config_get_bool("xc2", "shadow_full_res", true);
     return sanitize_config(c);
 }
 
@@ -87,28 +59,16 @@ void store_config(const Config& c) {
     g_cfg.lod_dist_mult.store(c.lod_dist_mult, std::memory_order_relaxed);
     g_cfg.lod_smart_cap.store(c.lod_smart_cap, std::memory_order_relaxed);
     g_cfg.lod_affect_shadow.store(c.lod_affect_shadow, std::memory_order_relaxed);
-    g_cfg.grass_dist_mult.store(c.grass_dist_mult, std::memory_order_relaxed);
-    g_cfg.grass_heap_extra_mb.store(c.grass_heap_extra_mb, std::memory_order_relaxed);
     g_cfg.npc_dist_mult.store(c.npc_dist_mult, std::memory_order_relaxed);
     g_cfg.npc_pool_guard.store(c.npc_pool_guard, std::memory_order_relaxed);
-    g_cfg.shadow_enhance.store(c.shadow_enhance, std::memory_order_relaxed);
-    g_cfg.shadow_res_mode.store(c.shadow_res_mode, std::memory_order_relaxed);
-    g_cfg.char_shadow_mode.store(c.char_shadow_mode, std::memory_order_relaxed);
-    g_cfg.shadow_full_res.store(c.shadow_full_res, std::memory_order_relaxed);
-}
-
-template <typename T>
-bool read_guest(uint64_t addr, T& out) {
-    if (!addr || !nxrt::mem::is_mapped(addr, sizeof(T))) return false;
-    std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(T));
-    return true;
 }
 
 // ---- Model / Prop / Static Map LOD hooks ----------------------------------------------------------------------------
 
 void hook_lod_simd_v2_sq(::Ctx* c, uint64_t, void*) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     if (m > kMultEpsilon && c->v[2].f[0] > 0.0f && c->v[2].f[0] < kSentinelDist) {
         c->v[2].f[0] *= (m * m);
     }
@@ -116,13 +76,15 @@ void hook_lod_simd_v2_sq(::Ctx* c, uint64_t, void*) {
 
 void hook_lod_bvh_sq(::Ctx* c, uint64_t, void*) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     c->v[2].f[0] = scale_map_lod_dist_sq(c->v[2].f[0], m, cfg.lod_smart_cap);
 }
 
 void hook_lod_reg_lin(::Ctx* c, uint64_t, void* user) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     const int vreg = static_cast<int>(reinterpret_cast<uintptr_t>(user));
     if (m > kMultEpsilon && c->v[vreg].f[0] > 0.0f && c->v[vreg].f[0] < kSentinelDist) {
         c->v[vreg].f[0] *= m;
@@ -131,7 +93,8 @@ void hook_lod_reg_lin(::Ctx* c, uint64_t, void* user) {
 
 void hook_lod_map_smart(::Ctx* c, uint64_t, void* user) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     const int vreg = static_cast<int>(reinterpret_cast<uintptr_t>(user));
     c->v[vreg].f[0] = scale_map_lod_dist(c->v[vreg].f[0], m, cfg.lod_smart_cap);
 }
@@ -144,104 +107,10 @@ void hook_lod_shadow_pass(::Ctx* c, uint64_t, void*) {
 
 void hook_lod_stream_v0(::Ctx* c, uint64_t, void*) {
     const Config cfg = load_snapshot();
-    const float m = effective_lod_mult(cfg);
+    if (!cfg.draw_distance) return;
+    const float m = cfg.lod_dist_mult;
     if (m > kMultEpsilon && c->v[0].f[0] > 0.0f && c->v[0].f[0] < kSentinelDist) {
         c->v[0].f[0] *= (m > kStreamMaxMult) ? kStreamMaxMult : m;
-    }
-}
-
-// ---- Procedural Grass Distance, Cache Invalidation, and Heap Expansion hooks ----------------------------------------
-
-void hook_grass_heap_malloc_size(::Ctx* c, uint64_t, void*) {
-    const uint64_t extra = g_heap_extra_bytes.load(std::memory_order_relaxed);
-    if (extra > 0 && c->x[1] > 0 && c->x[1] < 0x1000000ULL) {
-        c->x[1] += extra;
-    }
-}
-
-void hook_grass_heap_malloc_ret(::Ctx* c, uint64_t, void*) {
-    const bool ok = (c->x[0] != 0);
-    g_heap_alloc_ok.store(ok, std::memory_order_relaxed);
-    NXLOG_I("gfx_enh", "procedural grass heap expanded +%u MiB (%s)",
-            static_cast<unsigned>(g_heap_extra_bytes.load(std::memory_order_relaxed) >> 20),
-            ok ? "ok" : "alloc failed");
-}
-
-void hook_grass_heap_ptr_x8(::Ctx* c, uint64_t, void*) {
-    if (g_heap_alloc_ok.load(std::memory_order_relaxed)) {
-        c->x[8] += g_heap_extra_bytes.load(std::memory_order_relaxed);
-    }
-}
-
-void hook_grass_heap_free_x10(::Ctx* c, uint64_t, void*) {
-    if (g_heap_alloc_ok.load(std::memory_order_relaxed)) {
-        c->x[10] += g_heap_extra_bytes.load(std::memory_order_relaxed);
-    }
-}
-
-void hook_grass_reg_lin(::Ctx* c, uint64_t, void* user) {
-    const Config cfg = load_snapshot();
-    const float m = effective_grass_mult(cfg, g_heap_expanded.load(std::memory_order_relaxed));
-    const int vreg = static_cast<int>(reinterpret_cast<uintptr_t>(user));
-    if (m > kMultEpsilon && c->v[vreg].f[0] > 0.0f && c->v[vreg].f[0] < kSentinelDist) {
-        c->v[vreg].f[0] *= m;
-    }
-}
-
-void hook_grass_stream_v8(::Ctx* c, uint64_t, void*) {
-    const Config cfg = load_snapshot();
-    const float m = effective_grass_mult(cfg, g_heap_expanded.load(std::memory_order_relaxed));
-    if (m > kMultEpsilon && c->v[8].f[0] > 0.0f && c->v[8].f[0] < kSentinelDist) {
-        c->v[8].f[0] *= (m > kStreamMaxMult) ? kStreamMaxMult : m;
-    }
-}
-
-void hook_grass_layer_radius(::Ctx* c, uint64_t, void*) {
-    const Config cfg = load_snapshot();
-    const float m = effective_grass_mult(cfg, g_heap_expanded.load(std::memory_order_relaxed));
-    c->v[8].f[0] = scale_grass_layer_radius(c->v[8].f[0], m);
-}
-
-void hook_grass_dense_grid(::Ctx* c, uint64_t, void*) {
-    const Config cfg = load_snapshot();
-    const float m = effective_grass_mult(cfg, g_heap_expanded.load(std::memory_order_relaxed));
-    const uint32_t mode = static_cast<uint32_t>(c->x[5]);
-    c->v[8].f[0] = scale_grass_dense_radius(c->v[8].f[0], mode, m);
-}
-
-void hook_grass_ring_keep(::Ctx* c, uint64_t, void*) {
-    const Config cfg = load_snapshot();
-    const float m = effective_grass_mult(cfg, g_heap_expanded.load(std::memory_order_relaxed));
-    const float inner = compute_grass_ring_inner(c->v[14].f[0], m);
-    if (m > kMultEpsilon) c->v[12].f[0] = inner;
-    g_tl_grass_inner_r = inner;
-}
-
-void hook_grass_ring_span_base(::Ctx* c, uint64_t, void*) {
-    const Config cfg = load_snapshot();
-    if (effective_grass_mult(cfg, g_heap_expanded.load(std::memory_order_relaxed)) > kMultEpsilon) {
-        c->v[0].f[0] = -c->v[12].f[0];
-    }
-}
-
-void hook_grass_ring_gen(::Ctx* c, uint64_t, void*) {
-    const Config cfg = load_snapshot();
-    if (effective_grass_mult(cfg, g_heap_expanded.load(std::memory_order_relaxed)) > kMultEpsilon) {
-        c->v[0].f[0] = g_tl_grass_inner_r;
-    }
-}
-
-void hook_grass_cam_inval(::Ctx* c, uint64_t, void*) {
-    const uint64_t dirty = g_grass_dirty_bits.load(std::memory_order_relaxed);
-    if (dirty == 0) return;
-    const uint64_t bit = 1ULL << (static_cast<uint32_t>(c->x[24]) & 63u);
-    if ((dirty & bit) == 0) return;
-    g_grass_dirty_bits.fetch_and(~bit, std::memory_order_relaxed);
-    if (c->x[1] && nxrt::mem::is_mapped(c->x[1], 16)) {
-        float cx = 0.0f;
-        std::memcpy(&cx, reinterpret_cast<const void*>(c->x[1]), sizeof(cx));
-        cx += 9999.0f;
-        std::memcpy(reinterpret_cast<void*>(c->x[1]), &cx, sizeof(cx));
     }
 }
 
@@ -249,6 +118,7 @@ void hook_grass_cam_inval(::Ctx* c, uint64_t, void*) {
 
 void hook_npc_pop_thresh(::Ctx* c, uint64_t addr, void* user) {
     const Config cfg = load_snapshot();
+    if (!cfg.draw_distance) return;
     const uint64_t packed = reinterpret_cast<uintptr_t>(user);
     const int vreg = static_cast<int>(packed & 0xFFu);
     const auto kind = static_cast<NpcPopKind>((packed >> 8) & 0xFFu);
@@ -259,108 +129,100 @@ void hook_npc_pop_thresh(::Ctx* c, uint64_t addr, void* user) {
     }
 }
 
-// ---- Cascaded Shadow Map & Dedicated Character Shadow hooks ---------------------------------------------------------
-
-void hook_shadow_pool_4k(::Ctx* c, uint64_t, void*) {
-    c->x[2] = 4096ULL;
-    c->x[3] = 4096ULL;
-    g_shw_pool_4k_ok.store(true, std::memory_order_relaxed);
-}
-
-void hook_csm_cascade(::Ctx* c, uint64_t, void* user) {
-    const Config cfg = load_snapshot();
-    const int ci = static_cast<int>(reinterpret_cast<uintptr_t>(user));
-    if (ci == 0) {
-        const uint64_t env_ptr = c->x[22];
-        if (env_ptr && nxrt::mem::is_mapped(env_ptr, 0x620)) {
-            uint8_t cur_half = 0;
-            std::memcpy(&cur_half, reinterpret_cast<const void*>(env_ptr + 0x60CULL), 1);
-            if (env_ptr != g_shw_env_ptr) {
-                g_shw_env_ptr = env_ptr;
-                g_shw_env_half_vanilla = cur_half;
-            }
-            const uint8_t desired = (cfg.shadow_enhance && cfg.shadow_full_res) ? 0u : g_shw_env_half_vanilla;
-            if (cur_half != desired) {
-                std::memcpy(reinterpret_cast<void*>(env_ptr + 0x60CULL), &desired, 1);
-            }
-        }
-    }
-    const uint32_t van = static_cast<uint32_t>(c->x[8]);
-    const uint32_t dst = target_env_shadow_res(cfg, ci, van, g_shw_pool_4k_ok.load(std::memory_order_relaxed));
-    if (dst != van) c->x[8] = static_cast<uint64_t>(dst);
-}
-
-void hook_char_shadow_acquire(::Ctx* c, uint64_t, void*) {
-    const Config cfg = load_snapshot();
-    const int kind = static_cast<int>(static_cast<int32_t>(c->x[2]));
-    c->v[8].f[0] = target_char_shadow_res(cfg, kind, c->v[8].f[0]);
-}
-
-void hook_char_shadow_rebuild_check(::Ctx* c, uint64_t, void* user) {
-    if ((c->x[8] & 1ULL) == 0ULL) return;
-    const bool is_type1 = (user != nullptr);
-    const uint64_t model = c->x[19];
-    uint64_t cs = 0;
-    uint64_t rt = 0;
-    if (!read_guest(model + 0x28ULL, cs) || !cs || !read_guest(cs + 0x40ULL, rt) || !rt) return;
-    if (!nxrt::mem::is_mapped(rt, 0x87C)) return;
-
-    float cur_res = 0.0f;
-    int16_t kind = 0;
-    int16_t orig_idx = 0;
-    std::memcpy(&cur_res, reinterpret_cast<const void*>(rt + 0x870ULL), sizeof(cur_res));
-    std::memcpy(&kind, reinterpret_cast<const void*>(rt + 0x878ULL), sizeof(kind));
-    std::memcpy(&orig_idx, reinterpret_cast<const void*>(rt + 0x87AULL), sizeof(orig_idx));
-
-    if (is_type1) {
-        kind = 1;
-        if (orig_idx <= 0 || orig_idx > 6) orig_idx = 4;
-    }
-
-    const Config cfg = load_snapshot();
-    const float van = vanilla_char_shadow_res(orig_idx);
-    const float want = target_char_shadow_res(cfg, kind, van);
-    if (should_rebuild_char_shadow(cur_res, want)) {
-        c->x[8] &= ~1ULL;
-    }
-}
-
 void arm_npc_site(uint64_t main_base, uint64_t rva, int vreg) {
     const NpcPopKind kind = classify_npc_pop_rva(rva);
     const uintptr_t packed = static_cast<uintptr_t>((static_cast<uint32_t>(kind) << 8) | static_cast<uint32_t>(vreg));
     nxrt::hook_add_inline(main_base + rva, hook_npc_pop_thresh, reinterpret_cast<void*>(packed));
 }
 
+constexpr nxrt::play::GameChoiceOption kLodMultOpts[] = {
+    {"3.0", "3.0x（默认）", "3.0x (default)"},
+    {"1.0", "1.0x（原版）", "1.0x (stock)"},
+    {"1.5", "1.5x", "1.5x"},
+    {"2.0", "2.0x", "2.0x"},
+    {"4.0", "4.0x", "4.0x"},
+    {"5.0", "5.0x（最高）", "5.0x (max)"},
+};
+constexpr nxrt::play::GameChoiceOption kLodCapOpts[] = {
+    {"true", "开启（推荐，360m 上限）", "On (recommended, 360 m cap)"},
+    {"false", "关闭（无上限）", "Off (uncapped)"},
+};
+constexpr nxrt::play::GameChoiceOption kLodShadowOpts[] = {
+    {"false", "关闭（推荐）", "Off (recommended)"},
+    {"true", "开启（较耗 GPU/CPU）", "On (heavier GPU/CPU)"},
+};
+constexpr nxrt::play::GameChoiceOption kNpcMultOpts[] = {
+    {"1.0", "1.0x（原版，最稳）", "1.0x (stock, safest)"},
+    {"1.5", "1.5x", "1.5x"},
+    {"2.0", "2.0x", "2.0x"},
+    {"3.0", "3.0x", "3.0x"},
+    {"4.0", "4.0x（最高）", "4.0x (max)"},
+};
+constexpr nxrt::play::GameChoiceOption kNpcGuardOpts[] = {
+    {"true", "开启（推荐，保护任务 NPC/怪物池）", "On (recommended, protects quest/UM pools)"},
+    {"false", "关闭（全部按倍率放大）", "Off (scale all actors)"},
+};
+
+constexpr nxrt::play::GameChoice kDrawDistanceChoices[] = {
+    {
+        "draw_lod_mult", "xc2", "lod_dist_mult", "world",
+        "模型与地形 LOD 倍率", "Model & map LOD multiplier",
+        "缩放建筑、地形道具与 ScnObjMap 的细节切换和剔除距离。写入 [xc2] lod_dist_mult，实时生效。",
+        "Scales model, prop, and ScnObjMap LOD/cull distances. Writes [xc2] lod_dist_mult; applies live.",
+        kLodMultOpts, static_cast<unsigned>(sizeof(kLodMultOpts) / sizeof(kLodMultOpts[0])),
+    },
+    {
+        "draw_lod_cap", "xc2", "lod_smart_cap", "world",
+        "360 米远景防过载上限", "360 m smart horizon cap",
+        "限制 ScnObjMap 远景网格放大后不超过 360 米（原本就更远的保持原版距离），防止城镇卡顿。写入 [xc2] lod_smart_cap，实时生效。",
+        "Caps scaled ScnObjMap LOD thresholds at 360 m (already farther chunks stay stock) to avoid town/horizon overload. Writes [xc2] lod_smart_cap; applies live.",
+        kLodCapOpts, static_cast<unsigned>(sizeof(kLodCapOpts) / sizeof(kLodCapOpts[0])),
+    },
+    {
+        "draw_lod_shw", "xc2", "lod_affect_shadow", "world",
+        "阴影通道同步提高 LOD", "Scale shadow-pass LOD",
+        "同时放大 ScnObjMap 阴影级联通道的几何 LOD 距离，主城场景 GPU/CPU 开销较大。写入 [xc2] lod_affect_shadow，实时生效。",
+        "Also scales the ScnObjMap shadow-cascade geometry LOD pass (heavier GPU/CPU cost in towns). Writes [xc2] lod_affect_shadow; applies live.",
+        kLodShadowOpts, static_cast<unsigned>(sizeof(kLodShadowOpts) / sizeof(kLodShadowOpts[0])),
+    },
+    {
+        "draw_npc_mult", "xc2", "npc_dist_mult", "world",
+        "NPC 与怪物刷新距离", "NPC & entity spawn distance",
+        "调整 NPC、路人与野外实体的刷新/消失距离。超过 1.0x 可能在大型城镇/野外增加对象池占用，建议配合下方对象池保护使用。写入 [xc2] npc_dist_mult，实时生效。",
+        "Scales NPC, crowd, and field-entity spawn/despawn distances. Values above 1.0x increase actor-pool usage; keep pool guard enabled for safety. Writes [xc2] npc_dist_mult; applies live.",
+        kNpcMultOpts, static_cast<unsigned>(sizeof(kNpcMultOpts) / sizeof(kNpcMultOpts[0])),
+    },
+    {
+        "draw_npc_guard", "xc2", "npc_pool_guard", "world",
+        "城镇/野外对象池保护", "Actor pool guard",
+        "当刷新距离 > 1.0x 时，保持野外怪/具名怪/任务实体为原版 1.0x、路人限制在 1.25x，仅对命名 NPC 完整放大，防止对象池耗尽导致任务怪/NPC 刷不出。写入 [xc2] npc_pool_guard，实时生效。",
+        "When NPC distance > 1.0x, keeps field entities/enemies/Unique Monsters at 1.0x and caps background crowd NPCs at 1.25x while scaling named NPCs in full, preventing actor-pool exhaustion. Writes [xc2] npc_pool_guard; applies live.",
+        kNpcGuardOpts, static_cast<unsigned>(sizeof(kNpcGuardOpts) / sizeof(kNpcGuardOpts[0])),
+    },
+};
+
 }  // namespace
 
 void sync_config() {
-    const Config c = read_config_from_ini();
-    const bool changed = (c.draw_distance != g_prev_draw_distance) ||
-                         (std::fabs(c.grass_dist_mult - g_prev_grass_mult) > 0.01f);
-    g_prev_draw_distance = c.draw_distance;
-    g_prev_grass_mult = c.grass_dist_mult;
-    store_config(c);
-    if (changed) {
-        g_grass_dirty_bits.store(~0ULL, std::memory_order_relaxed);
-    }
+    store_config(read_config_from_ini());
 }
 
 bool draw_distance_enabled() {
     return g_cfg.draw_distance.load(std::memory_order_relaxed);
 }
 
-bool shadow_enhance_enabled() {
-    return g_cfg.shadow_enhance.load(std::memory_order_relaxed);
+const nxrt::play::GameChoice* f1_choices(unsigned* count) {
+    if (count) *count = static_cast<unsigned>(sizeof(kDrawDistanceChoices) / sizeof(kDrawDistanceChoices[0]));
+    return kDrawDistanceChoices;
 }
 
 void arm_301(uint64_t main_base) {
     const Config c = read_config_from_ini();
     store_config(c);
-    g_prev_draw_distance = c.draw_distance;
-    g_prev_grass_mult = c.grass_dist_mult;
 
-    NXLOG_I("gfx_enh", "draw_distance=%s (lod=%.2fx, npc=%.2fx, pool_guard=%d) [world-object LOD + grass radii + NPC spawn distances; shadow/CSM stay on the [pbr] world side]",
-            c.draw_distance ? "on" : "off", c.lod_dist_mult, c.npc_dist_mult, c.npc_pool_guard ? 1 : 0);
+    NXLOG_I("gfx_enh", "world_lod=%s (lod=%.2fx, smart_cap=%d, lod_shadow=%d, npc=%.2fx, pool_guard=%d)",
+            c.draw_distance ? "on" : "off", c.lod_dist_mult, c.lod_smart_cap ? 1 : 0,
+            c.lod_affect_shadow ? 1 : 0, c.npc_dist_mult, c.npc_pool_guard ? 1 : 0);
 
     // 1. Model / Prop / Static Map LOD
     nxrt::hook_add_inline(main_base + 0x817270ULL, hook_lod_simd_v2_sq);

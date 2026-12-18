@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Shader-harness backend resolution.
+//! Shader-harness resolution on Linux.
 //!
-//! `build_cache.py` spawns `--harness <path>` directly. On Windows the path is the package's
-//! `tools/spirv_harness/spirv_harness.exe`; on a native Linux host that is a PE and the spawn
-//! fails with `Permission denied`. This module is the only place that decides
-//! what the launcher passes as `--harness`:
+//! `build_cache.py` spawns `--harness <path>` directly. A Linux host cannot execute the package's
+//! `tools/spirv_harness/spirv_harness.exe` (a Windows PE) directly; spawning it fails. For Linux
+//! Setup and Play, this module decides what the launcher passes as `--harness`:
 //!
 //! 1. a self-contained **native Linux ELF** (`<install>/work/shader-harness/spirv_harness`, the
 //!    shared tools root, or an explicit developer override), the default;
@@ -12,8 +11,9 @@
 //!    wrapped in a generated `umu-run` script. This is never silent; [`ShaderHarnessInputs`]
 //!    carries `allow_managed_proton`, and the resolution result records `explicit_fallback`.
 //!
-//! Nothing here returns a `.exe` as the executable to spawn directly. The fallback executable is
-//! the wrapper script, so `build_cache.py` (unchanged) only ever starts an ELF or a shell script.
+//! On Linux, nothing here returns a `.exe` as the executable to spawn directly. The fallback
+//! executable is the wrapper script, so `build_cache.py` (unchanged) only ever starts an ELF or a
+//! shell script. Native Windows Setup resolves its own win-x64 harness directly.
 //!
 //! The same generated wrapper is the `XC2_PROTON_RUNNER` the patched upstream engine uses for
 //! the headless prefill (`xc2_boot.exe --prepare-shaders`), which is also a Windows PE.
@@ -42,8 +42,8 @@ impl ShaderBackend {
     }
 }
 
-/// The resolved harness. `executable` always names an ELF or a generated shell wrapper, never a
-/// bare `.exe`.
+/// The resolved Linux harness. `executable` always names an ELF or a generated shell wrapper,
+/// never a bare `.exe`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShaderHarness {
     pub backend: ShaderBackend,
@@ -137,14 +137,13 @@ pub fn installed_harness_path(install_root: &Path) -> PathBuf {
         .join(HARNESS_EXECUTABLE)
 }
 
-/// The harness a native Play session may spawn for on-demand runtime block translation.
+/// The harness a native Linux Play session may spawn for on-demand runtime block translation.
 ///
 /// A copy under `<install>/work/shader-harness/spirv_harness` is the per-install developer
 /// override and wins over the shared tools root. Otherwise that root supplies the bundle Setup
 /// selected, resolved by its verified manifest identity rather than by directory name. Only a
-/// native Linux ELF qualifies:
-/// the runtime passes the path to `CreateProcessA` from the game process. `None` leaves the
-/// runtime's on-demand service off, so a miss is dumped for Setup.
+/// native Linux ELF qualifies: the runtime passes the path to `CreateProcessA` from the game
+/// process. `None` leaves the runtime's on-demand service off, so a miss is dumped for Setup.
 pub fn play_ondemand_harness(tools_root: Option<&Path>, install_root: &Path) -> Option<PathBuf> {
     let override_path = installed_harness_path(install_root);
     if override_path.is_file() && is_elf(&override_path) {

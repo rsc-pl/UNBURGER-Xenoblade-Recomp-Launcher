@@ -48,6 +48,16 @@ file(GLOB_RECURSE NXRT_GFX_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_gpu_stub[.]cpp$")   # unit-test stand-in of the GPU boundary (scripts/nvn_unit.ps1)
 list(FILTER NXRT_GFX_SOURCES EXCLUDE REGEX "nvn_a2b_off[.]cpp$")    # the transcoder's stand-in (NXRT_ASTC2BC7=OFF above)
 add_library(nxrt_gfx STATIC ${NXRT_GFX_SOURCES})
+# Cross-compiling the Windows build from a case-sensitive host: the NVIDIA Streamline header includes
+# <Softpub.h> while the Windows SDK file is named SoftPub.h, so the lookup fails on a case-sensitive
+# file system. Generate a case-mapping header in the build tree for that cross build only; a native
+# Windows build resolves the name against the SDK directly.
+if(WIN32 AND NOT CMAKE_HOST_WIN32)
+    set(_nxrt_case_shim "${CMAKE_BINARY_DIR}/include-shims")
+    file(MAKE_DIRECTORY "${_nxrt_case_shim}")
+    file(WRITE "${_nxrt_case_shim}/Softpub.h" "/* Case-mapping header for the cross build; the SDK names the file SoftPub.h. */\n#pragma once\n#include <SoftPub.h>\n")
+    target_include_directories(nxrt_gfx PRIVATE "${_nxrt_case_shim}")
+endif()
 # The About page of the F1 menu shows the runtime identity this build was made from. The packager
 # or CI supplies it explicitly with -DNXRT_BUILD_COMMIT=<identity>; configuration itself never
 # queries a version-control system. An empty value reports "unknown".

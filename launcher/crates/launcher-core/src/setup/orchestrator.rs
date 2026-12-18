@@ -413,6 +413,21 @@ fn record_checkpoint(done: usize, total: usize) -> bool {
     total > 0 && (done == 1 || done.is_multiple_of(10) || done >= total)
 }
 
+/// The free-form message after `@progress <step> <done> <total>`.
+fn progress_message(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("@progress ")?;
+    let mut tokens = rest.split_whitespace();
+    let _step = tokens.next()?;
+    let _done = tokens.next()?;
+    let _total = tokens.next()?;
+    let message = tokens.collect::<Vec<_>>().join(" ");
+    if message.is_empty() {
+        None
+    } else {
+        Some(message)
+    }
+}
+
 #[derive(Debug, Default)]
 struct ProgressTracker {
     overall: Option<StepProgress>,
@@ -492,8 +507,8 @@ pub struct SetupRunOptions {
     pub force: Vec<&'static str>,
     /// `0` uses the doctor's auto value (CPU count minus one).
     pub jobs: u32,
-    /// A run may only start when the player explicitly chose the install root. This is the
-    /// "never without consent" guard; the GUI sets it from `XC2_INSTALL_ROOT`/a picker.
+    /// A run may only start when the player explicitly chose the install root. The GUI sets it
+    /// from `XC2_INSTALL_ROOT` or a folder picker.
     pub install_root_explicit: bool,
     pub run_upstream_doctor: bool,
     pub free_data_bytes_override: Option<u64>,
@@ -829,7 +844,16 @@ fn completed_step_reusable(
     // A complete cache is not the whole shader step when Play has since dumped blocks the
     // cache cannot translate: those must be drained by a shaders run, never skipped.
     && !(id == "shaders"
-        && crate::setup::archive_shaders::shaders_pending(&request.install_root, game))
+        && if build_target == crate::runtime::BuildTarget::WindowsNative {
+            match crate::setup::native_windows::shader_layout(&request.install_root, game) {
+                Ok(layout) => {
+                    crate::setup::archive_shaders::shaders_pending_with_layout(&layout, game)
+                }
+                Err(_) => false,
+            }
+        } else {
+            crate::setup::archive_shaders::shaders_pending(&request.install_root, game)
+        })
 }
 
 /// A prepared runtime that was compiled without NGX while the SDK is installed cannot be reused:
@@ -900,6 +924,32 @@ fn step_artifact_complete(
         &crate::setup::native_build::LinkIdentityState<crate::setup::xcx::XcxLinkIdentity>,
     >,
 ) -> bool {
+    // The launcher-hosted native Windows Setup owns every artifact of its target. Asking the
+    // Linux and pinned-adapter predicates would answer for the wrong toolchain and the wrong
+    // manifest.
+    if build_target == crate::runtime::BuildTarget::WindowsNative {
+        return match id {
+            "doctor" | "bootstrap" => true,
+            "ingest" => ingest_complete(install_root, game),
+            "translation" => match game {
+                crate::game::GameKind::Xc1 | crate::game::GameKind::Xcx => {
+                    staged_translation_payload_complete(install_root)
+                }
+                _ => install_root
+                    .join("build")
+                    .join("exefs-patched")
+                    .join("m3_state.json")
+                    .is_file(),
+            },
+            "lift" => crate::setup::native_windows::lift_complete(install_root, game),
+            "link" => crate::setup::native_windows::link_current(install_root, game),
+            // The translated cache plus a playable pipeline preparation; a translation alone does
+            // not certify the step, and a relink makes the preparation stale.
+            "shaders" => crate::setup::native_windows::shaders_complete(install_root, game),
+            "done" => crate::setup::native_windows::done_complete(install_root, game),
+            _ => false,
+        };
+    }
     match id {
         "doctor" => true,
         // Checkout-only steps: the payload is the source checkout, so their output lives under
@@ -936,6 +986,9 @@ fn step_artifact_complete(
                 crate::runtime::BuildTarget::WindowsGnu => {
                     crate::setup::xb3::xb3_lift_complete(install_root)
                 }
+                // The native Windows Setup engine is not part of this launcher yet, so no step
+                // can claim completion for its target.
+                crate::runtime::BuildTarget::WindowsNative => false,
             },
             crate::game::GameKind::Xc2 => match build_target {
                 crate::runtime::BuildTarget::LinuxGnu => {
@@ -948,6 +1001,7 @@ fn step_artifact_complete(
                         && xb2_patch_set_current(install_root)
                 }
                 crate::runtime::BuildTarget::WindowsGnu => lift_is_reusable(install_root),
+                crate::runtime::BuildTarget::WindowsNative => false,
             },
             // XB1 lifts inside its own build script (the link step), so the lift row artifact is
             // the staging ExeFS that script reads; the link gate proves the lifted C++ matches it.
@@ -956,6 +1010,7 @@ fn step_artifact_complete(
                     crate::setup::xb1::xb1_patched_exefs_complete(install_root)
                 }
                 crate::runtime::BuildTarget::WindowsGnu => false,
+                crate::runtime::BuildTarget::WindowsNative => false,
             },
             // XBX also lifts inside its native build script; the same staging-ExeFS evidence is
             // the lift row artifact.
@@ -964,6 +1019,7 @@ fn step_artifact_complete(
                     crate::setup::xcx::xcx_patched_exefs_complete(install_root)
                 }
                 crate::runtime::BuildTarget::WindowsGnu => false,
+                crate::runtime::BuildTarget::WindowsNative => false,
             },
         },
         "link" => match (build_target, game) {
@@ -1049,6 +1105,11 @@ fn step_artifact_complete(
                 install_root.join("xc2_boot.exe").is_file()
                     && manifest_entry_non_empty(install_root, "link")
             }
+            // The native Windows link is reusable only while its verified PE, complete lift and
+            // native-manifest lift all match the current ExeFS, sites and lifter.
+            (crate::runtime::BuildTarget::WindowsNative, _) => {
+                crate::setup::native_windows::link_current(install_root, game)
+            }
         },
         // The native step is complete only with translated shaders, their result rows, the
         // runtime-generated prefill marker and a preparation the launcher can prove is current.
@@ -1059,6 +1120,9 @@ fn step_artifact_complete(
                 crate::setup::archive_shaders::native_shaders_step_complete(game, install_root)
             }
             crate::runtime::BuildTarget::WindowsGnu => {
+                install_root.join("shader_cache").join("spirv").is_dir()
+            }
+            crate::runtime::BuildTarget::WindowsNative => {
                 install_root.join("shader_cache").join("spirv").is_dir()
             }
         },
@@ -1167,6 +1231,24 @@ fn missing_mandatory_artifact(
             && options.build_target == crate::runtime::BuildTarget::LinuxGnu
         {
             shader_artifact_detail(&request.install_root, options.game)
+        } else if spec.id == "shaders"
+            && options.build_target == crate::runtime::BuildTarget::WindowsNative
+        {
+            windows_shader_artifact_detail(&request.install_root, options.game)
+        } else if options.build_target == crate::runtime::BuildTarget::WindowsNative {
+            match crate::setup::native_windows::package_stale_detail(
+                &request.install_root,
+                options.game,
+            ) {
+                Some(package_detail) => format!(
+                    "the {} step finished but its artifact is not current for the package: {package_detail}",
+                    spec.id
+                ),
+                None => format!(
+                    "the {} step finished but its required artifact is missing; Setup is not complete",
+                    spec.id
+                ),
+            }
         } else {
             format!(
                 "the {} step finished but its required artifact is missing; Setup is not complete",
@@ -1184,6 +1266,23 @@ fn missing_mandatory_artifact(
 fn shader_artifact_detail(install_root: &Path, game: crate::game::GameKind) -> String {
     let cache_complete = crate::setup::archive_shaders::scan(install_root).native_complete();
     let readiness = crate::setup::archive_shaders::native_shaders_ready(game, install_root);
+    if cache_complete {
+        format!(
+            "the shaders step finished but the pipeline preparation is not current: {readiness}; run Setup again to finish the preparation the new executable needs"
+        )
+    } else {
+        format!(
+            "the shaders step finished but the translated shader cache is incomplete: {readiness}; run Setup again to resume the translation"
+        )
+    }
+}
+
+/// The native Windows shader gate names the part that is actually missing, in product terms.
+fn windows_shader_artifact_detail(install_root: &Path, game: crate::game::GameKind) -> String {
+    let cache_complete = crate::setup::native_windows::shader_layout(install_root, game)
+        .map(|layout| crate::setup::archive_shaders::scan_layout(&layout).native_complete())
+        .unwrap_or(false);
+    let readiness = crate::setup::native_windows::shader_readiness(install_root, game);
     if cache_complete {
         format!(
             "the shaders step finished but the pipeline preparation is not current: {readiness}; run Setup again to finish the preparation the new executable needs"
@@ -1421,10 +1520,20 @@ impl SetupOrchestrator<'_> {
         // A checkout is explicit: it is not a release payload and must never be replaced by a
         // package download. A verified pinned payload is reused. Older, unknown and incomplete
         // payloads bootstrap so the normal Setup run migrates them.
-        let bootstrap_active = match &options.bootstrap {
-            _ if installed_identity == PayloadIdentity::DevelopmentCheckout => false,
-            BootstrapSource::None => options.run_upstream_doctor && !installed_identity.is_usable(),
-            _ => !installed_identity.is_current(),
+        let bootstrap_active = if options.build_target == crate::runtime::BuildTarget::WindowsNative
+        {
+            // The native Windows Setup provisions its own managed payload from the portable
+            // package; `<install>/app` is not the upstream engine payload this bootstrap step
+            // installs, so the step never belongs in this target's pipeline.
+            false
+        } else {
+            match &options.bootstrap {
+                _ if installed_identity == PayloadIdentity::DevelopmentCheckout => false,
+                BootstrapSource::None => {
+                    options.run_upstream_doctor && !installed_identity.is_usable()
+                }
+                _ => !installed_identity.is_current(),
+            }
         };
         if bootstrap_active {
             specs.insert(0, BOOTSTRAP_STEP);
@@ -1533,7 +1642,10 @@ impl SetupOrchestrator<'_> {
             error = Some(SetupError {
                 step: "doctor",
                 reason: SetupFailure::ConsentRequired,
-                detail: "Setup only starts with an explicitly chosen install root; the launcher's current directory is never treated as consent".into(),
+                detail: format!(
+                    "Setup needs an explicitly chosen install root. Select a folder or set XC2_INSTALL_ROOT; the current directory ({}) is not selected automatically.",
+                    request.install_root.display()
+                ),
                 log_path: log_path.clone(),
             });
             state = SetupRunState::Failed;
@@ -1657,39 +1769,49 @@ impl SetupOrchestrator<'_> {
                         // executable and the manifest `link` entry are verified. A reused link
                         // still owns the deferred M3 promotion; without it `pending_rebuild`
                         // would survive forever. The XB3 native `link` gate also proves the
-                        // recorded lift still matches the current patched ExeFS, so that path may
-                        // reconcile a stale applied document.
-                        let inputs_proven = options.game == crate::game::GameKind::Xc3
-                            && options.build_target == crate::runtime::BuildTarget::LinuxGnu;
-                        if let Err(detail) = crate::setup::finalize::finalize_link_state_with(
+                        // recorded lift still matches the current patched ExeFS, and the native
+                        // Windows link gate proves the lift current, so both paths may reconcile a
+                        // stale applied document.
+                        match finalize_reused_link(
                             &request.install_root,
-                            inputs_proven,
+                            options.game,
+                            options.build_target,
                         ) {
-                            let failure = SetupError {
-                                step: "link",
-                                reason: SetupFailure::Io,
-                                detail,
-                                log_path: setup_log_path(&request.install_root),
-                            };
-                            steps[index].state = StepRunState::Failed;
-                            steps[index].detail = format!("{}: {}", failure.reason, failure.detail);
-                            let _ = writeln!(
-                                log,
-                                "STEP: link FAILED [{}] {}",
-                                failure.reason, failure.detail
-                            );
-                            let _ = write_status(
-                                &request.install_root,
-                                SetupRunState::Failed,
-                                "link",
-                                &steps,
-                                overall,
-                                &failure.detail,
-                            );
-                            state = SetupRunState::Failed;
-                            error = Some(failure);
-                            self.publish(state, &steps, overall, None, &log_path);
-                            break;
+                            Ok(finalize) => {
+                                let _ = writeln!(
+                                    log,
+                                    "link: reused verified link; m3_applied promoted={} pending_rebuild cleared={}",
+                                    finalize.promoted, finalize.pending_cleared
+                                );
+                            }
+                            Err(detail) => {
+                                let failure = SetupError {
+                                    step: "link",
+                                    reason: SetupFailure::Io,
+                                    detail,
+                                    log_path: setup_log_path(&request.install_root),
+                                };
+                                steps[index].state = StepRunState::Failed;
+                                steps[index].detail =
+                                    format!("{}: {}", failure.reason, failure.detail);
+                                let _ = writeln!(
+                                    log,
+                                    "STEP: link FAILED [{}] {}",
+                                    failure.reason, failure.detail
+                                );
+                                let _ = write_status(
+                                    &request.install_root,
+                                    SetupRunState::Failed,
+                                    "link",
+                                    &steps,
+                                    overall,
+                                    &failure.detail,
+                                );
+                                state = SetupRunState::Failed;
+                                error = Some(failure);
+                                self.publish(state, &steps, overall, None, &log_path);
+                                break;
+                            }
                         }
                     }
                     overall.done += 1;
@@ -1705,11 +1827,25 @@ impl SetupOrchestrator<'_> {
                     continue;
                 }
                 let reason = if id == "shaders" {
-                    crate::setup::archive_shaders::native_shaders_ready(
-                        options.game,
+                    if options.build_target == crate::runtime::BuildTarget::WindowsNative {
+                        crate::setup::native_windows::shader_readiness(
+                            &request.install_root,
+                            options.game,
+                        )
+                        .to_string()
+                    } else {
+                        crate::setup::archive_shaders::native_shaders_ready(
+                            options.game,
+                            &request.install_root,
+                        )
+                        .to_string()
+                    }
+                } else if options.build_target == crate::runtime::BuildTarget::WindowsNative {
+                    crate::setup::native_windows::package_stale_detail(
                         &request.install_root,
+                        options.game,
                     )
-                    .to_string()
+                    .unwrap_or_else(|| "its artifact is no longer current".to_string())
                 } else {
                     "its artifact is no longer current".to_string()
                 };
@@ -1746,20 +1882,57 @@ impl SetupOrchestrator<'_> {
                     Err(failure) => Err(failure),
                 }
             } else if id == "doctor" {
-                self.run_doctor(&effective, options, cancel, &mut log, &mut tracker)
-                    .map(|resolved| {
-                        effective.python = resolved.python.clone();
-                        effective.jobs = resolved.jobs;
-                        jobs = resolved.jobs;
-                        doctor = Some(resolved.doctor.clone());
-                        toolchain_report = Some(resolved.toolchain.clone());
-                        doctor
-                            .as_ref()
-                            .map(|report| report.warnings.join("; "))
-                            .unwrap_or_default()
-                    })
+                if options.build_target == crate::runtime::BuildTarget::WindowsNative {
+                    self.run_native_windows_doctor(&effective, options, cancel, &mut log)
+                        .map(|resolved| {
+                            // The managed app tree is this target's payload root: the managed
+                            // Python, the staged patch tool and the lift driver live there.
+                            effective.payload_root = effective
+                                .install_root
+                                .join(crate::setup::native_windows::WINDOWS_APP_REL);
+                            effective.python = resolved.python.clone();
+                            effective.jobs = resolved.jobs;
+                            jobs = resolved.jobs;
+                            doctor = Some(resolved.doctor.clone());
+                            toolchain_report = Some(resolved.toolchain.clone());
+                            doctor
+                                .as_ref()
+                                .map(|report| report.warnings.join("; "))
+                                .unwrap_or_default()
+                        })
+                } else {
+                    self.run_doctor(&effective, options, cancel, &mut log, &mut tracker)
+                        .map(|resolved| {
+                            effective.python = resolved.python.clone();
+                            effective.jobs = resolved.jobs;
+                            jobs = resolved.jobs;
+                            doctor = Some(resolved.doctor.clone());
+                            toolchain_report = Some(resolved.toolchain.clone());
+                            doctor
+                                .as_ref()
+                                .map(|report| report.warnings.join("; "))
+                                .unwrap_or_default()
+                        })
+                }
             } else if id == "translation" {
                 self.run_translation(&effective, options, cancel, &mut log)
+            } else if options.build_target == crate::runtime::BuildTarget::WindowsNative
+                && matches!(id, "ingest" | "lift" | "link" | "shaders" | "done")
+            {
+                // The launcher-hosted engine owns this target's whole pipeline. The pinned XC2
+                // engine and the Linux build scripts cannot produce its artifacts.
+                self.run_native_windows_step(
+                    id,
+                    &effective,
+                    options,
+                    cancel,
+                    &mut log,
+                    &mut tracker,
+                    &mut steps,
+                    index,
+                    overall,
+                    &log_path,
+                )
             } else if id == "ingest" && options.game == crate::game::GameKind::Xc3 {
                 // XB3's ingest is profile-driven (`bf3.ard`, `nup_dump/exefs`); the pinned XC2
                 // engine's `step_ingest` is hard-coded to `bf2.ard` and must not run here.
@@ -2058,6 +2231,186 @@ impl SetupOrchestrator<'_> {
             identity.describe()
         );
         Ok(layout)
+    }
+
+    /// Build the launcher-hosted native Windows engine for this run.
+    fn windows_engine<'a>(
+        &'a self,
+        request: &SetupRequest,
+        options: &SetupRunOptions,
+        step: &'static str,
+    ) -> Result<crate::setup::native_windows::NativeWindowsSetup<'a>, SetupError> {
+        let fail = |detail: String| SetupError {
+            step,
+            reason: SetupFailure::ManifestMismatch,
+            detail,
+            log_path: setup_log_path(&request.install_root),
+        };
+        let package_root = crate::setup::native_windows::locate_package_root().map_err(fail)?;
+        let manifest =
+            crate::setup::native_windows::read_package_manifest(&package_root).map_err(fail)?;
+        let explicit = if options.jobs > 0 {
+            options.jobs
+        } else if request.jobs > 0 {
+            request.jobs
+        } else {
+            0
+        };
+        let plan = crate::setup::native_windows::resolve_host_compile_jobs(
+            explicit,
+            options.memory_limit_gb,
+        );
+        Ok(crate::setup::native_windows::NativeWindowsSetup {
+            runner: self.runner,
+            paths: crate::setup::native_windows::WindowsSetupPaths::new(
+                &request.install_root,
+                &package_root,
+            ),
+            package: manifest,
+            game: options.game,
+            jobs: plan.jobs,
+            jobs_reason: plan.reason,
+        })
+    }
+
+    /// Native Windows doctor: provision and prove the managed Python payload and the pinned Zig
+    /// toolchain, then prove the runtime surface the link resolves against.
+    fn run_native_windows_doctor(
+        &self,
+        request: &SetupRequest,
+        options: &SetupRunOptions,
+        cancel: &CancelToken,
+        log: &mut dyn Write,
+    ) -> Result<Resolved, SetupError> {
+        if cancel.is_cancelled() {
+            return Err(interrupted(
+                "doctor",
+                &request.install_root,
+                "cancelled before the native Windows doctor",
+            ));
+        }
+        let engine = self.windows_engine(request, options, "doctor")?;
+        let summary = engine.doctor(cancel, log).map_err(|detail| SetupError {
+            step: "doctor",
+            reason: SetupFailure::PythonPayloadInvalid,
+            detail,
+            log_path: setup_log_path(&request.install_root),
+        })?;
+        let python = engine
+            .paths
+            .app()
+            .join("tools")
+            .join("python")
+            .join("python.exe");
+        let jobs = engine.jobs;
+        let report = DoctorReport {
+            ok: true,
+            checks: vec![DoctorCheck {
+                id: "native_windows",
+                title: "Native Windows toolchain",
+                ok: true,
+                warning: false,
+                detail: summary.clone(),
+            }],
+            reason: None,
+            jobs,
+            warnings: Vec::new(),
+            python: Some(python.clone()),
+            zig: None,
+            free_data_bytes: None,
+            free_cache_bytes: None,
+        };
+        let _ = writeln!(log, "doctor [ok] Native Windows toolchain: {summary}");
+        Ok(Resolved {
+            python,
+            jobs,
+            doctor: report,
+            toolchain: crate::toolchain::ToolchainReport {
+                root: engine.paths.tools(),
+                host_is_linux: false,
+                tools: Vec::new(),
+            },
+        })
+    }
+
+    /// Run one pipeline step through the launcher-hosted native Windows engine.
+    #[allow(clippy::too_many_arguments)]
+    fn run_native_windows_step(
+        &self,
+        id: &'static str,
+        request: &SetupRequest,
+        options: &SetupRunOptions,
+        cancel: &CancelToken,
+        log: &mut dyn Write,
+        tracker: &mut ProgressTracker,
+        steps: &mut [StepRun],
+        index: usize,
+        overall: StepProgress,
+        log_path: &Path,
+    ) -> Result<String, SetupError> {
+        if cancel.is_cancelled() {
+            return Err(interrupted(
+                id,
+                &request.install_root,
+                "cancelled before the native Windows step",
+            ));
+        }
+        let reason = match id {
+            "ingest" => SetupFailure::DumpInvalid,
+            "lift" => SetupFailure::IncompleteLift,
+            "link" => SetupFailure::ManifestMismatch,
+            "shaders" => SetupFailure::ProcessFailed,
+            _ => SetupFailure::Io,
+        };
+        let engine = self.windows_engine(request, options, id)?;
+        let outcome = match id {
+            "ingest" => engine.ingest(&request.input, cancel, log),
+            "lift" => engine.lift(cancel, log),
+            "link" => {
+                let mut on_progress = |line: &str| {
+                    tracker.ingest(line);
+                    let (step_progress, checkpoints) = tracker.for_step(id);
+                    let Some(progress) = step_progress else {
+                        return;
+                    };
+                    if steps[index].progress == Some(progress)
+                        && steps[index].checkpoints == checkpoints
+                    {
+                        return;
+                    }
+                    steps[index].progress = Some(progress);
+                    steps[index].checkpoints = checkpoints;
+                    if let Some(message) = progress_message(line) {
+                        steps[index].detail = message;
+                    }
+                    self.publish(SetupRunState::Running, steps, overall, None, log_path);
+                };
+                engine
+                    .link_with_progress(cancel, log, Some(&mut on_progress))
+                    .map(|linked| {
+                        format!(
+                            "{} is linked against the {} runtime surface ({} exports); {}",
+                            linked.executable.display(),
+                            crate::setup::native_windows::title_prefix(options.game),
+                            linked.exports.len(),
+                            &linked.artifact_sha256[..12]
+                        )
+                    })
+            }
+            "shaders" => engine.shaders(cancel, log),
+            "done" => engine.done(cancel, log),
+            other => Err(format!("the native Windows engine has no {other} step")),
+        };
+        let result = outcome.map_err(|detail| {
+            native_windows_step_error(
+                id,
+                &request.install_root,
+                reason,
+                cancel.is_cancelled(),
+                detail,
+            )
+        });
+        finish_native_windows_step(id, &request.install_root, result, log)
     }
 
     fn run_doctor(
@@ -3032,12 +3385,13 @@ impl SetupOrchestrator<'_> {
         };
         let _ = writeln!(log, "shader harness: {}", harness.display());
 
-        // XB1 has no archive to walk: the layout still provides the shared cache, scratch and
-        // inbox paths, but the archive field stays empty.
-        let layout = crate::setup::archive_shaders::ArchiveShaderLayout::with_archive(
+        // XB1 has no archive to walk: the shared resolver provides the cache, scratch and inbox
+        // paths with an empty archive field.
+        let layout = crate::setup::archive_shaders::ArchiveShaderLayout::resolve_for(
+            crate::game::GameKind::Xc1,
             &request.install_root,
-            PathBuf::new(),
-        );
+        )
+        .map_err(|detail| fail(SetupFailure::InvalidLayout, detail))?;
         let jobs = request.jobs.max(1);
         let python = request.python.clone();
 
@@ -6289,6 +6643,118 @@ fn interrupted(step: &'static str, install_root: &Path, detail: &str) -> SetupEr
     }
 }
 
+/// Finalize the M3 link state for a link step that was reused after its artifact gate proved the
+/// executable was linked from the current lift. Xenoblade 3 native ELF and every native Windows
+/// link have that proof; other reused links keep the conservative applied record.
+fn finalize_reused_link(
+    install_root: &Path,
+    game: crate::game::GameKind,
+    build_target: crate::runtime::BuildTarget,
+) -> Result<crate::setup::finalize::FinalizeReport, String> {
+    let inputs_proven = (game == crate::game::GameKind::Xc3
+        && build_target == crate::runtime::BuildTarget::LinuxGnu)
+        || build_target == crate::runtime::BuildTarget::WindowsNative;
+    crate::setup::finalize::finalize_link_state_with(install_root, inputs_proven)
+}
+
+/// Finish one launcher-hosted native Windows step. A successful link has already verified the
+/// published PE and its lift; it promotes the staged M3 patch state and clears `pending_rebuild`
+/// before the step may report success. A failed or cancelled link never finalizes.
+fn native_windows_step_error(
+    id: &'static str,
+    install_root: &Path,
+    reason: SetupFailure,
+    canceled: bool,
+    detail: String,
+) -> SetupError {
+    let interrupted = canceled || detail.contains("interrupted");
+    SetupError {
+        step: id,
+        reason: if interrupted {
+            SetupFailure::Interrupted
+        } else if id == "link" {
+            native_windows_link_failure_reason(&detail)
+        } else {
+            reason
+        },
+        detail,
+        log_path: setup_log_path(install_root),
+    }
+}
+
+/// Classify a native Windows link-step failure. Process failures include the compiler and linker
+/// invocations, object publication and temporary-file errors. Manifest-lift-artifact and package
+/// verification failures stay `ManifestMismatch`.
+fn native_windows_link_failure_reason(detail: &str) -> SetupFailure {
+    let lower = detail.to_ascii_lowercase();
+    let process_markers = [
+        "compiling ",
+        "the boot executable did not link",
+        "could not run the zig link",
+        "the zig link reported success",
+        "compiler succeeded without a usable object",
+        "compiled object for ",
+        "could not write",
+        "could not publish",
+        "could not record dependencies",
+        "could not hash",
+        "could not clear",
+        "could not create",
+    ];
+    if process_markers.iter().any(|marker| lower.contains(marker)) {
+        return SetupFailure::ProcessFailed;
+    }
+    let mismatch_markers = [
+        "manifest",
+        "lift",
+        "artifact",
+        "package",
+        "runtime dll",
+        "runtime import library",
+        "runtime map",
+        "does not match",
+        "did not verify",
+        "verified native windows artifact",
+        "runtime sources",
+        "nxrecomp/ctx.h",
+    ];
+    if mismatch_markers.iter().any(|marker| lower.contains(marker)) {
+        return SetupFailure::ManifestMismatch;
+    }
+    SetupFailure::ProcessFailed
+}
+
+fn finish_native_windows_step(
+    id: &'static str,
+    install_root: &Path,
+    detail: Result<String, SetupError>,
+    log: &mut dyn Write,
+) -> Result<String, SetupError> {
+    let detail = detail?;
+    if id != "link" {
+        return Ok(detail);
+    }
+    let finalize = crate::setup::finalize::finalize_link_state_with(install_root, true).map_err(
+        |detail| SetupError {
+            step: "link",
+            reason: SetupFailure::Io,
+            detail: format!(
+                "the native Windows link is verified but its M3 link state could not be finalized: {detail}"
+            ),
+            log_path: setup_log_path(install_root),
+        },
+    )?;
+    let _ = writeln!(
+        log,
+        "link: verified native Windows PE; m3_applied promoted={} pending_rebuild cleared={}",
+        finalize.promoted, finalize.pending_cleared
+    );
+    Ok(format!(
+        "{detail}; m3_applied promoted={} pending_rebuild cleared={}",
+        finalize.promoted, finalize.pending_cleared
+    ))
+}
+
 fn process_error(
     step: &'static str,
     install_root: &Path,
@@ -7551,6 +8017,8 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
     fn a_queued_discovery_block_forces_the_shaders_step_to_run_on_resume() {
         let root = TempDir::new("resume-shader-inbox");
         complete_install(&root.0);
+        fs::create_dir_all(root.0.join("romfs")).unwrap();
+        fs::write(root.0.join("romfs/bf2.ard"), b"archive").unwrap();
         let cache = root.0.join("shader_cache/spirv");
         fs::write(cache.join("results.tsv"), b"hash\tresources\narchive\t\n").unwrap();
         fs::write(cache.join("archive.spv"), b"spv").unwrap();
@@ -7631,6 +8099,125 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         .unwrap();
         crate::setup::archive_shaders::prune_translated(&missing, &cache).unwrap();
         assert!(claimed().contains("shaders"));
+    }
+
+    /// The native Windows shader row is complete only with the translated cache *and* a
+    /// preparation written against the `.exe` the link produced. The shared helper derives the
+    /// suffix-less path, so this guards the Windows gate from silently reporting every finished
+    /// install stale.
+    #[test]
+    fn windows_native_shader_gate_uses_the_exe_preparation() {
+        let root = TempDir::new("windows-shader-gate");
+        let install = &root.0;
+        fs::create_dir_all(install.join("romfs")).unwrap();
+        fs::write(install.join("romfs/bf2.ard"), b"archive").unwrap();
+        let cache = install.join("shader_cache/spirv");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(install.join("xc2_boot.exe"), b"MZ").unwrap();
+        fs::write(
+            install.join("shader_cache/prepare.state"),
+            PREPARE_STATE.as_bytes(),
+        )
+        .unwrap();
+        crate::setup::prepare_signature::write_signature(
+            crate::game::GameKind::Xc2,
+            install,
+            &install.join("xc2_boot.exe"),
+        )
+        .unwrap();
+        let target = crate::runtime::BuildTarget::WindowsNative;
+        let game = crate::game::GameKind::Xc2;
+        let claimed = || {
+            step_artifact_complete(
+                install,
+                &install.join("app"),
+                "shaders",
+                target,
+                game,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        assert!(
+            !claimed(),
+            "a preparation without translated shaders is not complete"
+        );
+        fs::write(cache.join("archive.spv"), b"spv").unwrap();
+        fs::write(cache.join("results.tsv"), b"hash\tresources\narchive\t\n").unwrap();
+        assert!(
+            !claimed(),
+            "the prefill marker is part of the cache contract"
+        );
+        crate::setup::archive_shaders::write_prefilled(install, "complete").unwrap();
+        assert!(claimed());
+        assert!(crate::setup::native_windows::shaders_complete(
+            install, game
+        ));
+        // The suffix-less readiness helper would report Stale here; the GUI and the gate must not.
+        assert!(!crate::setup::archive_shaders::native_shaders_step_complete(game, install));
+    }
+
+    #[test]
+    fn windows_native_resume_gate_sees_the_windows_shader_inbox() {
+        let root = TempDir::new("windows-shader-inbox");
+        let install = &root.0;
+        fs::create_dir_all(install.join("romfs")).unwrap();
+        fs::write(install.join("romfs/bf2.ard"), b"archive").unwrap();
+        let cache = install.join("shader_cache/spirv");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(install.join("xc2_boot.exe"), b"MZ").unwrap();
+        fs::write(cache.join("archive.spv"), b"spv").unwrap();
+        fs::write(cache.join("results.tsv"), b"hash\tresources\narchive\t\n").unwrap();
+        crate::setup::archive_shaders::write_prefilled(install, "complete").unwrap();
+        fs::write(
+            install.join("shader_cache/prepare.state"),
+            PREPARE_STATE.as_bytes(),
+        )
+        .unwrap();
+        let game = crate::game::GameKind::Xc2;
+        let prepare = crate::setup::native_windows::prepare_layout(install, game);
+        crate::setup::prepare_signature::write_signature_with_layout(
+            game,
+            install,
+            &install.join("xc2_boot.exe"),
+            &prepare,
+        )
+        .unwrap();
+        let request = request(install);
+        let reusable = || {
+            completed_step_reusable(
+                &request,
+                "shaders",
+                crate::runtime::BuildTarget::WindowsNative,
+                game,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        assert!(reusable());
+        let queued = |dir: &std::path::Path| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("code_9f.bin"), b"code").unwrap();
+            fs::write(dir.join("ctrl_9f.bin"), b"ctrl").unwrap();
+            fs::write(
+                dir.join("manifest.tsv"),
+                "id\tstage\tcode_sha1_16\tcode_file\tctrl_file\n\
+                 run_1\tfragment\t9f\tcode_9f.bin\tctrl_9f.bin\n",
+            )
+            .unwrap();
+        };
+        // The Linux inbox is not the one the Windows Play plan fills.
+        queued(&install.join("work/native/missing"));
+        assert!(reusable());
+        queued(&install.join("work/native-windows/missing"));
+        assert!(
+            !reusable(),
+            "a queued Windows runtime block must force the shaders step"
+        );
     }
 
     /// A complete cache means the two-minute headless pass has nothing left to name. A later Setup
@@ -7995,7 +8582,18 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             bootstrap_http: None,
         };
         let report = orch.run(&request(&root.0), &opts, &CancelToken::new());
-        assert_eq!(report.error.unwrap().reason, SetupFailure::ConsentRequired);
+        let error = report.error.expect("consent refusal");
+        assert_eq!(error.reason, SetupFailure::ConsentRequired);
+        assert!(
+            error.detail.contains("explicitly chosen install root"),
+            "{}",
+            error.detail
+        );
+        assert!(
+            error.detail.contains("XC2_INSTALL_ROOT"),
+            "{}",
+            error.detail
+        );
         assert!(runner.calls().is_empty());
     }
 
@@ -8055,6 +8653,32 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
                 },
             ]
         );
+    }
+
+    #[test]
+    fn native_windows_link_progress_records_checkpoints_and_labels() {
+        let mut tracker = ProgressTracker::default();
+        for line in [
+            "@progress link 1 7 compiling main/module_main.cpp (1/7)",
+            "@progress link 2 7 reusing sdk/module_sdk.cpp (2/7)",
+            "@progress link 7 7 compiling rtld/module_rtld.cpp (7/7)",
+        ] {
+            tracker.ingest(line);
+        }
+        let (last, checkpoints) = tracker.for_step("link");
+        assert_eq!(last, Some(StepProgress { done: 7, total: 7 }));
+        assert_eq!(
+            checkpoints,
+            vec![
+                StepProgress { done: 1, total: 7 },
+                StepProgress { done: 7, total: 7 },
+            ]
+        );
+        assert_eq!(
+            progress_message("@progress link 1 7 compiling main/module_main.cpp (1/7)").as_deref(),
+            Some("compiling main/module_main.cpp (1/7)")
+        );
+        assert_eq!(progress_message("@progress link 1 7"), None);
     }
 
     #[test]
@@ -9249,6 +9873,21 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
         let root = TempDir::new(tag);
         let exe = root.0.join(game.profile().executable);
         fs::write(&exe, b"\x7fELFfixture").unwrap();
+        fs::create_dir_all(root.0.join("romfs")).unwrap();
+        if let Some(archive) = game.profile().romfs_archive {
+            fs::write(root.0.join("romfs").join(archive), b"archive").unwrap();
+        }
+        if game == crate::game::GameKind::Xc3 {
+            let layout =
+                crate::setup::archive_shaders::ArchiveShaderLayout::resolve_for(game, &root.0)
+                    .unwrap();
+            let sources = crate::setup::shader_census::sources_for_base_archive(&layout.archive);
+            crate::setup::shader_census::ensure_census_sources(
+                &sources,
+                &layout.work.join("census"),
+            )
+            .unwrap();
+        }
         fs::create_dir_all(root.0.join("shader_cache/spirv")).unwrap();
         fs::write(root.0.join("shader_cache/spirv/abc.spv"), b"spv").unwrap();
         fs::write(
@@ -9521,6 +10160,85 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             None,
             None,
         ));
+    }
+
+    #[test]
+    fn linux_xb1_shader_step_accepts_a_complete_cache_without_a_romfs_archive() {
+        let root = TempDir::new("xb1-linux-shader-cache");
+        let install = &root.0;
+        let exe = install.join(crate::setup::xb1::XB1_EXECUTABLE);
+        let exe_bytes = b"\x7fELFfixture-xb1";
+        fs::write(&exe, exe_bytes).unwrap();
+        fs::create_dir_all(install.join("build/native")).unwrap();
+        fs::write(
+            install.join(crate::setup::xb1::XB1_NATIVE_MANIFEST_REL),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "link": "a".repeat(64),
+                "artifact": {
+                    "size": exe_bytes.len(),
+                    "sha256": crate::platform::toolchain::sha256_bytes(exe_bytes)
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let cache = install.join("shader_cache/spirv");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("abc.spv"), b"spv").unwrap();
+        fs::write(cache.join("results.tsv"), b"hash\tresources\nabc\t\n").unwrap();
+        fs::write(install.join("build/prefilled"), b"complete\n").unwrap();
+        let shader_dir = install.join("app/tools/shader-cache");
+        fs::create_dir_all(&shader_dir).unwrap();
+        for script in [
+            crate::setup::archive_shaders::BUILD_CACHE_SCRIPT,
+            crate::setup::archive_shaders::EXTRACT_EMBEDDED_SCRIPT,
+            crate::setup::archive_shaders::ARD_INDEX_SCRIPT,
+        ] {
+            fs::write(shader_dir.join(script), b"# fixture\n").unwrap();
+        }
+        let harness = install.join("spirv_harness");
+        fs::write(&harness, b"\x7fELFharness").unwrap();
+        fs::create_dir_all(install.join("work/native/logs")).unwrap();
+        fs::create_dir_all(install.join("work/native/missing")).unwrap();
+        fs::create_dir_all(install.join("romfs")).unwrap();
+        assert!(!install.join("romfs/bf2.ard").exists());
+
+        let runner = FakeRunner::new(|_command| {
+            Err(
+                "the complete-cache XB1 path must not launch a discovery or translation process"
+                    .into(),
+            )
+        });
+        let orchestrator = SetupOrchestrator {
+            runner: &runner,
+            native: NativeLinuxSetup::with_zig(install.join("zig")),
+            translation: None,
+            observer: None,
+            bootstrap_http: None,
+        };
+        let mut opts = options(false);
+        opts.shader_harness = Some(harness);
+        let mut log = Vec::new();
+        let mut tracker = ProgressTracker::default();
+        let detail = orchestrator
+            .run_native_xb1_shaders(
+                &request(install),
+                &opts,
+                &CancelToken::new(),
+                &mut log,
+                &mut tracker,
+            )
+            .unwrap();
+        assert_eq!(detail, "XB1 native shaders complete (1 cached shader(s))");
+        let text = String::from_utf8(log).unwrap();
+        assert!(!text.contains("no RomFS archive"), "{text}");
+        assert!(
+            text.contains("XB1 native shaders complete")
+                || text.contains("pipeline: no recorded pipeline keys"),
+            "{text}"
+        );
+        assert!(runner.calls().is_empty());
     }
 
     /// A stale signature must be reported as a stale preparation, not as a missing artifact; a
@@ -10077,5 +10795,356 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n";
             !install.join("build/prefilled").is_file(),
             "a failed prefill must not leave a resume marker behind"
         );
+    }
+
+    fn orchestrator_pe(subsystem: u16, dll: bool) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 0x200];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        bytes[coff..coff + 2].copy_from_slice(&0x8664_u16.to_le_bytes());
+        bytes[coff + 2..coff + 4].copy_from_slice(&1_u16.to_le_bytes());
+        bytes[coff + 16..coff + 18].copy_from_slice(&240_u16.to_le_bytes());
+        let characteristics: u16 = if dll { 0x2000 | 0x0022 } else { 0x0022 };
+        bytes[coff + 18..coff + 20].copy_from_slice(&characteristics.to_le_bytes());
+        let optional = coff + 20;
+        bytes[optional..optional + 2].copy_from_slice(&0x20b_u16.to_le_bytes());
+        bytes[optional + 68..optional + 70].copy_from_slice(&subsystem.to_le_bytes());
+        bytes[optional + 70..optional + 72].copy_from_slice(&0x8140_u16.to_le_bytes());
+        bytes[optional + 108..optional + 112].copy_from_slice(&16_u32.to_le_bytes());
+        let section = optional + 240;
+        bytes[section + 8..section + 12].copy_from_slice(&0x100_u32.to_le_bytes());
+        bytes[section + 12..section + 16].copy_from_slice(&0x1000_u32.to_le_bytes());
+        bytes[section + 16..section + 20].copy_from_slice(&0x100_u32.to_le_bytes());
+        bytes[section + 20..section + 24].copy_from_slice(&0x200_u32.to_le_bytes());
+        bytes
+    }
+
+    /// A complete, verified native Windows Xenoblade 2 link fixture that the link reuse gate accepts.
+    fn windows_link_fixture(install: &Path) {
+        let app = install.join("app");
+        let sites = app.join("xc2/sites");
+        fs::create_dir_all(&sites).unwrap();
+        fs::write(sites.join("sites-main.txt"), b"main-sites\n").unwrap();
+        let nxrecomp = app.join("tools/python/Lib/site-packages/nxrecomp");
+        fs::create_dir_all(&nxrecomp).unwrap();
+        fs::write(nxrecomp.join("__init__.py"), b"# nxrecomp\n").unwrap();
+        let profile = crate::game::GameKind::Xc2.profile();
+        let exefs = install.join("exefs");
+        fs::create_dir_all(&exefs).unwrap();
+        for module in profile.modules {
+            fs::write(exefs.join(module), format!("module-{module}")).unwrap();
+            let dir = install.join("build/lift").join(module);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("module_{module}.cpp")), b"// lifted\n").unwrap();
+        }
+        fs::create_dir_all(install.join("romfs")).unwrap();
+        fs::write(install.join("romfs/bf2.ard"), b"archive").unwrap();
+        let lift = crate::setup::native_artifacts::lift_inputs_hash(&app, &exefs, &sites);
+        fs::write(
+            install.join("build/install-manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "lift": lift,
+                "link": "3".repeat(64),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let exe = orchestrator_pe(3, false);
+        let dll = orchestrator_pe(2, true);
+        fs::write(install.join("xc2_boot.exe"), &exe).unwrap();
+        fs::write(install.join("xc2_rt.dll"), &dll).unwrap();
+        fs::create_dir_all(install.join("runtime")).unwrap();
+        fs::write(install.join("runtime/xc2_rt.lib"), b"import-library").unwrap();
+        fs::write(install.join("runtime/xc2_rt.map"), b"sanitized map").unwrap();
+        let mut modules = serde_json::Map::new();
+        for module in profile.modules {
+            modules.insert(
+                (*module).to_string(),
+                serde_json::Value::String(lift.modules.get(*module).cloned().unwrap_or_default()),
+            );
+        }
+        let manifest = serde_json::json!({
+            "version": 1,
+            "target": "native-windows",
+            "game": "xb2",
+            "lift": {"tool": lift.tool.clone(), "modules": modules},
+            "link": "3".repeat(64),
+            "abi": {
+                "source": "nxrecomp_headers",
+                "version": 3,
+                "kAbiVersion": 3,
+                "headers": {"nxrt/abi.h": "4".repeat(64)},
+                "count": 1,
+                "sha256": "7".repeat(64),
+            },
+            "cpu": "x86_64+cx16",
+            "stub": "8".repeat(64),
+            "closure": "9".repeat(64),
+            "runtime": {
+                "dll": {
+                    "path": "xc2_rt.dll",
+                    "size": dll.len() as u64,
+                    "sha256": crate::platform::toolchain::sha256_bytes(&dll),
+                    "machine": "0x8664",
+                    "format": "PE32+",
+                    "exports_sha256": "a".repeat(64),
+                    "build_stamp": null,
+                },
+                "import_lib": {"path": "runtime/xc2_rt.lib", "sha256": crate::platform::toolchain::sha256_bytes(b"import-library")},
+                "map": {"path": "runtime/xc2_rt.map", "sha256": crate::platform::toolchain::sha256_bytes(b"sanitized map"), "sanitized": true},
+                "abi_version": 3,
+                "runtime_dlls": ["xc2_rt.dll"],
+                "exports": ["xc2_rt_set_modules", "xc2_rt_main", "xc2_rt_build_stamp"],
+            },
+            "artifact": {
+                "path": "xc2_boot.exe",
+                "format": "PE32+",
+                "machine": "0x8664",
+                "subsystem": "console",
+                "high_entropy_va": false,
+                "size": exe.len() as u64,
+                "sha256": crate::platform::toolchain::sha256_bytes(&exe),
+            },
+        });
+        fs::create_dir_all(install.join("build/native-windows")).unwrap();
+        fs::write(
+            install.join("build/native-windows/install-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn native_windows_link_finalize_runs_only_for_a_successful_link() {
+        let root = TempDir::new("win-finish-link");
+        fs::create_dir_all(root.0.join("build")).unwrap();
+        fs::write(
+            root.0.join("build/m3_pending.json"),
+            r#"{"modules":{"main":"fingerprint"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.0.join("nxrt.ini"),
+            "[mods]\norder = Patch\npending_rebuild = Patch\n",
+        )
+        .unwrap();
+        let mut log = Vec::new();
+        let detail =
+            finish_native_windows_step("link", &root.0, Ok("linked".into()), &mut log).unwrap();
+        assert!(detail.contains("promoted=true"), "{detail}");
+        assert!(detail.contains("pending_rebuild cleared=true"), "{detail}");
+        assert!(root.0.join("build/m3_applied.json").is_file());
+        assert!(!root.0.join("build/m3_pending.json").exists());
+        let ini = fs::read_to_string(root.0.join("nxrt.ini")).unwrap();
+        assert!(!ini.contains("pending_rebuild = Patch"), "{ini}");
+        let log = String::from_utf8(log).unwrap();
+        assert!(log.contains("m3_applied promoted=true"), "{log}");
+
+        // A failed or cancelled link never promotes or clears the pending rebuild state.
+        let failed = TempDir::new("win-finish-failed");
+        fs::create_dir_all(failed.0.join("build")).unwrap();
+        fs::write(
+            failed.0.join("build/m3_pending.json"),
+            r#"{"modules":{"main":"fingerprint"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            failed.0.join("nxrt.ini"),
+            "[mods]\norder = Patch\npending_rebuild = Patch\n",
+        )
+        .unwrap();
+        let error = finish_native_windows_step(
+            "link",
+            &failed.0,
+            Err(SetupError {
+                step: "link",
+                reason: SetupFailure::Interrupted,
+                detail: "cancelled".into(),
+                log_path: setup_log_path(&failed.0),
+            }),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason, SetupFailure::Interrupted);
+        assert!(!failed.0.join("build/m3_applied.json").exists());
+        assert!(failed.0.join("build/m3_pending.json").is_file());
+        let ini = fs::read_to_string(failed.0.join("nxrt.ini")).unwrap();
+        assert!(ini.contains("pending_rebuild = Patch"), "{ini}");
+
+        // A malformed pending document fails the link step clearly instead of reporting success.
+        let malformed = TempDir::new("win-finish-malformed");
+        fs::create_dir_all(malformed.0.join("build")).unwrap();
+        fs::write(malformed.0.join("build/m3_pending.json"), "{not json").unwrap();
+        fs::write(
+            malformed.0.join("nxrt.ini"),
+            "[mods]\norder = Patch\npending_rebuild = Patch\n",
+        )
+        .unwrap();
+        let error =
+            finish_native_windows_step("link", &malformed.0, Ok("linked".into()), &mut Vec::new())
+                .unwrap_err();
+        assert_eq!(error.step, "link");
+        assert_eq!(error.reason, SetupFailure::Io);
+        assert!(
+            error.detail.contains("could not be finalized"),
+            "{}",
+            error.detail
+        );
+        assert!(!malformed.0.join("build/m3_applied.json").exists());
+        let ini = fs::read_to_string(malformed.0.join("nxrt.ini")).unwrap();
+        assert!(ini.contains("pending_rebuild = Patch"), "{ini}");
+
+        // A non-link step does not finalize the deferred M3 state.
+        let other = TempDir::new("win-finish-other");
+        fs::create_dir_all(other.0.join("build")).unwrap();
+        fs::write(
+            other.0.join("build/m3_pending.json"),
+            r#"{"modules":{"main":"fingerprint"}}"#,
+        )
+        .unwrap();
+        let detail =
+            finish_native_windows_step("shaders", &other.0, Ok("shaders".into()), &mut Vec::new())
+                .unwrap();
+        assert_eq!(detail, "shaders");
+        assert!(!other.0.join("build/m3_applied.json").exists());
+        assert!(other.0.join("build/m3_pending.json").is_file());
+    }
+
+    #[test]
+    fn native_windows_link_failures_keep_process_and_manifest_reasons_distinct() {
+        for detail in [
+            "compiling main/c_0051.cpp failed: zig.exe exited with status 1; clang frontend command failed due to signal",
+            "the boot executable did not link (status 1); undefined symbol: call_indirect",
+            "could not run the Zig link: permission denied",
+            "compiler succeeded without a usable object for main/c_0051.cpp",
+            "compiled object for main/c_0051.cpp is unusable: truncated",
+            "could not write object marker main/c_0051.o.identity.json",
+        ] {
+            let error = native_windows_step_error(
+                "link",
+                Path::new("/g"),
+                SetupFailure::ManifestMismatch,
+                false,
+                detail.into(),
+            );
+            assert_eq!(error.reason, SetupFailure::ProcessFailed, "{detail}");
+        }
+        for detail in [
+            "the recorded lift does not match the current ExeFS, sites or lifter inputs",
+            "build/install-manifest.json has no lift entry; run the lift step first",
+            "the published native Windows generation did not verify; the previous generation was restored",
+            "the runtime DLL missing.dll sha256 abc does not match the manifest def",
+            "the runtime import library exposes 16 exported symbol(s) and is missing call_indirect",
+        ] {
+            let error = native_windows_step_error(
+                "link",
+                Path::new("/g"),
+                SetupFailure::ProcessFailed,
+                false,
+                detail.into(),
+            );
+            assert_eq!(error.reason, SetupFailure::ManifestMismatch, "{detail}");
+        }
+        let canceled = native_windows_step_error(
+            "link",
+            Path::new("/g"),
+            SetupFailure::ManifestMismatch,
+            true,
+            "compiling main/c_0051.cpp failed".into(),
+        );
+        assert_eq!(canceled.reason, SetupFailure::Interrupted);
+        let interrupted_detail = native_windows_step_error(
+            "link",
+            Path::new("/g"),
+            SetupFailure::ManifestMismatch,
+            false,
+            "interrupted while compiling the lifted code".into(),
+        );
+        assert_eq!(interrupted_detail.reason, SetupFailure::Interrupted);
+    }
+
+    #[test]
+    fn native_windows_resume_gate_rejects_a_changed_lift_and_reconciles_when_reused() {
+        let root = TempDir::new("win-resume-link");
+        windows_link_fixture(&root.0);
+        let setup_request = request(&root.0);
+        let completed = || {
+            resume_completed_steps(
+                &setup_request,
+                SetupMode::Package,
+                false,
+                crate::runtime::BuildTarget::WindowsNative,
+                crate::game::GameKind::Xc2,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        assert!(
+            completed().contains("link"),
+            "a verified current Windows link is reusable: {:?}",
+            completed()
+        );
+
+        // A changed ExeFS makes the current lift stale; the linked exe is not reused.
+        fs::write(root.0.join("exefs/main"), b"changed-main").unwrap();
+        assert!(
+            !completed().contains("link"),
+            "a linked exe from an older lift must not be reused"
+        );
+        fs::write(root.0.join("exefs/main"), b"module-main").unwrap();
+        assert!(completed().contains("link"));
+
+        // A changed shared lift record also rejects the native link.
+        let shared_path = root.0.join("build/install-manifest.json");
+        let original = fs::read(&shared_path).unwrap();
+        let mut shared: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        shared["lift"]["modules"]["main"] = serde_json::Value::String("f".repeat(64));
+        fs::write(&shared_path, serde_json::to_vec(&shared).unwrap()).unwrap();
+        assert!(
+            !completed().contains("link"),
+            "a stale shared lift must not reuse the native link"
+        );
+        fs::write(&shared_path, &original).unwrap();
+        assert!(completed().contains("link"));
+
+        // The Windows link gate proves the current lift, so a reused link reconciles a stale
+        // applied M3 document with the patched state it was linked from.
+        let patched = root.0.join("build/exefs-patched");
+        fs::create_dir_all(&patched).unwrap();
+        for module in crate::game::GameKind::Xc2.profile().modules {
+            fs::write(patched.join(module), format!("patched-{module}")).unwrap();
+        }
+        fs::write(
+            patched.join("m3_state.json"),
+            r#"{"active":true,"modules":{"main":"new"},"applied":[],"unmatched":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.0.join("build/m3_applied.json"),
+            r#"{"modules":{"main":"old"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.0.join("nxrt.ini"),
+            "[mods]\norder = UNBURGER\npending_rebuild = UNBURGER\n",
+        )
+        .unwrap();
+        let report = finalize_reused_link(
+            &root.0,
+            crate::game::GameKind::Xc2,
+            crate::runtime::BuildTarget::WindowsNative,
+        )
+        .unwrap();
+        assert!(report.promoted, "{report:?}");
+        assert!(report.pending_cleared, "{report:?}");
+        let applied = fs::read_to_string(root.0.join("build/m3_applied.json")).unwrap();
+        assert!(applied.contains("\"main\":\"new\""), "{applied}");
+        let ini = fs::read_to_string(root.0.join("nxrt.ini")).unwrap();
+        assert!(!ini.contains("pending_rebuild = UNBURGER"), "{ini}");
     }
 }

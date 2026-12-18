@@ -3,6 +3,7 @@
 // session, loaded and built ahead by the second, and covers exactly its recorded program; shared stages, missing translations
 // and swapped stage slots do not cover or build. Compute records, key-file tail repair, the key-file part prebuild and the
 // bounded cold queue are checked on the same fixture.
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@
 
 #include "nvn_app.h"
 #include "nvn_gpu.h"
+#include "nvn_gpu_internal.h"
 #include "nvn_keyfile.h"
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
@@ -68,6 +70,14 @@ struct PrewarmConfig {
         nxrt::config_set("nvn", "pipeline_cache", cache.c_str());
         nxrt::config_set("nvn", "prewarm", "1");
     }
+};
+
+struct SaveConfig {
+    std::string prev;
+    explicit SaveConfig(const char* v) : prev(nxrt::config_get_str("nvn", "pipeline_cache_save", "auto")) {
+        nxrt::config_set("nvn", "pipeline_cache_save", v);
+    }
+    ~SaveConfig() { nxrt::config_set("nvn", "pipeline_cache_save", prev.c_str()); }
 };
 
 void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) { std::memcpy(v.data() + off, &x, 4); }
@@ -239,6 +249,81 @@ bool wait_for_prebuild(int64_t jobs_before, std::chrono::milliseconds limit = 60
         if (std::chrono::steady_clock::now() - t0 > limit) return false;
         std::this_thread::sleep_for(10ms);
     }
+}
+
+bool wait_for_flag(const std::atomic<bool>& flag, std::chrono::milliseconds limit) {
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (!flag.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(1ms);
+    return flag.load(std::memory_order_acquire);
+}
+
+VkResult create_compute_with_cache(const be::ShaderInfo* cs, VkPipelineCache cache, VkPipeline* out) {
+    const be::ShaderInfo* st6[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, cs};
+    const gpu::ProgLayout* pl = gpu::prog_layout(st6);
+    if (!pl || pl->layout == VK_NULL_HANDLE) return VK_ERROR_INITIALIZATION_FAILED;
+    const VkShaderModule mod = gpu::shader_module(cs);
+    if (!mod) return VK_ERROR_INITIALIZATION_FAILED;
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, gpu::ubo_robustness()};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, gpu::ubo_robustness()};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = mod;
+    ci.stage.pName = "main";
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{};
+    gpu::configure_guest_subgroup(ci.stage, subgroup_size);
+    ci.layout = pl->layout;
+    *out = VK_NULL_HANDLE;
+    return gpu::create_compute_pipeline_tracked(gpu::vkdev(), cache, &ci, out);
+}
+
+// A minimal graphics pipeline for the lock tests. It uses the same create wrapper and layout as a real key, with
+// rendering and dynamic state that need no attachments or descriptor sets bound.
+VkResult create_graphics_with_cache(const gpu::GraphicsKey& key, const gpu::ProgLayout& layout, VkPipelineCache cache, VkPipeline* out) {
+    gpu::StageModules sm;
+    if (!gpu::resolve_stage_modules(key, &sm)) return VK_ERROR_INITIALIZATION_FAILED;
+    VkPipelineShaderStageCreateInfo stages[2] = {};
+    uint32_t ns = 0;
+    const VkShaderStageFlagBits bits[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+    for (int i = 0; i < 2; ++i) {
+        if (!sm.m[i]) continue;
+        stages[ns] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, gpu::ubo_robustness()};
+        stages[ns].stage = bits[i];
+        stages[ns].module = sm.m[i];
+        stages[ns].pName = "main";
+        ++ns;
+    }
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.lineWidth = 1.0f;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba = {};
+    cba.colorWriteMask = 0xf;
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo ri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachmentFormats = &fmt;
+    VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
+    gi.stageCount = ns;
+    gi.pStages = stages;
+    gi.pVertexInputState = &vi;
+    gi.pInputAssemblyState = &ia;
+    gi.pViewportState = &vp;
+    gi.pRasterizationState = &rs;
+    gi.pMultisampleState = &ms;
+    gi.pColorBlendState = &cb;
+    gi.pDynamicState = gpu::pipeline_dynamic_state();
+    gi.layout = layout.layout;
+    *out = VK_NULL_HANDLE;
+    return gpu::create_graphics_pipeline_tracked(gpu::vkdev(), cache, &gi, out);
 }
 
 }  // namespace
@@ -631,4 +716,182 @@ NXTEST(synthetic_prewarm_threads_are_clamped) {
     CHECK(d.built >= 1ull);
     CHECK_EQ(d.failed, 0ull);
     app.shutdown();
+}
+
+// Pipeline creations with the runtime library cache do not wait on the persisted cache lock, even while a save or
+// shutdown holds that lock exclusively.
+NXTEST(library_cache_creation_does_not_wait_on_persisted_cache_lock) {
+    Synth& s = synth();
+    if (!s.ok) { nxtest::skip("synthetic shader cache could not be opened"); return; }
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    const be::ShaderInfo* vs = stub(s.vs);
+    const be::ShaderInfo* fs = stub(s.fs1);
+    const be::ShaderInfo* cs = stub(s.cs);
+    REQUIRE(vs != nullptr && fs != nullptr && cs != nullptr);
+    const be::ShaderInfo* st6[6] = {vs, fs, nullptr, nullptr, nullptr, nullptr};
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    App app;
+    REQUIRE(app.init(o));
+    const gpu::ProgLayout* pl = gpu::prog_layout(st6);
+    REQUIRE(pl != nullptr && pl->layout != VK_NULL_HANDLE);
+    const gpu::GraphicsKey key = make_key(vs, fs);
+    VkPipelineCache persisted = gpu::pipeline_cache_handle();
+    VkPipelineCache library = gpu::pipeline_library_cache_handle();
+    REQUIRE(persisted != VK_NULL_HANDLE);
+    REQUIRE(library != VK_NULL_HANDLE);
+    CHECK(persisted != library);
+
+    std::atomic<bool> done{false};
+    VkResult gfx_res = VK_ERROR_UNKNOWN, compute_res = VK_ERROR_UNKNOWN;
+    VkPipeline gfx = VK_NULL_HANDLE, compute = VK_NULL_HANDLE;
+    std::thread worker;
+    {
+        gpu::PipelineCacheTestLock hold(gpu::PipelineCacheTestLock::Cache::Persisted, true);
+        CHECK(hold.held());
+        worker = std::thread([&] {
+            gfx_res = create_graphics_with_cache(key, *pl, library, &gfx);
+            compute_res = create_compute_with_cache(cs, library, &compute);
+            done.store(true, std::memory_order_release);
+        });
+        const bool completed = wait_for_flag(done, 3000ms);
+        std::printf("    library cache creations under a held persisted lock: %s\n", completed ? "completed" : "blocked");
+        CHECK(completed);
+    }
+    worker.join();
+    CHECK(gfx_res == VK_SUCCESS);
+    CHECK(compute_res == VK_SUCCESS);
+    CHECK(gfx != VK_NULL_HANDLE);
+    CHECK(compute != VK_NULL_HANDLE);
+    if (gfx) vkDestroyPipeline(gpu::vkdev(), gfx, nullptr);
+    if (compute) vkDestroyPipeline(gpu::vkdev(), compute, nullptr);
+    app.shutdown();
+}
+
+// The periodic cache save skips while pipeline creation holds the cache shared, keeps the dirty state for a later
+// attempt, and saves once the readers are gone. Explicit flush still saves with the blocking path.
+NXTEST(periodic_cache_save_skips_active_readers_and_retries) {
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    SaveConfig save_on("1");
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    App app;
+    REQUIRE(app.init(o));
+    CHECK(gpu::pipeline_cache_handle() != VK_NULL_HANDLE);
+    gpu::note_pipeline_created(5.0, "test-whole", true);
+    CHECK(gpu::pipeline_cache_dirty());
+    {
+        gpu::PipelineCacheTestLock reader(gpu::PipelineCacheTestLock::Cache::Persisted, false);
+        CHECK(reader.held());
+        CHECK(!gpu::pipeline_cache_save_periodic());
+        CHECK(gpu::pipeline_cache_dirty());
+        std::error_code ec;
+        CHECK(!fs::exists(cache, ec));
+    }
+    CHECK(gpu::pipeline_cache_save_periodic());
+    CHECK(!gpu::pipeline_cache_dirty());
+    std::error_code ec;
+    CHECK(fs::exists(cache, ec));
+    CHECK(fs::file_size(cache, ec) > 0);
+    gpu::note_pipeline_created(5.0, "test-whole-2", true);
+    CHECK(gpu::pipeline_cache_dirty());
+    gpu::pipeline_cache_flush();
+    CHECK(!gpu::pipeline_cache_dirty());
+    app.shutdown();
+}
+
+// A persisted-cache pipeline creation during an in-progress save does not wait for the save: it creates without a
+// cache and stays a valid pipeline.
+NXTEST(persisted_pipeline_creation_during_save_does_not_wait) {
+    Synth& s = synth();
+    if (!s.ok) { nxtest::skip("synthetic shader cache could not be opened"); return; }
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    const be::ShaderInfo* vs = stub(s.vs);
+    const be::ShaderInfo* fs = stub(s.fs1);
+    const be::ShaderInfo* cs = stub(s.cs);
+    REQUIRE(vs != nullptr && fs != nullptr && cs != nullptr);
+    const be::ShaderInfo* st6[6] = {vs, fs, nullptr, nullptr, nullptr, nullptr};
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    App app;
+    REQUIRE(app.init(o));
+    const gpu::ProgLayout* pl = gpu::prog_layout(st6);
+    REQUIRE(pl != nullptr && pl->layout != VK_NULL_HANDLE);
+    const gpu::GraphicsKey key = make_key(vs, fs);
+    VkPipelineCache persisted = gpu::pipeline_cache_handle();
+    REQUIRE(persisted != VK_NULL_HANDLE);
+    VkPipeline gfx = VK_NULL_HANDLE, compute = VK_NULL_HANDLE;
+    VkResult compute_res = VK_ERROR_UNKNOWN;
+    std::atomic<bool> done{false};
+    std::thread worker;
+    {
+        gpu::PipelineCacheTestLock hold(gpu::PipelineCacheTestLock::Cache::Persisted, true);
+        CHECK(hold.held());
+        worker = std::thread([&] {
+            gfx = gpu::build_graphics_pipeline(key, *pl);
+            compute_res = create_compute_with_cache(cs, persisted, &compute);
+            done.store(true, std::memory_order_release);
+        });
+        const bool completed = wait_for_flag(done, 3000ms);
+        std::printf("    persisted cache creations under an exclusive save lock: %s\n", completed ? "completed" : "blocked");
+        CHECK(completed);
+    }
+    worker.join();
+    CHECK(gfx != VK_NULL_HANDLE);
+    CHECK(compute_res == VK_SUCCESS);
+    CHECK(compute != VK_NULL_HANDLE);
+    if (gfx) vkDestroyPipeline(gpu::vkdev(), gfx, nullptr);
+    if (compute) vkDestroyPipeline(gpu::vkdev(), compute, nullptr);
+    app.shutdown();
+}
+
+// Shutdown flushes the cache and destroys both cache handles; a later session creates them again and saves normally.
+NXTEST(cache_shutdown_saves_and_destroys_caches_safely) {
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    SaveConfig save_on("1");
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    {
+        App app;
+        REQUIRE(app.init(o));
+        VkPipelineCache persisted = gpu::pipeline_cache_handle();
+        VkPipelineCache library = gpu::pipeline_library_cache_handle();
+        CHECK(persisted != VK_NULL_HANDLE);
+        CHECK(library != VK_NULL_HANDLE);
+        CHECK(persisted != library);
+        gpu::note_pipeline_created(5.0, "test-whole", true);
+        CHECK(gpu::pipeline_cache_dirty());
+        app.shutdown();
+    }
+    std::error_code ec;
+    CHECK(fs::exists(cache, ec));
+    CHECK(fs::file_size(cache, ec) > 0);
+    {
+        App app;
+        REQUIRE(app.init(o));
+        VkPipelineCache persisted = gpu::pipeline_cache_handle();
+        VkPipelineCache library = gpu::pipeline_library_cache_handle();
+        CHECK(persisted != VK_NULL_HANDLE);
+        CHECK(library != VK_NULL_HANDLE);
+        CHECK(persisted != library);
+        gpu::note_pipeline_created(5.0, "test-whole-next", true);
+        CHECK(gpu::pipeline_cache_dirty());
+        CHECK(gpu::pipeline_cache_save_periodic());
+        CHECK(!gpu::pipeline_cache_dirty());
+        app.shutdown();
+    }
+    CHECK(fs::exists(cache, ec));
+    CHECK(fs::file_size(cache, ec) > 0);
 }

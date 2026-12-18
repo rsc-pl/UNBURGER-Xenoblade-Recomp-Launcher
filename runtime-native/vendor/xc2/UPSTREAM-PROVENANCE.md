@@ -17,7 +17,9 @@ The project is **GPL-3.0-or-later**. Upstream code it uses:
 The PBR composite, its shader sources and the XC2 toon-ramp, wardrobe, draw-distance and
 game-state groups in `vendor/xc2/src` come from that release, as does the wrapped navigation
 overlay. They are redistributed under the same GPL-3.0-or-later terms and keep their original
-headers.
+headers. Some vendored XC2 sources also carry reviewed upstream v0.4.1 updates in the current
+native runtime, while the production bootstrap and package pin remains v0.4.0 at the commit
+recorded above.
 
 `fefw-recomp` is itself built on nxrecomp; its `recomp/THIRD_PARTY.md` records the finer sources (smo-recomp,
 SuperMarioWonderRecomp, ssbu-recomp and others). This project inherits those notices through the fork and
@@ -37,3 +39,19 @@ SuperMarioWonderRecomp, ssbu-recomp and others). This project inherits those not
 - `xc2/recomp/xc2ns2/config.py`, the module table and build ids the lifter reads. `third_party/nxrecomp/` is a
   local, git-ignored dependency, so the lift configuration lives in this repository and is read from here at build
   time; a fresh clone has to put nxrecomp into `third_party/nxrecomp` itself.
+
+## Lift site lists
+
+`runtime-native/targets/xc2ns2/native/sites/` holds the hook site lists for the current XC2
+target. `sites-sdk.txt` and `sites-rtld.txt` are the upstream v0.4.0 `xc2/sites/` files copied
+byte for byte. `sites-main.txt` carries the upstream v0.4.1 hook-table update (grass, LOD,
+cascaded shadow map and fade sites), with the upstream v0.4.1 weapon-transmog block excluded:
+
+| file | SHA-256 |
+|---|---|
+| `sites-main.txt` | `7888febbd8278345e155d447f4569b56fceb8d681eda565444dfecb6ecbd37f3` |
+| `sites-sdk.txt` | `7578ae22789f5f3c689b386cb85654895c805725007d42a7557053ca105b1609` |
+| `sites-rtld.txt` | `f1b623d12ddbe2aa6b4e3ce93a6a6859b7f02e332821acd356a641fdbccfa31b` |
+
+The lists carry hook addresses only, no game bytes, and follow the same layout as the other
+targets' `native/sites/` lists.

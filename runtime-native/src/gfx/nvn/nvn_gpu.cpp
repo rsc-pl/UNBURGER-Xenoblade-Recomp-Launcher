@@ -35,6 +35,7 @@
 #include "nxrt/diag.h"
 #include "nxrt/frame_limiter.h"
 #include "nxrt/ftrace.h"
+#include "nxrt/game.h"
 #include "nxrt/gauge.h"
 #include "nxrt/log.h"
 #include "nxrt/lowlat.h"
@@ -42,6 +43,7 @@
 #include "nvn_gpu_internal.h"
 #include "nvn_impl.h"
 #include "nvn_pipeline.h"
+#include "nvn_pool_policy.h"
 #include "nvn_present_pass.h"
 #include "extras/output_pass.h"
 
@@ -1431,12 +1433,16 @@ void present(Window* window, int index) {
         g_frame_work[n & 3].store(g->reserved.load(), std::memory_order_relaxed);
         g_frame_count.store(n + 1, std::memory_order_release);
     }
-    // auto (XC2 NS2's default, xc2_boot.cpp): lead by one frame only while [nvn] mirror_capture is on, which is what makes a guest that
-    // rewrites buffers for the next frame safe; without it 0, so the GPU never reads what the guest writes ahead (torn parts of the picture)
+    // auto (all four titles): lead by one frame only while [nvn] mirror_capture is on, which is what makes a guest that rewrites buffers
+    // for the next frame safe; without it 0, so the GPU never reads what the guest writes ahead (torn parts of the picture). A title
+    // that sets game::Info::present_ahead_auto_nvidia_only (Xenoblade 3) gets the lead only on NVIDIA.
     static const int ahead = [] {
         if (nxrt::config_get_str("nvn", "present_ahead", "") == "auto") {
-            const int a = mirror_capture_on() ? 1 : 0;
-            NXLOG_I(kTag, "present_ahead: %d (auto: mirror_capture is %s)", a, a ? "on" : "off");
+            const bool capture = mirror_capture_on();
+            const bool nvidia_only = nxrt::game::info().present_ahead_auto_nvidia_only;
+            const int a = present_ahead_auto(capture, device().properties().vendorID, nvidia_only);
+            NXLOG_I(kTag, "present_ahead: %d (auto: mirror_capture is %s; vendor 0x%04x, NVIDIA-only lead %s)", a,
+                    capture ? "on" : "off", device().properties().vendorID, nvidia_only ? "yes" : "no");
             return a;
         }
         return static_cast<int>(std::clamp<int64_t>(nxrt::config_get_int("nvn", "present_ahead", 1), 0, 3));

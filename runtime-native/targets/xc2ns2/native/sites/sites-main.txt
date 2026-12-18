@@ -1,0 +1,210 @@
+# xc2 hook sites for main (retail 3.0.1). Shipped with the repository.
+#
+# What this is: the list of addresses the lifter turns into nx_hook_entry / mid-function hooks, so that
+# xc2_boot.cpp's hook_add_entry calls have somewhere to fire. Without --sites the lifter emits no hook at all and
+# every hook_add_entry silently does nothing.
+#
+# Most of these are diagnostics: they log a function's arguments when the matching NXRT_* switch is set.
+# build.ps1 uses build\sites-main.txt when it exists and falls back to this file, so put your own additions
+# in build\sites-main.txt and leave this one alone.
+
+# manual-exposure lock: writes back->ovr = 1 and back->val for the current env ring slot; counted by xc2_boot.cpp
+# so the #113 back-flag preservation only runs while the game is still locking (issue #185)
+entryhook 710085f420
+entryhook 7100781798   # mtl::MemManager::allocate
+entryhook 710077ef28   # mtl::MemManager::initialize
+entryhook 710077f770   # mtl::MemManager::create(char const*)
+entryhook 710077ff84   # mtl::MemManager::create(HANDLE, size, ...)
+entryhook 710077fc6c   # mtl::MemManager::create(void*, size, ...)
+entryhook 710077fb44   # mtl::MemManager::Region::initialize
+entryhook 7100000658   # apps::FrameworkLauncher::update()
+entryhook 710000076c   # apps::FrameworkLauncher::getScn()
+entryhook 7100000790   # apps::FrameworkLauncher::isInitialized()
+entryhook 71000007b4   # apps::FrameworkLauncher::isInitializing()
+entryhook 71000009f8   # apps::FrameworkLauncher::mlthFnBuild
+entryhook 7100001254   # apps::FrameworkLauncher::mlthFnLoadResource
+entryhook 71000013a0   # apps::FrameworkLauncher::mlthFnAppletInitialize
+entryhook 7100001488   # apps::FrameworkLauncher::wkUpdate()
+entryhook 71000014d0   # apps::FrameworkLauncher::wkTail()
+entryhook 7100001558   # apps::FrameworkLauncher::cbRenderAfter
+entryhook 7100001620   # apps::FrameworkLauncher::drawTask()
+entryhook 7100001684   # apps::FrameworkLauncher::wkStandbyLogin()
+entryhook 7100001688   # apps::FrameworkLauncher::wkStandbyLogout()
+entryhook 7100001fc0   # apps::LauncherApp::wkUpdate()
+entryhook 7100001fc4   # apps::LauncherApp::wkRender()
+entryhook 710073fc4c   # ml::Scn::Scn(ml::ScnSetup const*)
+entryhook 7100740860   # ml::Scn::addRenderCB
+entryhook 71007409ac   # ml::Scn::createMdl
+entryhook 7100844120   # renderer: render-target ladder input (XC2_RENDER_SIZE_PROBE, see xc2_boot.cpp)
+entryhook 710142c50    # tl::TitleApplet::initialize(fw::Framework const&)
+entryhook 710142cf0    # tl::TitleApplet::update(fw::UpdateInfo const&)
+entryhook 710142d18    # tl::TitleApplet::postUpdate(fw::UpdateInfo const&)
+entryhook 7101427b8    # tl::TitleApp::execute()
+entryhook 7101420a0    # tl::TitleApp::now_loading(bool)
+entryhook 710142f44    # tl::TitleMain::create()
+entryhook 71014303c    # tl::TitleMain::initialize()
+entryhook 7101439f4    # tl::TitleMain::update(fw::UpdateInfo const&)
+entryhook 7101438a4    # tl::TitleMain::fnUpdate(tl::TitleMain*)
+entryhook 710143aa8    # tl::TitleMain::sleep(unsigned int)
+entryhook 710143620    # tl::TitleMain::destroy()
+entryhook 71007570d4   # ml::MicroThread::update(ml::MLTHG*)
+entryhook 710075731c   # ml::MicroThread::tail()
+entryhook 7100756ef4   # ml::MicroThread::sleep(unsigned int, bool)
+entryhook 710075749c   # ml::MicroThread::createThread(ml::MLTHG*, entry, arg)
+entryhook 7100756890   # ml::MicroThread::create()
+entryhook 7100756928   # ml::MicroThread::createGroup()
+entryhook 7100756908   # ml::MicroThread::createHandle(ml::MLTHG*, unsigned int)
+entryhook 7100756bdc   # ml::MicroThread::releaseThread(MLTH*)
+entryhook 7100756728   # ml::MicroThreadNx::switchThread(MTHREAD*, MTHREAD*)
+entryhook 7100756720   # ml::MicroThreadNx::switchThreadMain(MTHREAD*)
+entryhook 71007564cc   # ml::MicroThreadNx::setupThread(MTHREAD*, entry)
+entryhook 7100756614   # ml::MicroThreadNx::destroyThread(MTHREAD*)
+midhook 710075680c
+midhook 7100756824
+midhook 71007571fc
+entryhook 710073a8f4   # the vsync period virtual: returns 1/60 from 0x7100f65a44 (frame rate)
+entryhook 7100722a04   # ml::DevGraphNx::renderSyncSys (the frame clock of the census and the frame counters, HANDOVER 58/59)
+entryhook 71002a0000   # f_2a0000: id -> class, then f_2a14b0 -> f_2a870c (bitflag.h:133 index < Size)
+# patch 71002a8828 is NOT shipped: it rewrites one instruction word of the game.
+# See the note at the end of this file.
+midhook 71006fa790   # bl mtl::MemManager::create(MenuResource) - x1 is the size
+midhook 71007802e4   # ret of mtl::MemManager::create(HANDLE,size,...): x0 = the new region's handle (XC2_NS2_PROBE)
+entryhook 710036e594   # gf::GfQuestManager::reqistLinkQuest(QuestID)
+
+# Notes
+#  - Every line is an address the lifter turns into a hook; no game bytes are here.
+#  - ASCII only: the lifter reads this file with the locale encoding, and a non-ASCII byte breaks the lift.
+#  - Add your own with "entryhook <address>" (called on entry) or "midhook <address>" (called mid-function).
+#    Use tools\analysis\symat.py to name an address, and xc2_boot.cpp's hook_add_entry to act on it.
+
+# Native resolution hooks (3.0.1)
+entryhook 710084d230   # rtmgr::isDlssEnabled (also tail-called by 0x71007d2180)
+entryhook 710085f090   # dlss_obj::updateDynamicResScale
+entryhook 710085f3c0   # dlss_obj::applyScale(obj, w*, h*)
+entryhook 7100844120   # rtmgr::rebuildRenderTargets
+inline 71007cfc2c      # scale_x/y *= s0 (0.5f when DLSS on)
+entryhook 71008d9ce0   # display resolution class (2 -> 1440p mode 5, 1 -> 4K mode 1)
+entryhook 71007b8b30   # dynres::update (lock dynamic resolution stepping when native_res=2)
+entryhook 71008eab90   # nvn_dlss::getPresetInputSize (return native_w x native_h when native_res=2)
+entryhook 710083f660   # dlss_obj::getHaltonJitter (zero sub-pixel jitter when upscaler is bilinear)
+
+# QTE ring render-frame interpolation (3.0.1)
+entryhook 7100781ee0   # POL_ring_v2::setRadius (track shrinking QTE ring radius and velocity)
+inline 710077af20      # POL_ring_v2::upload after f_90e520 (snapshot 30 Hz base vertices and bind gpu_mesh)
+entryhook 7100920630   # UI polygon VB submit (write 1-tick interpolated vertices each render frame)
+
+# Frame sync / renderSyncSys (3.0.1)
+entryhook 7100b8eaa0   # ml::DevGraphNx::renderSyncSys (3.0.1; dev xc2ns2 was 7100722a04)
+
+# Ultrawide 3D camera Hor+ aspect ratio (3.0.1)
+entryhook 7100bbb0c0   # ml::ScnObjCam::updateViewMatrix (override 16:9 camera aspect at [info+0x200])
+
+# Wardrobe (3.0.1): the outfit pickers answer for the characters chosen in F1 > Gameplay
+entryhook 71003420d0   # Driver outfit model (equipped accessories)
+entryhook 7100341b50   # Blade outfit model (Poppi parts, Aux Cores, New Style option)
+midhook 7100028eb8     # f_7100028200 reload: null model-table guard so a wardrobe mod slot doesn't fault
+
+# High-resolution separable hexagonal DoF bokeh fix (3.0.1, #195)
+entryhook 7100859f80   # DoF hexagonal bokeh blur pass (enable 12-tap and scale DofPixel above 720p)
+entryhook 710085a830   # DoF composite pass (restore saved DoF params immediately after blur pass)
+
+# Open-world MPF grass seam streaming distance (3.0.1)
+entryhook 7100892790   # DrMdoCtlSeamMpf::checkRead (scale SEAM_MPFMAP_READ_CHECK unload distance at 0x7100e8ecd0)
+inline 710082a928      # DrMdoCtlSeamAll::reqReadMpf after w25=+40.0f/w26=-40.0f (scale MPF chunk stream-in distance)
+inline 7100832528      # DrMdoCtlMpfAutoMgr::init before alloc(0x2e5a20) (add 12 MB extra grass instance pool)
+inline 7100832578      # DrMdoCtlMpfAutoMgr::init after w10=0x2c0000 (redirect [mgr+232] to +0x2e5a20, size=12 MB)
+inline 7100801e18      # DrMdoCtlMpfAuto::updateGrid fine (mode 3) after the radius pick (grass blades: 50.0f hard-coded)
+inline 7100892408      # DrMdoCtlSeamMpf::init before alloc (add 0x8300 bytes for 256-slot subtile pool)
+inline 710089263c      # DrMdoCtlSeamMpf::init before epilogue ldp (repoint node+0x98/0xa8/0xb0/0xb8 to 256-slot pool)
+inline 7100893d1c      # DrMdoCtlSeamMpf::reqSubTiles after fadd s3,s0,s0 (scale +-60m subtile active box)
+inline 7100893f10      # DrMdoCtlSeamMpf::reqSubTiles before cmp w19,#0; ccmp w20,#9 (raise subtile cap 10 -> 255)
+entryhook 71007fedc0   # DrMdoCtlMpfAuto::invalidatePosCache (evict count==0 placeholder chunks on subtile load)
+inline 71008029f8      # DrMdoCtlMpfAuto::updateGrid multi-ring dense grass KEEP radius (scale hardcoded 30.0f in s12)
+inline 7100802aa4      # DrMdoCtlMpfAuto::updateGrid multi-ring span base (set s0 = -s12 before fadd s9, s14, s0)
+inline 7100803014      # DrMdoCtlMpfAuto::updateGrid multi-ring dense grass GENERATE radius (set s0 = inner_r after fmov s0, #30.0)
+inline 710082e6fc      # ScnObjMap foliage/clutter fade distance (before fadd s2, s0, s0 -> scale s0 by m)
+
+# Cascaded Shadow Map (CSM) upgrade hooks (3.0.1)
+inline 7100846078      # DrPixlShadowCacheMan::update C0 resolution before cmp w9,w8
+inline 710084609c      # DrPixlShadowCacheMan::update C0 split dist after ldr s0,[x22,#908]
+inline 710084610c      # DrPixlShadowCacheMan::update C0 depth bias before str w8,[x20,#8]
+inline 7100846158      # DrPixlShadowCacheMan::update C1 resolution before cmp w9,w8
+inline 7100846180      # DrPixlShadowCacheMan::update C1 split dist after ldr s0,[x22,#912]
+inline 71008461f8      # DrPixlShadowCacheMan::update C1 depth bias before str w8,[x24,#8]
+inline 7100846244      # DrPixlShadowCacheMan::update C2 resolution before cmp w9,w8
+inline 710084626c      # DrPixlShadowCacheMan::update C2 split dist after ldr s0,[x22,#916]
+inline 71008462cc      # DrPixlShadowCacheMan::update C2 depth bias before str w8,[x20,#8]
+inline 71008422b8      # SunShadowMask pass before gDistAlpha[0..3] upload (sync entry 0 with DIRSHW_FARMAX)
+inline 7100861448      # DrPixlShadowObjDir::update after fmov s3,#100.0f (live RT resize + DIRSHW_FARMAX + bias)
+inline 71008463a8      # DrPixlShadowCacheMan::update before deg2rad load (override baked env[892] shadow pitch with true sun elevation)
+inline 71008429bc      # SunShadowMask pass after ldr s0,[x28,#940] (scale shadowCloudSize)
+inline 7100842a64      # SunShadowMask pass after ldr s1,[x28,#936] (scale shadowCloudStr)
+inline 7100842a80      # SunShadowMask pass after ldr s0,[x28,#948] (scale shadowCloudScrollSpeed)
+# Model / Prop / Map LOD distance enhancements (3.0.1, optional via [xc2] draw_distance)
+inline 7100817270   # SIMD octree node max_dist^2 cull (main pass, fcmp s1, s2 -> scale s2 by m^2)
+inline 7100819210   # SIMD octree node max_dist^2 cull (secondary pass, fcmp s1, s2 -> scale s2 by m^2)
+inline 710088e8d0   # ScnObjMap BVH node max_dist^2 cull (fcmp s1, s2 -> scale s2 by m^2 with 360m cap)
+inline 71008173c4   # SIMD per-prop LOD & far-fade distance (main pass, fmul s0, s8, s8 -> scale s8 by m)
+inline 71008193e4   # SIMD per-prop LOD distance (secondary pass, fmul s1, s1, s1 -> scale s1 by m)
+inline 710081d290   # SIMD per-prop LOD distance (pass 3, fmul s2, s2, s2 -> scale s2 by m)
+inline 710088ea68   # ScnObjMap main static mesh LOD dist (fmul s0, s8, s8 -> scale s8 by m)
+inline 710088f910   # ScnObjMap shadow cascade pass LOD dist (fmul s0, s0, s0 -> scale s0 by m)
+inline 7100890b38   # ScnObjMap pass 3 LOD dist (fmul s2, s2, s2 -> scale s2 by m)
+inline 7100812e14   # ScnObjModel cull & fade dist (fmul s0, s11, s11 -> scale s11 by m)
+inline 7100828ab4   # MSMD prop chunk stream radius (fadd s2, s1, s0 -> scale s0 by min(m, 2.5))
+
+# NPC, crowd, and field entity pop-in / despawn distance scaling (3.0.1, optional via [xc2] draw_distance)
+inline 710067ea20   # Named NPC spawn1 Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 710067ea48   # Named NPC spawn1 XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 710067eb50   # Named NPC spawn2 Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 710067eb78   # Named NPC spawn2 XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 710067ec80   # Named NPC despawn1 Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 710067eca8   # Named NPC despawn1 XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 710067edb0   # Named NPC despawn2 Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 710067edd8   # Named NPC despawn2 XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 7100687d28   # Crowd/Mob NPC spawn1 Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 7100687d3c   # Crowd/Mob NPC spawn1 XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 7100687e4c   # Crowd/Mob NPC spawn2 Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 7100687e60   # Crowd/Mob NPC spawn2 XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 7100687f58   # Crowd/Mob global max dist^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 710068188c   # Field Entity Pop2 spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006818a0   # Field Entity Pop2 spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 7100681e88   # Field Entity Pop2 despawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 7100681e9c   # Field Entity Pop2 despawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 710069e904   # Field Entity Pop4 spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 710069e918   # Field Entity Pop4 spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 710069eb64   # Field Entity Pop4 despawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 710069eb8c   # Field Entity Pop4 despawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006a7bf0   # Field Entity Pop5 spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006a7c04   # Field Entity Pop5 spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006a7cb4   # Field Entity Pop5 despawn1 Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006a7cc8   # Field Entity Pop5 despawn1 XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006a7e04   # Field Entity Pop5 despawn2 Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006a7e18   # Field Entity Pop5 despawn2 XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 710067012c   # GfObjPopA spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 7100670154   # GfObjPopA spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006762b4   # GfObjPopB1 spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006762c8   # GfObjPopB1 spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 7100676390   # GfObjPopB2 spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006763a4   # GfObjPopB2 spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006802c0   # GfObjPopC spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006802e8   # GfObjPopC spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 7100680420   # GfObjPopC despawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 7100680448   # GfObjPopC despawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006824e0   # GfObjPopD spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006824f4   # GfObjPopD spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006949fc   # GfObjPopE spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 7100694a24   # GfObjPopE spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 7100694d30   # GfObjPopE despawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 7100694d58   # GfObjPopE despawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 710069708c   # GfObjPopF spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006970b4   # GfObjPopF spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 7100697238   # GfObjPopF despawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 7100697260   # GfObjPopF despawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006a1454   # GfObjPopG spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006a1468   # GfObjPopG spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006a8d6c   # GfObjPopH spawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006a8d80   # GfObjPopH spawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+inline 71006a9088   # GfObjPopH despawn Y^2 (fcmp s3, s2 -> scale s3 by m^2)
+inline 71006a909c   # GfObjPopH despawn XZ^2 (fcmp s1, s0 -> scale s1 by m^2)
+

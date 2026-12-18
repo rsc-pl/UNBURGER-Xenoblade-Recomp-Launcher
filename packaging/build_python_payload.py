@@ -2,12 +2,12 @@
 """Assemble the deterministic managed Python payload for supported Linux hosts.
 
 Inputs are fixed by pins.json: the python-build-standalone CPython archive and the
-three pinned binary wheels are verified against their recorded SHA-256 before use.
-The pure-Python nxrecomp package and its games/ sibling are copied from the pinned
-upstream v0.4.0 payload, the maintained XB3 lifter corrections from
-`runtime-native/targets/xc3ns2/native/patches/` are applied through the pinned patch
-script, the maintained `games/xc3ns2/config.py` is installed, and the resulting tree is
-checked against the pinned digest.
+pinned binary wheels (capstone, lz4, zstandard, Pillow and NumPy) are verified against
+their recorded SHA-256 and size before use. The pure-Python nxrecomp package and its
+games/ sibling are copied from the pinned upstream v0.4.0 payload, the maintained XB3
+lifter corrections from `runtime-native/targets/xc3ns2/native/patches/` are applied
+through the pinned patch script, the maintained `games/xc3ns2/config.py` is installed,
+and the resulting tree is checked against the pinned digest.
 
 The output layout is:
 
@@ -15,19 +15,27 @@ The output layout is:
     manifest.json
     tools/python/bin/python3
     tools/python/lib/python3.13/...
-    tools/python/lib/python3.13/site-packages/{capstone,lz4,zstandard,nxrecomp,games}
+    tools/python/lib/python3.13/site-packages/{capstone,lz4,zstandard,pillow.libs,numpy,numpy.libs,PIL,nxrecomp,games}
     tools/python/LICENSE.txt
     licenses/BUNDLED_TOOLS.txt
     licenses/PYTHON-PSF.txt
     licenses/capstone-LICENSE.TXT
     licenses/lz4-LICENSE
     licenses/zstandard-LICENSE
+    licenses/pillow-LICENSE
+    licenses/numpy-LICENSE
     licenses/nxrecomp-GPL-3.0.txt
     licenses/NXRECOMP-PROVENANCE.txt
+    licenses/DEPENDENCY-PROVENANCE.txt
 
 The assembled tree contains no symlinks, no bytecode, no Python headers and no
 source archives. It is reproducible: a rebuild from the pinned inputs produces the
 same manifest and file hashes.
+
+Unused wheel content (NumPy tests, static link archives and wheel repair metadata) is
+excluded while installing wheels, and the NumPy docstring example paths in
+numpy/lib/_datasource.py are normalized byte for byte. The build fails if an excluded
+member remains in site-packages or if a pinned normalization no longer matches.
 """
 
 from __future__ import annotations
@@ -96,6 +104,30 @@ REMOVE_BIN = [
 ]
 
 REMOVE_DYNLOAD_PREFIXES = ("_curses", "_tkinter", "readline")
+
+# Wheel members that are not part of the runtime payload. NumPy ships its test
+# suite and static link archives; wheel repair metadata is not imported.
+EXCLUDED_WHEEL_FILES = frozenset({
+    "numpy/_core/lib/libnpymath.a",
+    "numpy/random/lib/libnpyrandom.a",
+})
+
+# Byte-exact source normalizations for pinned wheels. Each replacement count and the
+# final digest are checked so a changed wheel fails the build instead of shipping the
+# docstring example paths.
+NORMALIZE_DATASOURCE = (
+    (b"/home/guido.foobar.txt", b"/home/example/foobar.txt", 1),
+    # The pinned source has eight occurrences; all are documentation or comment
+    # example paths.
+    (b"/home/guido", b"/home/example", 8),
+    (b"/home/alex", b"/home/example", 2),
+)
+NORMALIZED_DATASOURCE_SHA256 = (
+    "cfb943043f7942387fa7a7388baf0d65c854828c638aed6d1ef208cdb428efc5"
+)
+EXPECTED_LICENSES_DIGEST = (
+    "3c389af8e3996aa1f0f281fce1c1ee00069fae09203e60504f90721f3eff21a4"
+)
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -202,6 +234,17 @@ def prune_python(python_root: pathlib.Path) -> None:
             path.rmdir()
 
 
+def is_excluded_wheel_member(name: str) -> bool:
+    parts = pathlib.PurePosixPath(name).parts
+    if not parts:
+        return False
+    if parts[0] == "numpy" and "tests" in parts[1:]:
+        return True
+    if "/".join(parts) in EXCLUDED_WHEEL_FILES:
+        return True
+    return parts[-1] == "DELVEWHEEL"
+
+
 def install_wheel(wheel: pathlib.Path, site_packages: pathlib.Path) -> list[str]:
     names: list[str] = []
     with zipfile.ZipFile(wheel) as archive:
@@ -212,11 +255,68 @@ def install_wheel(wheel: pathlib.Path, site_packages: pathlib.Path) -> list[str]
                 raise SystemExit(f"unsafe wheel member {name!r} in {wheel.name}")
             if info.is_dir():
                 continue
+            if is_excluded_wheel_member(name):
+                continue
             target = site_packages.joinpath(*parts)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(archive.read(info))
             names.append(name)
     return names
+
+
+def normalize_file(
+    path: pathlib.Path,
+    replacements: tuple[tuple[bytes, bytes, int], ...],
+    expected_sha256: str,
+) -> None:
+    if not path.is_file():
+        raise SystemExit(f"required normalization target is missing: {path}")
+    data = path.read_bytes()
+    for old, new, count in replacements:
+        actual = data.count(old)
+        if actual != count:
+            raise SystemExit(
+                f"normalization pattern {old!r} occurs {actual} times in {path.name}, expected {count}"
+            )
+        data = data.replace(old, new)
+    actual_sha = sha256_bytes(data)
+    if actual_sha != expected_sha256:
+        raise SystemExit(
+            f"normalized {path.name} has SHA-256 {actual_sha}, expected {expected_sha256}"
+        )
+    path.write_bytes(data)
+
+
+def normalize_wheel_sources(tools_python: pathlib.Path) -> None:
+    normalize_file(
+        tools_python / "lib" / "python3.13" / "site-packages" / "numpy" / "lib" / "_datasource.py",
+        NORMALIZE_DATASOURCE,
+        NORMALIZED_DATASOURCE_SHA256,
+    )
+
+
+def assert_excluded_members_absent(site_packages: pathlib.Path) -> None:
+    offenders: list[str] = []
+    for path in sorted(site_packages.rglob("*"), key=lambda p: p.as_posix()):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(site_packages).as_posix()
+        if is_excluded_wheel_member(rel) or path.suffix.lower() in (".a", ".lib"):
+            offenders.append(rel)
+    if offenders:
+        raise SystemExit(
+            "excluded wheel members remain after installation: " + ", ".join(offenders[:10])
+        )
+
+
+def tree_digest(root: pathlib.Path) -> str:
+    rows = []
+    for path in sorted(root.rglob("*"), key=lambda p: p.as_posix()):
+        if path.is_file() and not path.is_symlink():
+            rows.append((path.relative_to(root).as_posix(), sha256_file(path)))
+    rows.sort(key=lambda row: row[0].encode())
+    text = "".join(f"{digest}  {rel}\n" for rel, digest in rows)
+    return sha256_bytes(text.encode())
 
 
 def extract_nxrecomp_from_package(package: pathlib.Path, dest: pathlib.Path) -> pathlib.Path:
@@ -294,7 +394,82 @@ def copy_nxrecomp_tree(source_packages: pathlib.Path, site_packages: pathlib.Pat
         raise SystemExit(f"nxrecomp source file count mismatch: {len(entries)}")
 
 
-def write_license_files(payload_root: pathlib.Path, python_root: pathlib.Path, pins: dict, upstream_root: pathlib.Path) -> None:
+def dependency_versions(pins: dict) -> dict[str, str]:
+    return {dep["name"]: dep["version"] for dep in pins["dependencies"]}
+
+
+def native_runtime_files(names: list[str]) -> list[str]:
+    native: list[str] = []
+    for name in names:
+        lower = name.lower()
+        if lower.endswith((".so", ".dll", ".pyd", ".dylib")) or ".so." in lower:
+            native.append(name)
+    native.sort(key=lambda item: item.encode())
+    return native
+
+
+def write_dependency_provenance(
+    licenses: pathlib.Path,
+    pins: dict,
+    installed: dict[str, list[str]],
+    platform_name: str,
+) -> None:
+    lines = [
+        "Bundled Python payload dependency provenance",
+        "============================================",
+        "",
+        f"Platform: {platform_name}",
+        f"Python: CPython {pins['python']['version']}",
+        "",
+    ]
+    for dep in pins["dependencies"]:
+        name = dep["name"]
+        declared = list(dep.get("bundled_native_libraries", []))
+        actual_native = native_runtime_files(installed.get(name, []))
+        missing = [rel for rel in declared if rel not in installed.get(name, [])]
+        if missing:
+            raise SystemExit(
+                f"wheel {name} does not contain the declared native libraries: {', '.join(missing)}"
+            )
+        lines.extend(
+            [
+                f"Name: {name}",
+                f"Version: {dep['version']}",
+                f"License: {dep['license']}",
+                f"Wheel: {dep['wheel']}",
+                f"URL: {dep['url']}",
+                f"Size: {dep['size']}",
+                f"SHA-256: {dep['sha256']}",
+                f"License text: {dep['license_target']}",
+            ]
+        )
+        if actual_native:
+            lines.append("Native files:")
+            for rel in actual_native:
+                lines.append(f"  {rel}")
+        else:
+            lines.append("Native files: none")
+        if declared:
+            lines.append("Bundled native libraries:")
+            for rel in declared:
+                lines.append(f"  {rel}")
+        else:
+            lines.append("Bundled native libraries: none")
+        if dep.get("bundled_library_note"):
+            lines.append(f"Bundled library note: {dep['bundled_library_note']}")
+        lines.append("")
+    (licenses / "DEPENDENCY-PROVENANCE.txt").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+def write_license_files(
+    payload_root: pathlib.Path,
+    python_root: pathlib.Path,
+    pins: dict,
+    upstream_root: pathlib.Path,
+    installed: dict[str, list[str]],
+) -> None:
     licenses = payload_root / "licenses"
     licenses.mkdir(parents=True, exist_ok=True)
     psf = python_root / "lib" / "python3.13" / "LICENSE.txt"
@@ -305,24 +480,33 @@ def write_license_files(payload_root: pathlib.Path, python_root: pathlib.Path, p
         raise SystemExit("the Python licence text does not name the Python Software Foundation")
     shutil.copyfile(psf, python_root / "LICENSE.txt")
     shutil.copyfile(psf, licenses / "PYTHON-PSF.txt")
+    versions = dependency_versions(pins)
     bundled = (
         "Bundled Python payload tools, each with its own licence:\n"
         "  tools/python         Python {version} (PSF-2.0) with capstone {capstone} (BSD-3-Clause), "
-        "lz4 {lz4} (BSD-2-Clause), zstandard {zstandard} (BSD-3-Clause), nxrecomp (GPL-3.0-or-later)\n"
+        "lz4 {lz4} (BSD-2-Clause), zstandard {zstandard} (BSD-3-Clause), pillow {pillow} "
+        "(MIT-CMU), numpy {numpy} (BSD-3-Clause), nxrecomp (GPL-3.0-or-later)\n"
         "  nxrecomp and games/  pure-Python lifter from {repo} tag {tag}, package {package} "
         "(SHA-256 {package_sha})\n"
+        "  dependency wheels  URLs, SHA-256 values, licence files and bundled native libraries are "
+        "recorded in licenses/DEPENDENCY-PROVENANCE.txt\n"
         "Licence texts are in tools/python/LICENSE.txt and licenses/.\n"
     ).format(
         version=pins["python"]["version"],
-        capstone=next(d["version"] for d in pins["dependencies"] if d["name"] == "capstone"),
-        lz4=next(d["version"] for d in pins["dependencies"] if d["name"] == "lz4"),
-        zstandard=next(d["version"] for d in pins["dependencies"] if d["name"] == "zstandard"),
+        capstone=versions["capstone"],
+        lz4=versions["lz4"],
+        zstandard=versions["zstandard"],
+        pillow=versions["pillow"],
+        numpy=versions["numpy"],
         repo=pins["nxrecomp"]["source_repository"],
         tag=pins["nxrecomp"]["source_tag"],
         package=pins["nxrecomp"]["source_package"],
         package_sha=pins["nxrecomp"]["source_package_sha256"],
     )
-    (licenses / "BUNDLED_TOOLS.txt").write_text(bundled, encoding="utf-8")
+    (licenses / "BUNDLED_TOOLS.txt").write_text(bundled, encoding="utf-8", newline="\n")
+    write_dependency_provenance(licenses, pins, installed, pins["platform"])
+    if pins["license_notices"].get("dependency_provenance") != "licenses/DEPENDENCY-PROVENANCE.txt":
+        raise SystemExit("the dependency provenance path in the pins is not licenses/DEPENDENCY-PROVENANCE.txt")
     provenance = (
         "nxrecomp provenance\n"
         "repository: {repo}\n"
@@ -358,7 +542,31 @@ def write_license_files(payload_root: pathlib.Path, python_root: pathlib.Path, p
                 break
     if gpl_text is None:
         raise SystemExit("could not find the GPL-3.0 licence text")
-    (licenses / "nxrecomp-GPL-3.0.txt").write_text(gpl_text, encoding="utf-8")
+    (licenses / "nxrecomp-GPL-3.0.txt").write_text(gpl_text, encoding="utf-8", newline="\n")
+
+
+def validate_payload(payload_root: pathlib.Path, site_packages: pathlib.Path, pins: dict) -> None:
+    problems: list[str] = []
+    for rel in pins["license_notices"].get("required", []):
+        path = payload_root / rel
+        if not path.is_file() or path.stat().st_size == 0:
+            problems.append(f"missing or empty licence {rel}")
+    for dep in pins["dependencies"]:
+        path = payload_root / dep["license_target"]
+        if not path.is_file() or path.stat().st_size == 0:
+            problems.append(f"missing or empty licence {dep['license_target']}")
+    for module in pins["required_imports"]:
+        top = module.split(".")[0]
+        if not (site_packages / top).is_dir():
+            problems.append(f"required import {module} has no package directory")
+    bundled = payload_root / "licenses" / "BUNDLED_TOOLS.txt"
+    if bundled.is_file():
+        notice = bundled.read_text(encoding="utf-8")
+        for name in ("capstone", "lz4", "zstandard", "pillow", "numpy", "nxrecomp"):
+            if name not in notice:
+                problems.append(f"BUNDLED_TOOLS.txt does not name {name}")
+    if problems:
+        raise SystemExit("payload validation failed: " + "; ".join(problems))
 
 
 def normalize_modes(payload_root: pathlib.Path) -> None:
@@ -414,6 +622,7 @@ def build_manifest(payload_root: pathlib.Path, pins: dict, glibc_max: str) -> di
         pins["license_notices"]["python_license_copy"],
         pins["license_notices"]["nxrecomp_gpl"],
         pins["license_notices"]["nxrecomp_provenance"],
+        pins["license_notices"]["dependency_provenance"],
     ] + [dep["license_target"] for dep in pins["dependencies"]]
     manifest = {
         "schema": 1,
@@ -447,9 +656,11 @@ def build_manifest(payload_root: pathlib.Path, pins: dict, glibc_max: str) -> di
                 "version": dep["version"],
                 "license": dep["license"],
                 "wheel": dep["wheel"],
+                "url": dep["url"],
                 "wheel_sha256": dep["sha256"],
                 "wheel_size": dep["size"],
                 "license_file": dep["license_target"],
+                "bundled_native_libraries": dep.get("bundled_native_libraries", []),
             }
             for dep in pins["dependencies"]
         ],
@@ -573,16 +784,24 @@ def main() -> int:
 
     site_packages = tools_python / "lib" / "python3.13" / "site-packages"
     site_packages.mkdir(parents=True, exist_ok=True)
+    installed: dict[str, list[str]] = {}
     for dep in pins["dependencies"]:
-        install_wheel(wheels[dep["name"]], site_packages)
+        installed[dep["name"]] = install_wheel(wheels[dep["name"]], site_packages)
         license_source = site_packages / dep["license_source"]
         if not license_source.is_file():
             raise SystemExit(f"wheel {dep['name']} has no licence file {dep['license_source']}")
         target = output / dep["license_target"]
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(license_source, target)
+    normalize_wheel_sources(tools_python)
+    assert_excluded_members_absent(site_packages)
     copy_nxrecomp_tree(upstream_packages, site_packages, pins)
-    write_license_files(output, tools_python, pins, upstream_root)
+    write_license_files(output, tools_python, pins, upstream_root, installed)
+    licenses_digest = tree_digest(output / "licenses")
+    if licenses_digest != EXPECTED_LICENSES_DIGEST:
+        raise SystemExit(
+            f"licenses digest {licenses_digest} != expected {EXPECTED_LICENSES_DIGEST}"
+        )
     # Remove any bytecode or cache directory created while staging.
     for path in sorted(output.rglob("__pycache__"), key=lambda p: p.as_posix(), reverse=True):
         shutil.rmtree(path)
@@ -592,6 +811,9 @@ def main() -> int:
         if not any(path.iterdir()):
             path.rmdir()
     normalize_modes(output)
+    validate_payload(output, site_packages, pins)
+    # The ceiling covers every ELF in the tree: the interpreter, the standard-library
+    # extensions, the wheel extension modules and the bundled wheel shared libraries.
     glibc_max = elf_glibc_max(output)
     if tuple(int(part) for part in glibc_max.split(".")) > tuple(
         int(part) for part in pins["glibc_ceiling"].split(".")

@@ -16,8 +16,8 @@ lives in `launcher/crates/launcher-unburger/` and is reached from core through t
 
 Xenoblade X Definitive Edition uses the same Switch 2 archive shape: a `romfs/ub` text override
 and one ExeFS IPS, staged under `mods/UNBURGER`, with the IPS applied before the native lift. The
-provider installs no audio and renames no content. Selection and the audited release are described
-below.
+provider installs no audio and renames no content. Selection and the reference releases are
+described below.
 
 Xenoblade 1 Definitive Edition uses its own provider in `launcher-unburger`. Setup selects the
 newest compatible release from `rsc-pl/Xenoblade-DE-Unburger`, or a local archive, validates the
@@ -33,8 +33,9 @@ repositories.
 
 A ZIP is never selected because it is first, newest, largest or the only asset. Adapters classify
 assets by their real names and then inspect the archive. Every provider uses the same edition
-classifier, which accepts both the long `Switch2`/`Switch1` and the short `SW2`/`SW1` forms and
-never treats one edition as the other:
+classifier, which accepts both the long `Switch2`/`Switch1` and the short `SW2`/`SW1` forms
+case-insensitively. A hyphen or underscore separator is required between the repository stem, the
+edition marker and the version. The classifier never treats one edition as the other:
 
 Xenoblade 2:
 
@@ -53,7 +54,7 @@ Xenoblade 1 Definitive Edition:
 - Switch 2 layout: at least one `romfs/ub/*.bdat` and one `exefs/<build-id>.ips`. `romfs/bdat/gb`
   belongs to the Switch 1 archive and is rejected.
 - The IPS Build ID must match the installed XB1 `main` Build ID `BB7B2F62784F5FAA1282AA5F5C61EF168763DCD7`.
-  The audited V0.2.0 archive is `Xenoblade-1-DE-Unburger-SW2-0-2.zip`, SHA-256
+  The V0.2.0 reference release archive is `Xenoblade-1-DE-Unburger-SW2-0-2.zip`, SHA-256
   `18abd804d7e05fd629a9f0b8209476999adeea29a76e15769eaf94eebc1016ab`, with 60 BDAT files and a
   55-record IPS. A different archive is accepted only when its structure and Build ID are valid.
 
@@ -64,7 +65,7 @@ Xenoblade X Definitive Edition:
 - Switch 2 layout: at least one `romfs/ub/*.bdat` and one `exefs/<build-id>.ips`; the Switch 1
   `romfs/mod/bdat` tree (`exefs/subsdk9` and `main.npdm`, no IPS) is rejected.
 - The IPS Build ID must match the installed XBX `main` Build ID
-  `CECD404955035A51747C746CFA652E10D3EBBBB2`. The audited V0.5.0 archive is
+  `CECD404955035A51747C746CFA652E10D3EBBBB2`. The V0.5.0 reference release archive is
   `Xenoblade-X-DE-Unburger-SW2-0-5-0.zip`, SHA-256
   `0f7cca0660d66f6f60f810af8163a7fa84ba49df1278fc99462ca842bf7ce739`, with 1,802 BDAT files and
   one classic IPS. A different archive is accepted only when its structure and Build ID are valid.
@@ -75,8 +76,8 @@ Xenoblade 3:
   matching Switch 1 stem is never a candidate).
 - Switch 2 layout: `romfs/bdat/ub/*.bdat` plus `romfs/bdat/ub/sortkey.bin`. `romfs/bdat/gb` and
   `romfs/bdat/jp` belong to other editions and are rejected.
-- The IPS32 Build IDs must target the installed XB3 `main` Build ID. For the pinned v0.5.0 release
-  (`Xenoblade-3-Unburger-Switch2-0.5.0.zip`, SHA-256
+- The IPS32 Build IDs must target the installed XB3 `main` Build ID. For the v0.5.0 reference
+  release (`Xenoblade-3-Unburger-Switch2-0.5.0.zip`, SHA-256
   `49b815135395c849767d30c2e682a996955734b91db000faa0c6729a509a7c53`) the provider also checks the
   archived bytes and size against the recorded values. Selection for any other release uses that
   release's metadata and the same layout and Build ID rules.
@@ -114,8 +115,8 @@ The archive's SHA-256 is computed and stored; a GitHub digest is checked when pr
 ## Setup order
 
 The upstream pipeline is `doctor → ingest → lift → link → shaders → done`. With a translation,
-`pipeline_steps` inserts `translation` after `ingest` and makes `lift` depend on it, which is the
-mechanical "IPS before lift" guarantee. The translation stage:
+`pipeline_steps` inserts `translation` after `ingest` and makes `lift` depend on it, so Setup
+applies the IPS before lift. The translation stage:
 
 1. reads `exefs/main` and its NSO0 Build ID;
 2. selects and downloads one compatible Switch 2 release, or validates a local archive;
@@ -241,8 +242,10 @@ The Overview fact row shows whether the installed UNBURGER release is current, a
 offers a check and an update. A check reads release metadata only and never downloads a package.
 
 - An automatic check runs when a translation is installed and reuses the per-repository release
-  cache for one hour. While the cache is fresh it answers without contacting the release index. A
-  manual check bypasses a fresh cache and performs a new request.
+  cache for one hour. While the cache is fresh and its timestamp is not in the future it answers
+  without contacting the release index. A corrupt, wrong-repository, old-schema or future-dated
+  cache is ignored and fetched again. A manual check bypasses a fresh cache and performs a new
+  request. A cache write failure is reported but never hides a release fetched in the same check.
 - Only a newer stable release with a real Switch 2 translation asset is offered. Both the GitHub
   prerelease flag and the tag must identify a stable release for a stable installation; a
   prerelease is considered only when the installed version is itself a prerelease.

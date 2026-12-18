@@ -6,21 +6,24 @@ headless shader steps, so the preview cannot diverge from the real launch.
 
 ## Install shape
 
-| Item | Package install |
-|---|---|
-| Run directory | install root (native XB1, XB3 and XBX) or `<install>/work/native` (native XB2) |
-| Executable | `<install>/xc2_boot`, `<install>/xc3_boot`, `<install>/xc1_boot` or `<install>/xcx_boot` (native) |
-| ExeFS | `<install>/build/exefs-patched` when it holds both `m3_state.json` and `main`, else `<install>/exefs` |
-| RomFS | `<install>/romfs` (native XB2), the resolved player RomFS (native XB1, XB3 and XBX) |
-| Shared data | `exefs/`, `romfs/`, `mods/`, `save/`, `voice_subtitles/`, `nxrt.ini`, `launch.env` |
-| Manifest | `<install>/build/native/install-manifest.json` with a non-empty `link` |
+| Item | Proton package (Linux, Xenoblade 2) | Native Linux | Native Windows |
+|---|---|---|---|
+| Run directory | install root | install root; Xenoblade 2 uses `<install>/work/native` | install root |
+| Executable | `<install>/xc2_boot.exe` | `<install>/xc2_boot`, `xc3_boot`, `xc1_boot` or `xcx_boot` | `<install>/xc2_boot.exe`, `xc3_boot.exe`, `xc1_boot.exe` or `xcx_boot.exe`, beside `<prefix>_rt.dll` |
+| ExeFS | patched rule below | patched rule below; Xenoblade 2 passes the bare name `exefs` from `work/native` | patched rule below, passed as an absolute path |
+| RomFS | `<install>/game/romfs-301` | `<install>/romfs`, or the resolved player RomFS for Xenoblade 1, 3 and X | `<install>/romfs` |
+| Shared data | `exefs/`, `romfs/`, `mods/`, `save/`, `voice_subtitles/`, `nxrt.ini`, `launch.env` | same shared paths | same shared paths |
+| Manifest | `<install>/build/install-manifest.json` with a non-empty `link` | `<install>/build/native/install-manifest.json` with `link` and artifact identity | `<install>/build/native-windows/install-manifest.json`, agreeing with the shared `build/install-manifest.json` |
+| Logs | `<install>/work/logs` | `<install>/work/native/logs` | `<install>/work/native-windows/logs` |
+| Prefix or state | per-install Wine prefix `<install>/compatdata/pfx` | state at `<install>/work/native/state` | state at `<install>/work/native-windows/state`; no Wine prefix |
 
-The Proton backend uses the legacy package shape (`xc2_boot.exe`, `build/install-manifest.json`).
 A source checkout is not launched by the native backends.
 
 `effective_exefs` selects the patched ExeFS only when both `build/exefs-patched/m3_state.json` and
-`build/exefs-patched/main` exist. A metadata-only or module-only patch directory is never selected.
-The same rule is used by the plan, the GUI cards and the pending-rebuild hash.
+`build/exefs-patched/main` exist and the state does not record `active: false`. A state without an
+`active` key is treated as active. A metadata-only or module-only patch directory is never
+selected, and a malformed state document is rejected by Setup and readiness instead of choosing
+either tree. The same rule is used by the plan, the GUI cards and the pending-rebuild hash.
 
 ## Runner selection (Proton backend)
 
@@ -35,11 +38,11 @@ group, and a backslash escapes the next character outside quotes (inside double 
 `libraryfolders.vdf`; `Proton Experimental` is preferred, otherwise the newest `Proton N.N` by
 numeric segments. `PROTON_DIR` pointing at a folder with `proton` overrides the search.
 
-Steam runner words have this shape:
+Steam selection sets `STEAM_COMPAT_DATA_PATH=<install>/compatdata` and
+`STEAM_COMPAT_CLIENT_INSTALL_PATH=<steam root>` as environment assignments. Its runner words have
+this shape:
 
 ```text
-STEAM_COMPAT_DATA_PATH=<install>/compatdata
-STEAM_COMPAT_CLIENT_INSTALL_PATH=<steam root>
 [<library>/steamapps/common/<runtime>/_v2-entry-point --verb=waitforexitandrun --]
 <proton-dir>/proton waitforexitandrun
 ```
@@ -47,16 +50,20 @@ STEAM_COMPAT_CLIENT_INSTALL_PATH=<steam root>
 The runtime entry point is added only when `toolmanifest.vdf` names `require_tool_appid` and the
 matching `_v2-entry-point` exists.
 
-`start()` (upstream) splits the leading `NAME=value` words into environment assignments. The
-resolved runner words are always prepended by `ProtonBackend`: the upstream engine reads them but does
-not prepend them, and a Windows PE cannot start on Linux otherwise. This is a launch correction,
-not a change to the game's argument or environment contract.
+The first resolved runner word is the program; the remaining words are placed before the game
+executable and its arguments. Runner-owned values such as `PROTONPATH`, `GAMEID`, `WINEPREFIX` and
+`STEAM_COMPAT_CLIENT_INSTALL_PATH` are carried as plan environment assignments rather than as
+leading `NAME=value` arguments. The resolved runner words are always prepended by `ProtonBackend`:
+the upstream engine reads them but does not prepend them, and a Windows PE cannot start on Linux
+otherwise. The game's own arguments and environment are unchanged.
 
 ## Environment
 
-Leading `NAME=value` runner words become environment values. There is no shell.
+Child processes inherit the launcher environment. The plan removes the names in `env_remove` and
+applies its runtime assignments and explicit overrides on top; it does not clear the environment.
+There is no shell.
 
-- `GAMEID=0` is set for `umu-run` when neither the host nor the runner words define it.
+- `GAMEID=0` is set for `umu-run` when neither the plan nor the runner words define it.
 - `STEAM_COMPAT_MOUNTS` is set for a container runner when absent. It lists paths the game reads
   (run directory, ExeFS, RomFS, saves, shader cache, launcher assets) that are outside `$HOME`,
   `/mnt`, `/media` and `/run/media`.
@@ -66,7 +73,7 @@ The Proton package plan sets:
 
 | Variable | Value |
 |---|---|
-| `NXRT_LOG` | `work/logs/play-<stamp>.log` (the same path as `--log`) |
+| `NXRT_LOG` | `<install>/work/logs/play-<stamp>.log` (the same path as `--log`) |
 | `NXRT_INI` | `<install>/nxrt.ini` |
 | `NXRT_SYSTEM_LANGUAGE` | `[system] language` when non-empty |
 | `NXRT_XC2_FPS` | `[xc2] fps`: `0`/`30` → `0`; `31..240` → value; otherwise `60` |
@@ -75,14 +82,17 @@ The Proton package plan sets:
 | `NXRT_FS_SAVE_DIR` | `<install>/save` |
 | `NXRT_NVN_SHADER_CACHE` | `<install>/shader_cache/spirv` |
 | `NXRT_NVN_DUMP_MISSING` | `<install>/work/missing` |
+| `NXRT_NVN_ONDEMAND` | `0` (the Windows PE cannot spawn the native Linux harness; misses are recorded for Setup) |
 | `NXRT_AOC_DIR` | `<install>/game/dlc-301` when the directory exists |
 | `launch.env` | every `KEY=VALUE` line; lines starting `#` are skipped |
 | safe mode | `NXRT_FS_MODS=__safe_mode_no_mods__` |
 
-Package arguments are `--exefs <dir> --link host --gfx window --log <log>`. Before spawn the
-backend refreshes the runtime and FFmpeg DLLs beside the executable from the payload, removes a
-stale shader preload pack, creates the log directory and redirects stderr to
-`work/logs/play-<stamp>.err.txt`.
+The order is shared defaults (including safe mode when requested), then `launch.env`, then
+runner-owned variables from the compatibility selection, then explicit request overrides. Later
+entries replace earlier ones.
+
+Package arguments are `--exefs <dir> --link host --gfx window --log <log>`. `PlaySession` creates
+the log directory and the `play-<stamp>.log` and `.err.txt` files before spawning the child.
 
 `plan` is pure. It may probe the filesystem, but it does not spawn, create a prefix or refresh
 files. Start-up actions belong to `PlaySession` and to `ExecutionBackend::prepare`.
@@ -113,35 +123,38 @@ Wine prefix.
   allocator stays null and the boot faults before naming a block. `launch.env` and explicit
   overrides still win over the defaults.
 - `NXRT_FS_MODS` is absolute, because a relative `mods` would resolve under `work/native`.
-- Proton, UMU, Wine and `STEAM_COMPAT_*` variables and `XC2_SHADER_HARNESS` are removed from the
-  native environment.
-- Readiness requires the ELF magic on `xc2_boot` and a non-empty `link` in the native manifest.
-  The Windows manifest and `xc2_boot.exe` are not consulted.
+- Proton, UMU, Wine and `STEAM_COMPAT_*` assignments and `XC2_SHADER_HARNESS` are filtered from
+  the environment the plan constructs; the inherited environment otherwise remains as described
+  above.
+- Readiness requires the ELF magic on `xc2_boot` and a valid `link` and artifact identity in the
+  native manifest. The Windows manifest and `xc2_boot.exe` are not consulted.
 
 ## Native Linux backend, Xenoblade 3
 
 ```text
 program = <install>/xc3_boot
-args    = --exefs <install>/build/exefs-patched --link host --gfx window|headless --log <log>
+args    = --exefs <effective-exefs> --link host --gfx window|headless --log <log>
 cwd     = <install>
 ```
 
 The XB3 boot differs from XB2 in three ways:
 
-- It takes an **absolute** `--exefs build/exefs-patched` and runs from the install root, because the
-  XB3 build does not create the literal `work/native/exefs/<module>` links.
+- It takes an **absolute** effective ExeFS path and runs from the install root: `build/exefs-patched`
+  while a code patch is active, otherwise `<install>/exefs`. The XB3 build does not create the
+  literal `work/native/exefs/<module>` links.
 - The retail launch set is required and has no player-facing alternative:
   `XC2_301_BOOTPARAM=1`, `XC2_301_VAMM=1` and `NXRT_NVN_FRONT_FACE_MODE=2`. The Japanese
-  language slot is set explicitly and `NXRT_AOC_DIR` is set when `dump/dlc` exists.
+  language slot is set explicitly and `NXRT_AOC_DIR` is set when the add-on root is found.
 - RomFS comes from the player's own `romfs_source()` (a `nup_dump/romfs` folder or a
   `<dump>/dlc/<title>/romfs` symlink), not the XB2 `game/romfs-301` junction.
 
-The plan applies `launch.env` after the measured set and then explicit overrides, and filters every
-Proton/Wine variable. Readiness requires the `xc3_boot` ELF, the native manifest `link`, and a
-workflow with no missing mandatory artifact. Present rate is part of the contract: Xenoblade 3
-advances its logic by a fixed 1/60 s per presented frame, so 30 Hz is half speed. The backend sets
-`NXRT_XC2_FPS` and `NXRT_NVN_PRESENT_INTERVAL_HZ` from `[xc2] fps` with the same mapping XB2 uses,
-which outranks the boot body's 30 Hz ini fallback.
+The plan applies `launch.env` after the measured set and then explicit overrides, and filters
+Proton, Wine, UMU and `STEAM_COMPAT_*` assignments and `XC2_SHADER_HARNESS` from the plan
+environment. Readiness requires the `xc3_boot` ELF, the native
+manifest `link`, and a workflow with no missing mandatory artifact. Present rate is part of the
+contract: Xenoblade 3 advances its logic by a fixed 1/60 s per presented frame, so 30 Hz is half
+speed. The backend sets `NXRT_XC2_FPS` and `NXRT_NVN_PRESENT_INTERVAL_HZ` from `[xc2] fps` with the
+same mapping XB2 uses, which outranks the boot body's 30 Hz ini fallback.
 
 ## Native Linux backend, Xenoblade 1 Definitive Edition
 
@@ -152,9 +165,9 @@ cwd     = <install>
 ```
 
 The XB1 boot takes an absolute `--exefs build/exefs-patched` and runs from the install root. RomFS
-comes from the player's own `romfs_source()` and `NXRT_AOC_DIR` is set when `dump/dlc` exists. The
-boot installs the three SDK-level corrections itself. Beyond the shared file paths, the Japanese
-language slot and the shader-cache location, the backend pins
+comes from the player's own `romfs_source()` and `NXRT_AOC_DIR` is set when the title's add-on root
+exists. The boot installs the three SDK-level corrections itself. Beyond the shared file paths, the
+Japanese language slot and the shader-cache location, the backend pins
 `NXRT_NVN_FRONT_FACE_MODE=2` (no flip): the runtime default rejects the title's one-sided terrain
 and part of the party as back faces. The title facts carry the game's own 60 Hz present rate. The
 backend adds no separate `NXRT_NVN_PRESENT_INTERVAL_HZ` override, so `launch.env` and explicit
@@ -179,6 +192,43 @@ present-rate variable: those are the title's own runtime defaults, not values tr
 another title. Readiness requires the `xcx_boot` ELF, the native manifest `link` and current lift
 records for the staged ExeFS.
 
+## Native Windows backend
+
+```text
+program = <install>/<title>_boot.exe
+args    = --exefs <effective-exefs> --link host --gfx window|headless --log <install>/work/native-windows/logs/play-<stamp>.log
+cwd     = <install>
+```
+
+The native Windows executable is a PE32+ x86-64 image linked against the per-title runtime DLL
+(`xc2_rt.dll`, `xc3_rt.dll`, `xc1_rt.dll` or `xcx_rt.dll`) beside it. Capability requires package
+mode, a valid PE32+ x86-64 executable with console or GUI subsystem, and a native Windows manifest
+whose artifact matches the executable on disk. It also requires the effective ExeFS modules, the
+`<install>/romfs` content, a current lift that agrees with the shared `build/install-manifest.json`,
+and the package identity checks when the portable package is discoverable. A checkout install and
+a non-PE file are refused.
+
+- The plan runs from `<install>`, passes the absolute effective ExeFS path, and sets `NXRT_LOG`,
+  `NXRT_INI`, `NXRT_SYSTEM_LANGUAGE` when non-empty, `NXRT_XC2_FPS`,
+  `NXRT_NVN_PRESENT_INTERVAL_HZ`, `NXRT_FS_ROMFS` (`<install>/romfs`), `NXRT_FS_SAVE_DIR`,
+  `NXRT_NVN_SHADER_CACHE`, `NXRT_NVN_DUMP_MISSING` (`work/native-windows/missing`),
+  `NXRT_LAUNCHER_DIR` and `NXRT_FS_MODS` (`<install>/mods` or the safe-mode sentinel).
+- `NXRT_AOC_DIR` is set when the title's add-on root is found. For Xenoblade 2 a normalized
+  `game/dlc-301` or raw add-on folder is accepted only when it contains a direct `<16-hex>/romfs`
+  add-on and is not the Switch 2 upgrade pack. The other titles use their shared title helpers.
+- The shared native base environment is inserted for keys not already set; the Xenoblade 2
+  display-version and supported-language keys are omitted for the other titles so their own runtime
+  profiles remain in force.
+- `launch.env` is read when the caller supplies no map, then explicit request overrides are
+  applied. Proton, Wine, UMU and `STEAM_COMPAT_*` variables, `LD_LIBRARY_PATH`, `LD_PRELOAD`,
+  `LD_AUDIT` and `XC2_SHADER_HARNESS` are removed from the plan environment; the inherited
+  `LD_LIBRARY_PATH` and `LD_PRELOAD` names are removed at process creation.
+- `NXRT_NVN_SHADER_HARNESS` points at a verified win-x64 harness from
+  `<install>/work/native-windows/harness`, the launcher's `share/shader-harness` or the package's
+  `share/shader-harness` when one is present.
+- `prepare` creates only `<install>/work/native-windows/state`. No Wine prefix, Proton runner or
+  UMU process is used.
+
 ## Paths the game resolves itself
 
 The runtime reads `nxrt.ini` from its working directory unless `NXRT_INI` overrides it. The log path
@@ -193,23 +243,31 @@ for the preview, an `Arc<dyn ExecutionBackend>` and an explicit install root.
 
 The start path is synchronous up to spawn, so every refusal is visible before a child exists:
 
-1. **Consent**: a non-explicit install root is `NoConsent`; the current directory is not consent.
+1. **Install root selection**: a start without an explicitly chosen install root is refused before
+   any process is created. `XC2_INSTALL_ROOT`, a folder picker or the saved launcher configuration
+   provides that choice; the process working directory is never used as an implicit root.
 2. **Executable**: the backend capability must be available (`ExecutableMissing` otherwise).
 3. **Double launch**: a process-wide claim keyed by the run directory is `AlreadyRunning` while a
    session for that install is alive; it is released when the worker ends.
-4. **Backend/plan**: an unavailable backend or a plan failure is reported, never faked.
-5. **Log files**: `work/logs/play-<stamp>.log` (also the plan's `NXRT_LOG`) and
-   `work/logs/play-<stamp>.err.txt` are created.
-6. **Spawn**: `program`, separate `args`, `cwd`, `env` and `env_remove` come from the plan. The
-   child gets its own process group and piped stdout/stderr.
+4. **Backend and plan**: an unavailable backend or a plan failure is reported, never faked. The
+   backend's `prepare` step creates the Proton prefix or the native state directory before spawn.
+5. **Log files**: the selected backend's log directory (`work/logs`, `work/native/logs` or
+   `work/native-windows/logs`) is created and `play-<stamp>.log` (also the plan's `NXRT_LOG`) and
+   `play-<stamp>.err.txt` are opened.
+6. **Spawn**: `program`, separate `args`, `cwd`, `env`, `env_remove` and the inherited environment
+   are applied through the platform process host. On Linux the child starts in its own process
+   group; on Windows it is created suspended, assigned to a Job Object with kill-on-close, and then
+   resumed. Stdout and stderr are piped.
 
 While it runs, the service publishes an immutable `PlaySnapshot` for the GUI's 250 ms polling
 subscription: state (`Running`, `Complete`, `Failed`, `Cancelled`), pid, exit code, the last 200
 lines of each stream, and an error or stop note.
 
-Stop sets a cancellation flag. The worker sends `SIGTERM` to the negative PID of its own process
-group, waits up to 500 ms, then sends `SIGKILL` and reaps the child. It never scans for processes
-and never runs `killall` or `wineserver -k`, so an unrelated game or prefix is untouched.
+Stop sets a cancellation flag. On Linux, the worker sends `SIGTERM` to the negative PID of its own
+process group, waits up to 500 ms, then sends `SIGKILL` and reaps the child. On Windows, the worker
+terminates the session's Job Object, waits up to the same 500 ms grace period, calls
+`TerminateProcess` if the child is still alive, and reaps it. Neither path scans for processes or
+runs `killall` or `wineserver -k`, so other game sessions and unrelated processes are untouched.
 
 The game also ends itself without the launcher's Stop. A window close request raises the platform
 quit flag, and the F1 overlay's **Quit game** button raises the same flag after a confirmation
@@ -219,14 +277,13 @@ without a frame-update hook lets the input service consume it. The exit path sav
 flushes the pipeline cache and logs, writes a trace result when one is active, and terminates with
 code 0. This is a normal quit, distinct from the launcher's Stop cancellation.
 
-The service tests use controlled processes (`/bin/true`, `/bin/echo`, `/bin/sh`, `/bin/sleep`) to
-cover consent refusal, argument/cwd/env propagation, stream separation, exit codes, spawn failure,
-cancellation of only the session's process group and double-launch rejection. A retail game run is
-verified separately and is not implied by those tests.
+The service tests use controlled child processes to cover install-root refusal, argument and
+environment propagation, stream separation, exit codes, spawn failure, cancellation of only the
+session's process tree and double-launch rejection. A retail game is not required by those tests.
 
-## Per-install prefix and backend selection
+## Proton prefix and runner resolution
 
-`backend/selection::resolve` is the single resolver used by `ProtonBackend::discover`, the
+`backend::selection::resolve` is the single resolver used by `ProtonBackend::discover`, the
 shader and prefill wrappers, Setup and the GUI. Priority:
 
 1. the runner marked `active` in the managed manifest, otherwise the newest managed version;
@@ -247,8 +304,8 @@ STEAM_COMPAT_DATA_PATH = <install>/compatdata
 
 This is the Steam `compatdata/<appid>/pfx` shape and is consistent for UMU and a direct Proton
 start. An advanced `WINEPREFIX` overrides it and its parent becomes the compat data root. Nothing
-is written to a global Proton or UMU path. Runners and tools stay shared; XB2 and XB3 get separate
-prefixes.
+is written to a global Proton or UMU path. Runners and tools stay shared; each install that uses
+the Proton backend gets its own prefix.
 
 `ProtonBackend::prepare` runs before the first spawn: it creates the compat directories, copies a
 legacy `<install>/prefix` once (preserving symlinks and permissions, keeping the old tree as a

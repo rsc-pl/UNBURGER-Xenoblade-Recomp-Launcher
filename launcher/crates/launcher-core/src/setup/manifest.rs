@@ -49,6 +49,29 @@ pub fn link_present(manifest_path: &Path) -> bool {
     manifest_entry_present(manifest_path, "link")
 }
 
+/// Update one manifest key using a unique temporary file and atomic replacement.
+/// On Windows, retry if the destination is locked.
+pub fn write_manifest_entry_atomic(
+    manifest_path: &Path,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let store = crate::platform::persistence::JsonStore::new(
+        std::sync::Arc::new(crate::platform::fs::SystemHostFs),
+        manifest_path,
+    );
+    if !manifest_path.is_file() {
+        store
+            .write(&serde_json::json!({"version": MANIFEST_VERSION}))
+            .map_err(|error| error.to_string())?;
+    }
+    store
+        .update_object(|object| {
+            object.insert(key.to_string(), value);
+        })
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

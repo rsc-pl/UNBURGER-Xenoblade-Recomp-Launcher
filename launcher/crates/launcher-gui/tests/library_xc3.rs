@@ -150,6 +150,10 @@ fn selecting_xc3_without_its_own_root_does_not_reuse_the_xc2_root() {
     assert!(!setup.enabled);
     let reason = setup.reason.unwrap_or_default();
     assert!(
+        reason.contains("Choose an installation folder before starting Setup"),
+        "{reason}"
+    );
+    assert!(
         reason.contains("explicitly chosen install root"),
         "{reason}"
     );
@@ -268,10 +272,15 @@ fn both_profiles_offer_setup_and_the_consent_rule_is_the_same() {
     for game in [GameKind::Xc2, GameKind::Xc3] {
         let without_root = SetupAvailability::for_game(game, false, false, true, false, false);
         assert!(!without_root.enabled);
-        assert!(without_root
-            .reason
-            .unwrap_or_default()
-            .contains("explicitly chosen install root"));
+        let reason = without_root.reason.unwrap_or_default();
+        assert!(
+            reason.contains("Choose an installation folder before starting Setup"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("explicitly chosen install root"),
+            "{reason}"
+        );
     }
 }
 
@@ -341,7 +350,7 @@ fn xc3_unburger_v050_is_recorded_and_wired_for_installation() {
     assert!(!xc3.note.contains("unavailable"));
     assert_eq!(xc3.recorded_release_tag(), Some("v0.5.0"));
     assert!(xc3.note.contains("IPS32"), "{}", xc3.note);
-    assert!(xc3.note.contains("before lift"), "{}", xc3.note);
+    assert!(xc3.note.contains("before recompiling"), "{}", xc3.note);
     assert_eq!(xc3.main_build_id, XC3.unburger.main_build_id_40);
 
     let xc2 = unburger_game_view(GameKind::Xc2);

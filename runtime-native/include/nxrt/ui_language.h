@@ -10,10 +10,11 @@
 //     only picks the language of the chrome, so a Japanese game slot can still have Chinese or
 //     English navigation labels.
 //
-// Source of truth: controls.ini [fps] menu_lang. When the key is absent the host display language
-// decides (LC_ALL / LC_MESSAGES / LANG on Linux, GetUserDefaultUILanguage on Windows), clamped to a
-// language the chrome tables actually ship; anything else (Dutch, Portuguese, Russian, ...) maps to
-// American English here, so no caller has to carry a default of its own.
+// Source of truth: controls.ini [fps] menu_lang. When the key is absent the overlay menu language
+// is American English on both Linux and Windows, matching the F1 settings menu default. An
+// explicit selection is kept, including "zh"; an unrecognized value also uses American English.
+// The host display language and the game's language slot never select the overlay language, so no
+// caller has to carry a default of its own.
 //
 // Caching: this accessor is called per frame (the navigation overlay resolves its strings every
 // draw). The ini is read once and the result cached together with the file stamp; later calls
@@ -35,12 +36,12 @@ namespace nxrt::ui {
 
 // The runtime interface language, as a Switch language id so chrome tables can be indexed exactly
 // as the game's own language tables are. It never changes profile().language or any game resource.
-// Always one of the languages the chrome ships: Japanese, SimplifiedChinese, TraditionalChinese,
-// Korean, French, German, Italian, Spanish or AmericanEnglish.
+// Returns AmericanEnglish unless controls.ini explicitly selects zh (SimplifiedChinese).
 services::Language language();
 
-// The normalized F1 setting: "zh", "en", or "" when controls.ini has no [fps] menu_lang (the host
-// locale then decides). Diagnostics and tests; language() is the accessor callers use.
+// The normalized F1 setting: "zh", "en", or "" when controls.ini has no [fps] menu_lang or names
+// an unsupported value (American English is then used). Diagnostics and tests; language() is the
+// accessor callers use.
 std::string configured_code();
 
 // Drops the cached answer so the next language()/configured_code() call revalidates controls.ini.

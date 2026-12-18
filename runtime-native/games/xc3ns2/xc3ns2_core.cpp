@@ -14,11 +14,10 @@ namespace {
 // (game::Info::ini_defaults; include/nxrt/game.h). They exist for settings whose wrong value produces a rendering or pacing
 // fault, not for preferences, which stay the player's.
 //
-// present_ahead = 0: the replay thread reads pool bytes that the guest CPU writes. With the guest a frame ahead, it overwrites
-// frame N+1's buffers while the replay still draws frame N; XC3 additionally binds a dynamic SSBO range in one pool that is
-// larger than the mirror's per-chunk cap, so those pages are served from live guest memory even with mirror_capture on. Both
-// show up as black flashes, tearing and camera jumps in cutscenes, so the guest waits for the present (0), as the title's own
-// boot does.
+// present_ahead = auto: with the guest a frame ahead, the guest overwrites frame N+1's buffers while the replay still draws frame N.
+// XC3 also binds a dynamic SSBO range in one pool that can exceed the capture chunk limit, so those pages are served from live
+// guest memory even with mirror_capture on. The shared capture path must preserve the frame's buffer versions. With
+// Info::present_ahead_auto_nvidia_only, this title permits the one-frame lead on NVIDIA and waits (0) on other vendors.
 // earlyz_fs = auto: the mask rebuild (nvn_replay.cpp earlyz_mask_plan) must consider XC3's list writers, which are not in the
 // eleven XC2 hash prefixes. "auto" matches every fragment shader and the format gate (R32G32_UINT colour target + R32_UINT
 // storage image) decides which draws are list writers, instead of a hash list.
@@ -30,17 +29,16 @@ namespace {
 // copy; on otherwise, where a per-draw snapshot is what keeps an instanced stream from changing under the GPU. The compiled
 // default is always on, which under capture copies the same bytes a second time every frame.
 // mirror_gfx_storage_writeback = 0: keep what a graphics stage writes into a storage buffer in the capture copy (not written
-// back to the pool, and those pages left out of the next capture). XC3 updates particle/effect state from vertex shaders in
-// ranges the CPU also writes; with the write-back on, the old range overwrote the CPU's next-frame words every few frames
-// (the reference's waterfall-mist blink).
+// back to the pool, and those pages left out of the next capture). XC3 updates particle and effect state from vertex shaders
+// in ranges the CPU also writes; with write-back on, stale GPU results overwrite the CPU's next-frame data.
 // video_decoder_threads = 2: XC3 decodes 4K video alongside a heavy 3D scene; two workers keep the decode from competing with
 // the 3D frame, while the runtime default would start up to eight.
-// render_quality = native: already what an unset key resolves to (play.cpp hydrate_game3d_from_config); kept explicit so the
-// title's intent is in one place and the player's [upscale] key still wins.
+// render_quality = native: sets the title's default scene scale; [upscale] render_quality unset already resolves to native
+// (play.cpp hydrate_game3d_from_config), and an explicit key still wins.
 // pipeline_cache_save = true (non-Windows): the automatic off targets the Windows igvk64.dll; on Linux keeping the cache save on
 // persists prepared/prewarmed pipelines across runs, as the title's own boot does. An explicit key still wins.
 inline constexpr game::IniDefault kIniDefaults[] = {
-    {"nvn", "present_ahead", "0"},
+    {"nvn", "present_ahead", "auto"},
     {"nvn", "earlyz_fs", "auto"},
     {"nvn", "mirror_capture", "auto"},
     {"nvn", "snapshot_instances", "auto"},
@@ -86,8 +84,11 @@ const game::Info& core_info() {
         // pools; 2 GiB lets mirror_capture = auto hold XC3's pools. Explicit GPUs keep the card-derived quarter-of-VRAM budget
         // (nvn_mirror_cap.h), and [nvn] pool_mirror_mb still wins.
         g.pool_mirror_igpu_mb = 2048;
-        // Play mode's keyboard/mouse scheme (the same shape as Xenoblade 2's accepted production bindings):
-        // the shared binding engine, F1 page and settings file live in src/gfx/play; only the table is here.
+        // [nvn] present_ahead = auto: the one-frame lead is enabled on NVIDIA only; other vendors wait (0). The runtime
+        // resolves the value against the device vendor when it first presents.
+        g.present_ahead_auto_nvidia_only = true;
+        // Play mode's keyboard/mouse scheme (the same shape as Xenoblade 2's default bindings): the shared binding engine,
+        // F1 page and settings file live in src/gfx/play; only the table is here.
         g.play_defaults = &play_defaults();
         // Scene management and the one frame boundary (xc3ns2_game.cpp). Built only when the runtime
         // graphics library is part of the configuration: the core-only build (the launcher's tests)

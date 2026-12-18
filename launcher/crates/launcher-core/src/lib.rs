@@ -34,6 +34,7 @@ pub mod sched;
 pub mod setup;
 pub mod shell;
 pub mod storage;
+pub mod texture_packs;
 pub mod toolchain;
 pub mod updates;
 pub mod upscaler;

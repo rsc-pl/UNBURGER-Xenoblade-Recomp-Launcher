@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use launcher_core::backend::native_linux::NativeLinuxBackend;
+use launcher_core::backend::native_windows::NativeWindowsBackend;
 use launcher_core::backend::proton::ProtonBackend;
 use launcher_core::backend::selection::{self, CompatSelection};
 use launcher_core::backend::xb1_native::Xb1NativeBackend;
@@ -54,6 +55,10 @@ pub struct GuiServices {
     /// The native ELF layout. Shared dump/mods/saves are identical to [`Self::layout`]; only the
     /// executable, manifest, logs and state root differ.
     pub native_layout: StorageLayout,
+    /// The native Windows PE layout. Shared dump/mods/saves are again identical; the executable
+    /// is `<title>_boot.exe`, the manifest is `build/native-windows/install-manifest.json` and
+    /// the state root is `work/native-windows/state`.
+    pub windows_layout: StorageLayout,
     pub request: LaunchRequest,
     /// Trait object so widgets cannot depend on a concrete Proton/UMU type. `Arc` lets the Play
     /// service borrow the same backend while the GUI keeps it for plan previews.
@@ -61,6 +66,9 @@ pub struct GuiServices {
     /// The native backend is always constructible; its capability probe decides whether the
     /// selected install has a native ELF and a completed native link.
     pub native_backend: Arc<dyn ExecutionBackend>,
+    /// The native Windows backend. It is constructible on every host; the capability probe
+    /// decides whether this install carries a linked PE.
+    pub windows_backend: Arc<dyn ExecutionBackend>,
     /// The backend resolved from an explicit stored choice, then the legacy launcher-wide key,
     /// then the fresh default. Environment `XC2_EXECUTION_BACKEND` overrides it for one run.
     pub preferred_backend: BackendId,
@@ -337,12 +345,15 @@ impl GuiServices {
         let prefix = selection::prefix_path(&install_root, settings.wine_prefix.as_deref());
         let layout = StorageLayout::proton_package(&install_root, prefix);
         let native_layout = StorageLayout::native_package_for(selected_game, &install_root);
+        let windows_layout =
+            StorageLayout::native_windows_package_for(selected_game, &install_root);
         let native_backend: Arc<dyn ExecutionBackend> = match selected_game {
             GameKind::Xc3 => Arc::new(Xb3NativeBackend::new()),
             GameKind::Xc2 => Arc::new(NativeLinuxBackend::new()),
             GameKind::Xc1 => Arc::new(Xb1NativeBackend::new()),
             GameKind::Xcx => Arc::new(XcxNativeBackend::new()),
         };
+        let windows_backend: Arc<dyn ExecutionBackend> = Arc::new(NativeWindowsBackend::new());
         let stored_mode = LauncherConfig::load(&launcher_config_path)
             .config
             .execution_mode(selected_game, cfg!(target_os = "linux"));
@@ -351,10 +362,14 @@ impl GuiServices {
             .and_then(|value| BackendId::parse(&value))
             .unwrap_or(stored_mode.backend);
         // XB1, XB3 and XBX have no Windows/Zig target. A command-line override must not point any
-        // of them at an XC2 executable.
+        // of them at an XC2 executable. The replacement is the host's native target.
         let preferred_backend =
             if preferred_backend == BackendId::Proton && !selected_game.supports_proton() {
-                BackendId::NativeLinux
+                if cfg!(target_os = "linux") {
+                    BackendId::NativeLinux
+                } else {
+                    BackendId::NativeWindows
+                }
             } else {
                 preferred_backend
             };
@@ -479,9 +494,11 @@ impl GuiServices {
         Self {
             layout,
             native_layout,
+            windows_layout,
             request,
             backend,
             native_backend,
+            windows_backend,
             preferred_backend,
             backend_locked: false,
             compat,
@@ -514,6 +531,7 @@ impl GuiServices {
             selection::prefix_path(&install_root, None),
         );
         let native_layout = StorageLayout::native_package(&install_root);
+        let windows_layout = StorageLayout::native_windows_package(&install_root);
         let proton_paths = ProtonPaths::with_managed_root(
             XdgRoots::resolve(&install_root, None, None, None, None),
             install_root.join("proton"),
@@ -534,9 +552,11 @@ impl GuiServices {
         Self {
             layout,
             native_layout,
+            windows_layout,
             request: LaunchRequest::default(),
             backend: None,
             native_backend: Arc::new(NativeLinuxBackend::new()),
+            windows_backend: Arc::new(NativeWindowsBackend::new()),
             preferred_backend: BackendId::Proton,
             backend_locked: false,
             compat: None,

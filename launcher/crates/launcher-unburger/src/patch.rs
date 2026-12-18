@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use launcher_core::platform::process::quiet_command;
 use serde::Deserialize;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,9 +93,9 @@ pub struct SystemRunner;
 
 impl CommandRunner for SystemRunner {
     fn run(&self, command: &PatchCommand) -> Result<String, String> {
-        let output = Command::new(&command.program)
-            .args(&command.args)
-            .current_dir(&command.cwd)
+        let mut child = Command::new(&command.program);
+        child.args(&command.args).current_dir(&command.cwd);
+        let output = quiet_command(&mut child)
             .output()
             .map_err(|e| format!("could not start {}: {e}", command.program.display()))?;
         if !output.status.success() {

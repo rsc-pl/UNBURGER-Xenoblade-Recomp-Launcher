@@ -9,7 +9,7 @@
 //!
 //! * identity is the game's `pc_id`: `1..=22` are the playable party rows of `DEF_PcList`, and
 //!   `0` is the player's Avatar, which has no `DEF_PcList` row;
-//! * a duplicate or alternate `DEF_PcList` row resolves to the canonical party row. The audited
+//! * a duplicate or alternate `DEF_PcList` row resolves to the canonical party row. The supported
 //!   2.0.0 data has one such row, `DEF_PCNPC_19` (row 50, UI 2854), a variant of the character at
 //!   row 11 that shares its text row and resolves to `pc_id` 11. Eligibility uses the canonical
 //!   character's row;
@@ -193,7 +193,7 @@ pub struct Character {
     pub source_row: u32,
     /// Alternate `DEF_PcList` rows that resolve to this character.
     pub variant_rows: Vec<u32>,
-    /// The canonical `npc_union` row id, equal to `pc_id` for the audited roster.
+    /// The canonical `npc_union` row id, equal to `pc_id` for the resolved party row.
     pub npc_id: u32,
     pub model_chr: String,
     pub model_mot: String,

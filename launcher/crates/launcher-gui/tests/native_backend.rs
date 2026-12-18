@@ -30,6 +30,8 @@ fn temp(tag: &str) -> PathBuf {
 fn write_native_install(root: &Path) {
     std::fs::write(root.join("xc2_boot"), b"\x7fELF\x02\x01\x01\x00native").unwrap();
     std::fs::write(root.join("xc2_boot.exe"), b"MZ").unwrap();
+    std::fs::create_dir_all(root.join("romfs")).unwrap();
+    std::fs::write(root.join("romfs/bf2.ard"), b"archive").unwrap();
 
     let build = root.join("build");
     std::fs::create_dir_all(&build).unwrap();

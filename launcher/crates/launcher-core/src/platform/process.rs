@@ -11,6 +11,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 use super::text::{quote_windows_arg, windows_command_line};
@@ -164,6 +165,20 @@ impl ManagedChild {
     pub fn terminate_tree(&mut self, grace: Duration) -> Result<(), ProcessError> {
         self.inner.terminate_tree(grace)
     }
+}
+
+/// Start a console-subsystem child without opening a console window on Windows.
+///
+/// The helper sets `CREATE_NO_WINDOW` (`0x0800_0000`) on Windows. Standard handles, pipes, output
+/// capture and exit status are unchanged. On other hosts it is a no-op.
+pub fn quiet_command(command: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
 }
 
 /// Build the Windows command line string for a spec. Only the textual quoting contract lives
@@ -1129,9 +1144,34 @@ mod imp {
     }
 }
 
+#[cfg(test)]
+mod spec_tests {
+    use super::*;
+
+    #[test]
+    fn process_spec_defaults_to_a_hidden_console() {
+        let spec = ProcessSpec::new("program", ".");
+        assert!(spec.create_no_window);
+        assert_eq!(spec.kill_policy, KillPolicy::KillTreeOnDrop);
+        assert_eq!(spec.stdin, StdioMode::Null);
+        assert_eq!(spec.stdout, StdioMode::Null);
+        assert_eq!(spec.stderr, StdioMode::Null);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_command_keeps_output_capture_on_non_windows() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf out; printf err >&2; exit 7"]);
+        let output = quiet_command(&mut command).output().unwrap();
+        assert_eq!(output.stdout, b"out");
+        assert_eq!(output.stderr, b"err");
+        assert_eq!(output.status.code(), Some(7));
+    }
 
     #[test]
     fn spawn_pipes_and_exit_status_are_observed() {

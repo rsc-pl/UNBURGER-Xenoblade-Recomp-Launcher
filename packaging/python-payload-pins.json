@@ -29,7 +29,11 @@
       "size": 1485316,
       "sha256": "273fd8d747d2e35c88f91450be51a603ecfaafb00d96d9f315dcb8689c86193e",
       "license_source": "capstone-5.0.9.dist-info/LICENSE.TXT",
-      "license_target": "licenses/capstone-LICENSE.TXT"
+      "license_target": "licenses/capstone-LICENSE.TXT",
+      "bundled_native_libraries": [
+        "capstone/lib/libcapstone.so"
+      ],
+      "bundled_library_note": "capstone/lib/libcapstone.so is the Capstone disassembly library built from the pinned capstone 5.0.9 release."
     },
     {
       "name": "lz4",
@@ -40,7 +44,9 @@
       "size": 1368257,
       "sha256": "451039b609b9a88a934800b5fc6ee401c89ad9c175abf2f4d9f8b2e4ef1afc64",
       "license_source": "lz4-4.4.5.dist-info/licenses/LICENSE",
-      "license_target": "licenses/lz4-LICENSE"
+      "license_target": "licenses/lz4-LICENSE",
+      "bundled_native_libraries": [],
+      "bundled_library_note": "The lz4 extension modules link the lz4 4.4.5 library sources built into the wheel."
     },
     {
       "name": "zstandard",
@@ -51,7 +57,58 @@
       "size": 5547173,
       "sha256": "8e735494da3db08694d26480f1493ad2cf86e99bdd53e8e9771b2752a5c0246a",
       "license_source": "zstandard-0.25.0.dist-info/licenses/LICENSE",
-      "license_target": "licenses/zstandard-LICENSE"
+      "license_target": "licenses/zstandard-LICENSE",
+      "bundled_native_libraries": [],
+      "bundled_library_note": "The zstandard extension modules link the zstd 1.5.7 sources built into the wheel."
+    },
+    {
+      "name": "pillow",
+      "version": "12.3.0",
+      "license": "MIT-CMU",
+      "wheel": "pillow-12.3.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/f7/62/de5bdd77d935331f4f802edc11e4d82950f642caad6cb2f949837b8560e2/pillow-12.3.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "size": 6937129,
+      "sha256": "0847a763afefb695bc912d7c131e7e0632d4edc1d8698f58ddabec8e46b8b6d3",
+      "license_source": "pillow-12.3.0.dist-info/licenses/LICENSE",
+      "license_target": "licenses/pillow-LICENSE",
+      "bundled_native_libraries": [
+        "pillow.libs/libXau-154567c4.so.6.0.0",
+        "pillow.libs/libavif-8a7f9d56.so.16.4.2",
+        "pillow.libs/libbrotlicommon-53534446.so.1.2.0",
+        "pillow.libs/libbrotlidec-7e5462ba.so.1.2.0",
+        "pillow.libs/libfreetype-9fc94c80.so.6.20.6",
+        "pillow.libs/libharfbuzz-172d1f63.so.0.61421.0",
+        "pillow.libs/libjpeg-31e2ca52.so.62.4.0",
+        "pillow.libs/liblcms2-dade1fbf.so.2.0.19",
+        "pillow.libs/liblzma-2be87c3e.so.5.8.3",
+        "pillow.libs/libopenjp2-b07f72ad.so.2.5.4",
+        "pillow.libs/libpng16-abb096d5.so.16.58.0",
+        "pillow.libs/libsharpyuv-0066295b.so.0.1.2",
+        "pillow.libs/libtiff-fc87e79d.so.6.2.0",
+        "pillow.libs/libwebp-51b0b3f7.so.7.2.0",
+        "pillow.libs/libwebpdemux-9fe2abcc.so.2.0.17",
+        "pillow.libs/libwebpmux-8fb1c9f6.so.3.1.2",
+        "pillow.libs/libxcb-ad31f5a3.so.1.1.0",
+        "pillow.libs/libzstd-44be1190.so.1.5.7"
+      ],
+      "bundled_library_note": "The pillow.libs shared libraries are the auditwheel-relocated dependencies of Pillow 12.3.0. Their upstream licences, including AOM, Brotli, FreeType, HarfBuzz, lcms2, libavif, libjpeg, liblzma, libpng, libtiff, libwebp, OpenJPEG, XAU and zstd, are reproduced in pillow-LICENSE."
+    },
+    {
+      "name": "numpy",
+      "version": "2.3.5",
+      "license": "BSD-3-Clause",
+      "wheel": "numpy-2.3.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/f5/10/ca162f45a102738958dcec8023062dad0cbc17d1ab99d68c4e4a6c45fb2b/numpy-2.3.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "size": 16597430,
+      "sha256": "11e06aa0af8c0f05104d56450d6093ee639e15f24ecf62d417329d06e522e017",
+      "license_source": "numpy-2.3.5.dist-info/LICENSE.txt",
+      "license_target": "licenses/numpy-LICENSE",
+      "bundled_native_libraries": [
+        "numpy.libs/libgfortran-040039e1-0352e75f.so.5.0.0",
+        "numpy.libs/libquadmath-96973f99-934c22de.so.0.0.0",
+        "numpy.libs/libscipy_openblas64_-fdde5778.so"
+      ],
+      "bundled_library_note": "numpy.libs/libscipy_openblas64_-fdde5778.so is OpenBLAS with LAPACK (BSD-3-Clause and BSD-3-Clause-Open-MPI). numpy.libs/libgfortran-040039e1-0352e75f.so.5.0.0 is the GCC Fortran runtime (GPL-3.0-or-later WITH GCC-exception-3.1) and numpy.libs/libquadmath-96973f99-934c22de.so.0.0.0 is libquadmath (LGPL-2.1-or-later). numpy-LICENSE reproduces these licences."
     }
   ],
   "nxrecomp": {
@@ -70,12 +127,26 @@
     "tree_bytes": 336256,
     "tree_sha256": "600bd099294676c71d0e159bf115125a1eda4c226438849f2813aa783a2c9576"
   },
-  "required_imports": ["capstone", "lz4.block", "zstandard", "nxrecomp"],
+  "required_imports": ["capstone", "lz4.block", "zstandard", "nxrecomp", "PIL", "numpy"],
   "license_notices": {
     "python_license": "tools/python/LICENSE.txt",
     "bundled_tools": "licenses/BUNDLED_TOOLS.txt",
     "python_license_copy": "licenses/PYTHON-PSF.txt",
     "nxrecomp_gpl": "licenses/nxrecomp-GPL-3.0.txt",
-    "nxrecomp_provenance": "licenses/NXRECOMP-PROVENANCE.txt"
+    "nxrecomp_provenance": "licenses/NXRECOMP-PROVENANCE.txt",
+    "dependency_provenance": "licenses/DEPENDENCY-PROVENANCE.txt",
+    "required": [
+      "tools/python/LICENSE.txt",
+      "licenses/BUNDLED_TOOLS.txt",
+      "licenses/PYTHON-PSF.txt",
+      "licenses/capstone-LICENSE.TXT",
+      "licenses/lz4-LICENSE",
+      "licenses/zstandard-LICENSE",
+      "licenses/pillow-LICENSE",
+      "licenses/numpy-LICENSE",
+      "licenses/nxrecomp-GPL-3.0.txt",
+      "licenses/NXRECOMP-PROVENANCE.txt",
+      "licenses/DEPENDENCY-PROVENANCE.txt"
+    ]
   }
 }

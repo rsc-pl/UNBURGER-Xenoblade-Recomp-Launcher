@@ -2462,6 +2462,8 @@ void Overlay::draw(const FrameInfo& f) {
             canvas.draw_list = ImGui::GetForegroundDrawList();
             canvas.font = ImGui::GetFont();
             canvas.ribbon_sink = &s.ribbon_sink;
+            canvas.has_scene_vp = f.has_scene_vp;
+            if (f.has_scene_vp) std::memcpy(canvas.scene_vp, f.scene_vp, sizeof canvas.scene_vp);
             cb(canvas);
         }
     }

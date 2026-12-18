@@ -1,8 +1,9 @@
 # Proton manager
 
 `launcher-core/src/proton_manager` manages an owned GE-Proton runner so the launcher does not need
-an externally installed Proton. It is optional: the native Linux backend never uses it, and a
-compatible external runner can still be selected explicitly.
+an externally installed Proton. It is optional: the native Linux backend never uses it, the native
+Windows backend does not use Proton, UMU or a Wine prefix, and a compatible external runner can
+still be selected explicitly.
 
 Official source: <https://github.com/GloriousEggroll/proton-ge-custom>.
 
@@ -13,7 +14,7 @@ Official source: <https://github.com/GloriousEggroll/proton-ge-custom>.
 | `mod.rs` | XDG roots, update policy, consent, errors |
 | `release.rs` | release parsing, stable selection, architecture asset selection, SHA-512 |
 | `http.rs` | `HttpTransport` trait, streaming `ureq` client, progress, cancel, resume |
-| `archive.rs` | gzip+tar extraction, path/symlink/hard-link rejection, payload validation, disk space |
+| `archive.rs` | gzip+tar extraction, path and link validation, payload validation, disk space |
 | `manager.rs` | staging, atomic install/update/remove, manifest, active/previous, rollback |
 | `session.rs` | `ProtonInstallSession`: worker thread, snapshot, consent, cancel |
 | `external.rs` | read-only discovery of external Proton builds |
@@ -38,28 +39,35 @@ Version ordering is numeric (`GE-Proton10-1` > `GE-Proton9-25` > `GE-Proton9-9`)
 `ReleaseCatalog::latest_stable()` returns the newest usable stable release, and `versions()` returns
 the newest-first list for the GUI. The release note body is shown read-only.
 
-## Download security
+## Download and install sequence
 
-1. Fetch the matching `.sha512sum` and require a 128-hex SHA-512 line.
+`install_release` performs these steps in order:
+
+1. Select the release asset and verify the release is stable and the version is a safe folder name.
 2. Check free space in the managed root: `3 × archive_size + 64 MiB` (archive, extraction and
-   reserve). Failure aborts before any file is created.
-3. Download to `<cache>/xenoblade-launcher/proton/downloads/<asset>.part`.
-4. Resume an existing partial file with `Range: bytes=<offset>-`. A server that ignores `Range`
-   (HTTP 200) restarts the file instead of appending a duplicate.
-5. Progress is `DownloadProgress { downloaded, total, resumed }`; the callback returns `Continue`
-   or `Cancel`. Cancellation keeps the partial file and returns `Cancelled`.
-6. Verify the SHA-512 of the completed `.part`. On mismatch, delete the partial file and return
+   reserve). Failure aborts before any network request or file is created.
+3. Ensure the managed directory layout exists.
+4. Fetch the matching `.sha512sum` and require a 128-hex SHA-512 line.
+5. If the complete archive already exists in the download cache, rehash it; when it matches the
+   published SHA-512, reuse it without downloading it again.
+6. Otherwise download to `<cache>/xenoblade-launcher/proton/downloads/<asset>.part`, resuming an
+   existing partial file with `Range: bytes=<offset>-`. A server that ignores `Range` (HTTP 200)
+   restarts the file instead of appending a duplicate. Progress is
+   `DownloadProgress { downloaded, total, resumed }`; the callback returns `Continue` or `Cancel`,
+   and cancellation keeps the partial file and returns `Cancelled`.
+7. Verify the SHA-512 of the completed `.part`. On mismatch, delete the partial file and return
    `ChecksumMismatch { expected, actual }`; the manifest and every installed runner stay untouched.
-7. Only a verified archive is moved into the download cache and extracted.
+8. Move the verified archive into the download cache, extract it through staging and commit the
+   runner.
 
 ## Staging and atomic install
 
-Extraction accepts regular files, directories, GNU long names and PAX `path` records. It rejects
-absolute paths, `..`, backslashes, empty names, symlinks, hard links, FIFOs, devices and unknown
-type flags. The staging tree is walked again after extraction.
-
-The payload root must contain `proton` and a non-empty `version`; `proton` is made executable. The
-validated payload is renamed to `runners/<version>`. When the same version is replaced, the old
+Extraction supports regular files, directories, GNU long names, PAX `path` and link records and
+validated internal links. Absolute or escaping paths, unsupported entry types and unsafe links are
+rejected. Before installation, the extracted tree is checked for dangling or out-of-root symlink
+targets. The payload root must contain `proton` and a non-empty `version`; `proton` is made
+executable. The validated payload is renamed to `runners/<version>`. When the same version is
+replaced, the old
 directory is moved aside first and restored if the rename or manifest write fails. The manifest is
 written to a temporary file in the same directory and renamed. Removal stages the directory to
 `.trash-*` and restores it if the manifest write fails.
@@ -112,8 +120,9 @@ shader/prefill wrappers, Setup and the GUI. Priority:
 4. Steam Proton only when the player explicitly selected the Steam backend;
 5. a plain `wine` fallback.
 
-A missing managed runner is never replaced by Steam behind the player's back. Without `umu-run`,
-the managed GE-Proton is used directly through its `proton` script.
+Steam Proton is selected only when requested explicitly. A missing managed runner does not
+trigger a fallback to Steam Proton. Without `umu-run`, the managed GE-Proton is used directly
+through its `proton` script.
 
 The prefix is per install and lives inside it: `WINEPREFIX=<install>/compatdata/pfx` and
 `STEAM_COMPAT_DATA_PATH=<install>/compatdata`. An explicit advanced `WINEPREFIX` overrides the
@@ -140,10 +149,11 @@ Play/Setup/prefill, plus a managed GE-Proton download card with progress and one
 release. The managed-runner card reports the update mode, policy decision, available version and
 manifest path.
 
-Discover, install and cancel are enabled only with an explicit install root, network allowed
-(`XC2_OFFLINE` unset), no running worker or game and, for install, a fetched catalog with a
-selected release. Every disabled state names its cause. Switching, rollback and pruning remain
-policy-gated APIs; the page does not add buttons for them.
+Checking and installing releases require a selected installation, network access (`XC2_OFFLINE`
+unset) and no active game or Proton operation. Installation also requires a fetched catalog with
+a selected release. Cancel is available during an active operation; cancellation is handled at
+the supported checkpoints. Every disabled state names its cause. Switching, rollback and pruning
+remain policy-gated APIs; the page does not add buttons for them.
 
 `install_with_consent` refuses without granted consent or while a game is running. The snapshot
 exposes running, state, message, releases, selected version, installed runner, manifest and error.

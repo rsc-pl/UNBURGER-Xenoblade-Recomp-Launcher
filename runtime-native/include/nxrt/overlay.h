@@ -60,6 +60,8 @@ struct HudCanvas {
     void* draw_list = nullptr;
     void* font = nullptr;
     void* ribbon_sink = nullptr;
+    bool has_scene_vp = false;
+    float scene_vp[16] = {};
 
     void rect_filled(float x0, float y0, float x1, float y1, uint32_t rgba, float rounding = 0.f) const;
     void rect_filled_hgrad(float x0, float y0, float x1, float y1, uint32_t rgba_left, uint32_t rgba_right) const;

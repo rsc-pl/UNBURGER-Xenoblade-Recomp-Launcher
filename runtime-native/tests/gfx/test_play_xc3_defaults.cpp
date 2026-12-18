@@ -5,17 +5,23 @@
 // every key was hardcoded (no F1 rebinding, no d-pad, no mouse camera). The scenarios here pin what a fresh install gets
 // and what an existing controls.ini written by the old boot (defaults_rev = 3, empty [bindings.*]) is migrated to, so a
 // later edit to the text or the additions cannot silently remove the scheme again.
-#include <SDL3/SDL_scancode.h>
+#include <SDL3/SDL.h>
 
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
+#include "nxrt/config.h"
 #include "nxrt/game.h"
 #include "nxrt/input_source.h"
+#include "nxrt/platform.h"
+#include "nxrt/play.h"
 #include "play/play_engine.h"
 #include "play/play_types.h"
 #include "test_framework.h"
 
+#include "../../games/xc3ns2/xc3ns2_game.h"
 #include "../../games/xc3ns2/xc3ns2_play_defaults.h"
 
 NXTEST_GROUP(play_xc3_defaults)
@@ -231,4 +237,77 @@ NXTEST(a_file_at_revision_4_is_not_migrated_again) {
     CHECK(act_at(s, "W", Ctx::All) == Act::MoveForward);
     CHECK(act_at(s, "E", Ctx::All) == Act::kCount);
     CHECK_EQ(bindings_in(s, Ctx::All), 1);
+}
+
+// The XB3 scene pin uses [am] resolution's output height. An empty or unparsable value is the
+// console's docked 1080p default, not the window pixel height; the NVN quality state uses the
+// same 1080 fallback, so the two cannot disagree on a fresh install whose ini has no [am] key.
+NXTEST(output_height_uses_am_resolution_and_falls_back_to_1080) {
+    struct ConfigReset {
+        ~ConfigReset() { nxrt::config_clear(); }
+    } reset;
+    Xc3Game game;
+    nxrt::config_load_string("[am]\nresolution = 3840x2160\n");
+    CHECK_EQ(nxrt::play::render_output_height(), 2160);
+    nxrt::games::xc3ns2::SceneSize out = nxrt::games::xc3ns2::output_size_for_config();
+    CHECK_EQ(out.width, 3840u);
+    CHECK_EQ(out.height, 2160u);
+
+    nxrt::config_load_string("[am]\nresolution = 2560x1440\n");
+    CHECK_EQ(nxrt::play::render_output_height(), 1440);
+    out = nxrt::games::xc3ns2::output_size_for_config();
+    CHECK_EQ(out.width, 2560u);
+    CHECK_EQ(out.height, 1440u);
+
+    nxrt::config_load_string("[am]\nresolution =\n");
+    CHECK_EQ(nxrt::play::render_output_height(), 1080);
+    out = nxrt::games::xc3ns2::output_size_for_config();
+    CHECK_EQ(out.width, 1920u);
+    CHECK_EQ(out.height, 1080u);
+
+    nxrt::config_clear();
+    const auto controls_dir =
+        std::filesystem::temp_directory_path() / "nxrt_play_xc3_output_height_test";
+    std::error_code controls_ec;
+    std::filesystem::create_directories(controls_dir, controls_ec);
+    const auto controls_path = controls_dir / "controls.ini";
+    nxrt::config_set("play", "controls", controls_path.string().c_str());
+    {
+        std::ofstream controls(controls_path, std::ios::trunc);
+        controls << "[meta]\ndefaults_rev = 3\n[bindings.all]\n";
+    }
+    // Offscreen video only: this test opens a hidden window and must not attach to a desktop session.
+    SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+    REQUIRE(nxrt::platform::init());
+    nxrt::platform::WindowDesc wd;
+    wd.title = "xc3-output-height";
+    wd.width = 1600;
+    wd.height = 900;
+    wd.hidden = true;
+    if (!nxrt::platform::create_window(wd)) {
+        nxrt::platform::shutdown();
+        ::nxtest::skip("an offscreen SDL window is not available on this host");
+        return;
+    }
+    nxrt::play::StartOptions options;
+    options.window = true;
+    options.overlay = false;
+    if (!nxrt::play::start(options)) {
+        nxrt::platform::destroy_window();
+        nxrt::platform::shutdown();
+        ::nxtest::skip("play mode cannot start without a window on this host");
+        return;
+    }
+    int pw = 0, ph = 0;
+    nxrt::platform::pixel_size(&pw, &ph);
+    CHECK(pw > 0 && ph > 0);
+    // With no `[am] resolution` entry and a live window, the output height is the docked 1080
+    // default, not the window's pixel height.
+    CHECK_EQ(nxrt::play::render_output_height(), 1080);
+    out = nxrt::games::xc3ns2::output_size_for_config();
+    CHECK_EQ(out.width, 1920u);
+    CHECK_EQ(out.height, 1080u);
+    nxrt::play::stop();
+    nxrt::platform::destroy_window();
+    nxrt::platform::shutdown();
 }

@@ -40,6 +40,7 @@ pub mod native_artifacts;
 pub mod native_build;
 pub mod native_link;
 pub mod native_runtime;
+pub mod native_windows;
 pub mod nup_session;
 pub mod orchestrator;
 pub mod prepare_signature;
@@ -47,6 +48,7 @@ pub(crate) mod provenance;
 pub mod session;
 pub mod shader;
 pub mod shader_census;
+pub mod target_ready;
 pub mod venv;
 pub mod xb1;
 pub mod xb3;
@@ -75,7 +77,10 @@ pub use import::{
     plan_import, AbiCheck, ExistingInstall, ImportPlan, ManifestState, MigrationNeed,
     PACKAGE_PAYLOAD_DIRS,
 };
-pub use install_input::{restore as restore_install_input, InstallInputState};
+pub use install_input::{
+    restore as restore_install_input, restore_for_target as restore_install_input_for_target,
+    InstallInputState,
+};
 pub use maintenance::{
     for_failure as maintenance_for_failure, MaintenanceAction, MaintenanceScope,
 };
@@ -111,6 +116,10 @@ pub use shader::{
     harness_wrapper_path, installed_harness_path, preflight as shader_preflight,
     proton_runner_path, resolve as resolve_shader_harness, shader_environment, ShaderBackend,
     ShaderHarness, ShaderHarnessError, ShaderHarnessInputs, ShaderPreflight,
+};
+pub use target_ready::{
+    executable_path as target_executable_path, lift_ready as target_lift_ready,
+    link_ready as target_link_ready, manifest_path as target_manifest_path,
 };
 pub use venv::{
     bundled_managed_python, command_plan, configure_nxrecomp, elf_glibc_requirement, ensure_venv,
@@ -401,6 +410,9 @@ pub enum SetupEngineId {
     UpstreamPython,
     /// Native-hosted link adapter (`native_link`), still targeting the Windows PE.
     NativeLinux,
+    /// Launcher-hosted native Windows Setup: managed Windows Python and Zig, a per-title lift,
+    /// and a Zig `x86_64-windows-gnu` link against the package runtime import library.
+    NativeWindows,
 }
 
 /// One method per implementation. The GUI calls this, not a script path.

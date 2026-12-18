@@ -10,12 +10,18 @@
 #include "nxrt/win_compat.h"
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <list>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace nxrt {
 namespace {
@@ -23,6 +29,8 @@ namespace {
 constexpr size_t kMaxMessage = 2000;     // longer messages are cut to this many bytes and get "..."
 constexpr size_t kFormatBuffer = 4096;   // vsnprintf target; anything longer is cut anyway
 constexpr unsigned kFlushEvery = 100;    // lines between flushes for Info and below
+constexpr size_t kMaxTrackedRepeats = 1024;   // most recently seen level/tag/message keys kept for repetition counting
+constexpr uint64_t kRepeatReportEvery = 4096; // additional suppressed occurrences per key between cumulative summaries
 constexpr char kLevelLetters[] = "EWIDT";
 constexpr int kLevelCount = 5;
 
@@ -41,6 +49,28 @@ uint64_t g_counts[kLevelCount] = {};
 unsigned g_since_flush = 0;
 long long g_freq = 1;
 long long g_t0 = 0;         // QueryPerformanceCounter at log_init
+
+// Repeated-line tracking: the first occurrence of each key is written normally; later occurrences
+// with the same level, tag and formatted, truncated message are counted and share the key across
+// threads. A cumulative summary for the entry is written after 4096 additional suppressed
+// occurrences, when an entry with pending repeats is evicted, or on flush or shutdown
+// (reinitialising clears the table without flushing pending summaries). The table keeps up
+// to 1024 recently seen keys.
+// Messages are compared after newline replacement and the 2000-byte truncation limit, so distinct
+// long messages that differ only past that limit share a key. There is no wall-clock reporting
+// period and no total log-file size limit.
+struct RepeatEntry {
+    std::string key;
+    std::string tag;
+    std::string msg;
+    int level = 0;
+    uint64_t sequence = 0;
+    uint64_t suppressed = 0;   // identical lines not written after the first
+    uint64_t reported = 0;     // suppressed lines already included in a summary line
+};
+std::list<RepeatEntry> g_repeats;   // most recently seen at the front
+std::unordered_map<std::string, std::list<RepeatEntry>::iterator> g_repeat_index;
+uint64_t g_repeat_sequence = 0;
 
 thread_local char t_name[64] = {};
 
@@ -99,6 +129,9 @@ void apply(const Resolved& r, bool only_if_uninit) {
     g_stderr_all = r.stderr_all;
     std::memset(g_counts, 0, sizeof g_counts);
     g_since_flush = 0;
+    g_repeats.clear();
+    g_repeat_index.clear();
+    g_repeat_sequence = 0;
 
     LARGE_INTEGER freq{}, now{};
     QueryPerformanceFrequency(&freq);
@@ -124,6 +157,80 @@ double seconds_since_init_locked() {
     return static_cast<double>(now.QuadPart - g_t0) / static_cast<double>(g_freq);
 }
 
+std::string repeat_key(int li, const char* tag, const std::string& msg) {
+    const char* t = tag ? tag : "";
+    std::string key;
+    key.reserve(msg.size() + std::strlen(t) + 3);
+    key.push_back(static_cast<char>(li));
+    key.push_back('\0');
+    key += t;
+    key.push_back('\0');
+    key += msg;
+    return key;
+}
+
+std::string repeat_summary_text(const RepeatEntry& e) {
+    std::string text = "repeated " + std::to_string(e.suppressed) + " times: ";
+    if (!e.tag.empty()) {
+        text += e.tag;
+        text += ": ";
+    }
+    text += e.msg;
+    return text;
+}
+
+// Caller holds g_mu. Builds the full prefix for the emitting thread and writes one line to every
+// active destination (file, stderr mirror, test sink).
+void emit_line_locked(int li, const char* tag, const std::string& msg) {
+    char prefix[256];
+    std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
+                  static_cast<unsigned long>(GetCurrentThreadId()), t_name[0] ? t_name : "-");
+    std::string line;
+    line.reserve(256 + msg.size());
+    line = prefix;
+    line += tag ? tag : "";
+    line += ": ";
+    line += msg;
+
+    g_counts[li]++;
+    if (g_file) {
+        std::fwrite(line.data(), 1, line.size(), g_file);
+        std::fputc('\n', g_file);
+        if (li <= static_cast<int>(LogLevel::Warn) || ++g_since_flush >= kFlushEvery) {
+            std::fflush(g_file);
+            g_since_flush = 0;
+        }
+    }
+    if (g_to_stderr && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+    if (g_sink) g_sink(static_cast<LogLevel>(li), line.c_str(), g_sink_user);
+}
+
+struct RepeatSummary {
+    int level;
+    uint64_t sequence;
+    std::string text;
+};
+
+std::vector<RepeatSummary> pending_repeat_summaries_locked() {
+    std::vector<RepeatSummary> out;
+    for (RepeatEntry& e : g_repeats) {
+        if (e.suppressed <= e.reported) continue;
+        out.push_back({e.level, e.sequence, repeat_summary_text(e)});
+        e.reported = e.suppressed;
+    }
+    std::sort(out.begin(), out.end(), [](const RepeatSummary& a, const RepeatSummary& b) {
+        return a.sequence < b.sequence;
+    });
+    return out;
+}
+
+void flush_repeat_summaries_locked() {
+    std::vector<RepeatSummary> summaries = pending_repeat_summaries_locked();
+    for (const RepeatSummary& s : summaries) emit_line_locked(s.level, "log", s.text);
+}
+
 }  // namespace
 
 void log_init(const LogOptions& opt) {
@@ -131,8 +238,13 @@ void log_init(const LogOptions& opt) {
     apply(r, false);
 }
 
+// Emits pending repeat summaries, clears tracking, then flushes and closes the file.
 void log_shutdown() {
     std::lock_guard<std::recursive_mutex> g(g_mu);
+    flush_repeat_summaries_locked();
+    g_repeats.clear();
+    g_repeat_index.clear();
+    g_repeat_sequence = 0;
     if (g_file) {
         std::fflush(g_file);
         std::fclose(g_file);
@@ -144,6 +256,7 @@ void log_shutdown() {
 
 void log_flush() {
     std::lock_guard<std::recursive_mutex> g(g_mu);
+    flush_repeat_summaries_locked();
     if (g_file) std::fflush(g_file);
 }
 
@@ -231,27 +344,44 @@ void logv(LogLevel l, const char* tag, const char* fmt, va_list ap) {
     }
 
     std::lock_guard<std::recursive_mutex> g(g_mu);
-    char prefix[256];
-    std::snprintf(prefix, sizeof prefix, "[%10.6f %c t%lu %s] ", seconds_since_init_locked(), kLevelLetters[li],
-                  static_cast<unsigned long>(GetCurrentThreadId()), t_name[0] ? t_name : "-");
-    std::string line = prefix;
-    line += tag ? tag : "";
-    line += ": ";
-    line += msg;
-
-    g_counts[li]++;
-    if (g_file) {
-        std::fwrite(line.data(), 1, line.size(), g_file);
-        std::fputc('\n', g_file);
-        if (li <= static_cast<int>(LogLevel::Warn) || ++g_since_flush >= kFlushEvery) {
-            std::fflush(g_file);
-            g_since_flush = 0;
+    // Repetition is keyed by level, tag and the formatted message after newline replacement and truncation.
+    const std::string key = repeat_key(li, tag, msg);
+    auto found = g_repeat_index.find(key);
+    if (found != g_repeat_index.end()) {
+        auto entry_it = found->second;
+        if (entry_it != g_repeats.begin()) g_repeats.splice(g_repeats.begin(), g_repeats, entry_it);
+        RepeatEntry& entry = *entry_it;
+        entry.suppressed++;
+        if (entry.suppressed - entry.reported >= kRepeatReportEvery) {
+            const int level = entry.level;
+            std::string summary = repeat_summary_text(entry);
+            entry.reported = entry.suppressed;
+            emit_line_locked(level, "log", summary);
         }
+        return;
     }
-    if (g_to_stderr && (g_stderr_all || li <= static_cast<int>(LogLevel::Warn))) {
-        std::fprintf(stderr, "%s\n", line.c_str());
+
+    std::string evicted_summary;
+    int evicted_level = 0;
+    if (g_repeats.size() >= kMaxTrackedRepeats) {
+        auto last = std::prev(g_repeats.end());
+        if (last->suppressed > last->reported) {
+            evicted_level = last->level;
+            evicted_summary = repeat_summary_text(*last);
+        }
+        g_repeat_index.erase(last->key);
+        g_repeats.erase(last);
     }
-    if (g_sink) g_sink(l, line.c_str(), g_sink_user);
+    RepeatEntry entry;
+    entry.key = key;
+    entry.tag = tag ? tag : "";
+    entry.msg = msg;
+    entry.level = li;
+    entry.sequence = ++g_repeat_sequence;
+    g_repeats.push_front(std::move(entry));
+    g_repeat_index.emplace(g_repeats.front().key, g_repeats.begin());
+    if (!evicted_summary.empty()) emit_line_locked(evicted_level, "log", evicted_summary);
+    emit_line_locked(li, tag, msg);
 }
 
 void logf(LogLevel l, const char* tag, const char* fmt, ...) {

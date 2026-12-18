@@ -15,6 +15,6 @@ struct ModEntry {
     const uint32_t *abi;   // the ABI version the module was lifted against
 };
 
-// Called by the exe before xc2_rt_main. The table has to outlive the call (a static array in the exe is fine).
+// Called by the exe before xc3_rt_main. The table has to outlive the call (a static array in the exe is fine).
 // The DLL exports it (see xc2_rt.def); the exe imports it from there.
-extern "C" void xc2_rt_set_modules(const ModEntry *mods, int count);
+extern "C" void xc3_rt_set_modules(const ModEntry *mods, int count);

@@ -119,8 +119,10 @@ std::mutex g_cache_mu;
 std::atomic<bool> g_cache_ready{false};
 std::atomic<bool> g_gpl_cache_ready{false};
 std::atomic<bool> g_cache_save_on{true};
-std::shared_mutex g_cache_rw_mu;   // shared by pipeline compiles, exclusive for vkGetPipelineCacheData & shutdown
-std::mutex g_save_mu;              // serialises writing pipeline_cache.bin.tmp -> pipeline_cache.bin
+std::shared_mutex g_cache_rw_mu;        // persisted cache: shared by pipeline compiles, exclusive for vkGetPipelineCacheData and shutdown
+std::shared_mutex g_gpl_cache_rw_mu;    // pipeline-library cache: separate so a persisted-cache save never blocks parts or links
+std::mutex g_save_mu;                   // serialises writing pipeline_cache.bin.tmp -> pipeline_cache.bin
+std::atomic<uint64_t> g_nocache_creates{0};   // persisted-cache creations that ran without the cache while a save held g_cache_rw_mu
 
 std::string trim_lower(std::string s) {
     auto not_ws = [](unsigned char c) { return !std::isspace(c); };
@@ -189,38 +191,54 @@ void ensure_gpl_cache() {
     g_gpl_cache_tried = true;
     VkPipelineCacheCreateInfo ci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     vkCreatePipelineCache(vkdev(), &ci, nullptr, &g_gpl_cache);
-    if (g_gpl_cache != VK_NULL_HANDLE && g_cache != VK_NULL_HANDLE) {
+    if (g_gpl_cache != VK_NULL_HANDLE) {
+        // Same lock order as pipeline_shutdown: the persisted cache first, then the library cache.
         std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu);
-        vkMergePipelineCaches(vkdev(), g_gpl_cache, 1, &g_cache);
+        std::unique_lock<std::shared_mutex> gpl_lk(g_gpl_cache_rw_mu);
+        if (g_gpl_cache != VK_NULL_HANDLE && g_cache != VK_NULL_HANDLE) vkMergePipelineCaches(vkdev(), g_gpl_cache, 1, &g_cache);
     }
     g_gpl_cache_ready.store(true, std::memory_order_release);
 }
 
-void save_cache() {
-    if (!g_cache_save_on.load(std::memory_order_relaxed) || g_cache_path.empty()) return;
+// nonblocking: the periodic saver gives up when a pipeline creation holds the cache shared instead of queuing as an
+// exclusive writer; the dirty counters stay set for the next attempt. Returns false only when that attempt was skipped.
+bool save_cache(bool nonblocking) {
+    if (!g_cache_save_on.load(std::memory_order_relaxed) || g_cache_path.empty()) return true;
     NXFT("pipe.cache.save");
+    const auto started = std::chrono::steady_clock::now();
     std::vector<char> data;
     size_t n = 0;
     std::string path;
+    uint64_t nocache = 0;
+    double lock_ms = 0.0;
     {
-        std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu);
-        if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed)) return;
+        std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu, std::defer_lock);
+        if (nonblocking) {
+            if (!lk.try_lock()) return false;
+        } else {
+            lk.lock();
+        }
+        if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed)) return true;
+        const auto locked = std::chrono::steady_clock::now();
+        g_nocache_creates.store(0, std::memory_order_relaxed);
         g_cache_dirty.store(false);
         g_cache_force_save.store(false);
         g_new_since_save.store(0);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return;
+        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, nullptr) != VK_SUCCESS || !n) return true;
         data.resize(n);
-        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data()) != VK_SUCCESS || !n) return;
+        if (vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data()) != VK_SUCCESS || !n) return true;
         path = g_cache_path;
+        nocache = g_nocache_creates.load(std::memory_order_relaxed);
+        lock_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - locked).count();
     }
     std::lock_guard<std::mutex> save_lk(g_save_mu);
     // written to a temporary file and renamed, so a process that ends in the middle of it leaves the old cache intact
-        const std::string tmp = path + ".tmp";
+    const std::string tmp = path + ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        if (!f) return;
+        if (!f) return true;
         f.write(data.data(), static_cast<std::streamsize>(n));
-        if (!f) return;
+        if (!f) return true;
     }
     if (n >= (64u << 20)) g_cache_big.store(true, std::memory_order_relaxed);
     std::error_code ec;
@@ -229,6 +247,10 @@ void save_cache() {
         std::filesystem::remove(path, ec);
         std::filesystem::rename(tmp, path, ec);
     }
+    const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    NXLOG_I(kTag, "pipeline cache saved: %zu bytes in %.1f ms (held the cache lock %.1f ms, %llu pipeline creation(s) without the cache during the save)", n,
+            total_ms, lock_ms, static_cast<unsigned long long>(nocache));
+    return true;
 }
 
 }  // namespace
@@ -248,10 +270,29 @@ bool pipeline_cache_dirty() {
     if (!g_cache_dirty.load(std::memory_order_relaxed)) return false;
     return !g_cache_big.load(std::memory_order_relaxed) || g_new_since_save.load(std::memory_order_relaxed) >= 3000;
 }
-void pipeline_cache_save() { save_cache(); }
+void pipeline_cache_save() { save_cache(false); }
+// The background saver uses this: false when active compiles held the cache and the save was skipped.
+bool pipeline_cache_save_periodic() { return save_cache(true); }
+
+struct PipelineCacheTestLock::Impl {
+    std::shared_mutex* mu;
+    bool exclusive;
+    Impl(PipelineCacheTestLock::Cache cache, bool ex)
+        : mu(cache == PipelineCacheTestLock::Cache::Library ? &g_gpl_cache_rw_mu : &g_cache_rw_mu), exclusive(ex) {
+        if (exclusive) mu->lock();
+        else mu->lock_shared();
+    }
+    ~Impl() {
+        if (exclusive) mu->unlock();
+        else mu->unlock_shared();
+    }
+};
+PipelineCacheTestLock::PipelineCacheTestLock(Cache cache, bool exclusive) : impl_(std::make_unique<Impl>(cache, exclusive)) {}
+PipelineCacheTestLock::~PipelineCacheTestLock() = default;
+bool PipelineCacheTestLock::held() const { return impl_ != nullptr; }
 // The write at the end of a session: skipped when the cache is the big one of a preparation and little was added.
 void pipeline_cache_flush() {
-    if (g_cache_force_save.load(std::memory_order_relaxed) || !g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
+    if (g_cache_force_save.load(std::memory_order_relaxed) || !g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache(false);
 }
 
 bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
@@ -1107,6 +1148,34 @@ void note_pipeline_created(double ms, const char* what, bool persisted) {
     NXLOG_D(kTag, "%s created in %.1f ms", what, ms);
 }
 
+// A pipeline creation reads the cache it was given. The library cache has its own lock; the persisted cache uses
+// try_lock_shared so an in-progress save never blocks a compile, which then runs without a cache.
+struct CacheReadAccess {
+    std::shared_lock<std::shared_mutex> lk;
+    VkPipelineCache cache = VK_NULL_HANDLE;
+
+    explicit CacheReadAccess(VkPipelineCache requested) {
+        if (requested == VK_NULL_HANDLE) return;
+        if (requested == g_gpl_cache) {
+            lk = std::shared_lock<std::shared_mutex>(g_gpl_cache_rw_mu);
+            cache = requested;
+            return;
+        }
+        if (requested == g_cache) {
+            lk = std::shared_lock<std::shared_mutex>(g_cache_rw_mu, std::defer_lock);
+            if (lk.try_lock()) {
+                cache = requested;
+            } else {
+                g_nocache_creates.fetch_add(1, std::memory_order_relaxed);
+            }
+            return;
+        }
+        // A cache handle this module did not create keeps the previous conservative serialisation.
+        lk = std::shared_lock<std::shared_mutex>(g_cache_rw_mu);
+        cache = requested;
+    }
+};
+
 VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* gi, VkPipeline* out) {
     compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
     const uint64_t t0 = nxrt::hitch_ticks();
@@ -1117,9 +1186,8 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
     if (gi->stageCount) stages.assign(gi->pStages, gi->pStages + gi->stageCount);
     for (size_t i = 0; i < stages.size(); ++i) configure_guest_subgroup(stages[i], sizes[i]);
     info.pStages = stages.data();
-    std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
-    if (cache != VK_NULL_HANDLE) cache_lk.lock();
-    const VkResult r = vkCreateGraphicsPipelines(dev, cache, 1, &info, nullptr, out);
+    CacheReadAccess access(cache);
+    const VkResult r = vkCreateGraphicsPipelines(dev, access.cache, 1, &info, nullptr, out);
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
     return r;
@@ -1128,9 +1196,8 @@ VkResult create_graphics_pipeline_tracked(VkDevice dev, VkPipelineCache cache, c
 VkResult create_compute_pipeline_tracked(VkDevice dev, VkPipelineCache cache, const VkComputePipelineCreateInfo* ci, VkPipeline* out) {
     compiles_in_flight().fetch_add(1, std::memory_order_relaxed);
     const uint64_t t0 = nxrt::hitch_ticks();
-    std::shared_lock<std::shared_mutex> cache_lk(g_cache_rw_mu, std::defer_lock);
-    if (cache != VK_NULL_HANDLE) cache_lk.lock();
-    const VkResult r = vkCreateComputePipelines(dev, cache, 1, ci, nullptr, out);
+    CacheReadAccess access(cache);
+    const VkResult r = vkCreateComputePipelines(dev, access.cache, 1, ci, nullptr, out);
     if (nxrt::hitch_on_render_thread()) nxrt::hitch_phase_add(nxrt::kHpRenderPipeline, nxrt::hitch_ticks() - t0);
     compiles_in_flight().fetch_sub(1, std::memory_order_relaxed);
     return r;
@@ -2132,7 +2199,7 @@ void pipeline_shutdown() {
     VkDevice d = vkdev();
     prewarm_shutdown();
     gpl_stop();
-    if (!g_cache_big || g_new_since_save.load() >= 300) save_cache();
+    if (!g_cache_big || g_new_since_save.load() >= 300) save_cache(false);
     for (auto& [h, bucket] : g_gfx)
         for (auto& e : bucket) {
             if (e.second) vkDestroyPipeline(d, e.second, nullptr);
@@ -2167,7 +2234,9 @@ void pipeline_shutdown() {
     if (g_driver_const_made) device().destroy_buffer(g_driver_const);
     g_driver_const_made = false;
     {
-        std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu);
+        // Same lock order as ensure_gpl_cache: the persisted cache first, then the library cache.
+        std::unique_lock<std::shared_mutex> cache_lk(g_cache_rw_mu);
+        std::unique_lock<std::shared_mutex> gpl_lk(g_gpl_cache_rw_mu);
         if (g_cache) vkDestroyPipelineCache(d, g_cache, nullptr);
         if (g_gpl_cache) vkDestroyPipelineCache(d, g_gpl_cache, nullptr);
         g_cache = VK_NULL_HANDLE;
@@ -2180,6 +2249,7 @@ void pipeline_shutdown() {
         g_cache_dirty.store(false);
         g_cache_force_save.store(false);
         g_new_since_save.store(0);
+        g_nocache_creates.store(0, std::memory_order_relaxed);
         g_cache_path.clear();
     }
     g_pipeline_count.sub(g_pipeline_count.get());

@@ -104,7 +104,7 @@ bool load_character_catalog(const std::filesystem::path& install_root, Character
 bool load_character_names(const std::filesystem::path& install_root,
                           std::map<uint32_t, std::string>* out, DataError* error);
 
-// Hashes of the audited formats, exposed for the synthetic fixtures.
+// Hash helpers used by the supported BDAT format, exposed for the synthetic fixtures.
 uint32_t murmur3(const void* data, std::size_t size);
 uint64_t xxh64(const void* data, std::size_t size);
 

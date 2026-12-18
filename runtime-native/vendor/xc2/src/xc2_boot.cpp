@@ -23,6 +23,7 @@
 #include <string>
 
 #include "nxrt/config.h"
+#include "nxrt/display_plan.h"
 #include "nxrt/diag.h"
 #include "nxrt/extras.h"
 #include "nxrt/render_quality.h"
@@ -62,6 +63,7 @@
 #include "xc2ns2/xc2ns2_game.h"
 #include "xc2_modules.h"
 #include "xc2_gfx_enhance.h"
+#include "xc2_gfx_enhance_logic.h"
 #include "xc2_nav_overlay.h"
 #include "xc2_party_overlay.h"
 #include "xc2_party_switch.h"
@@ -351,26 +353,10 @@ static const nxrt::play::GameToggle kXc2Toggles[] = {
         "Wardrobe off (outfits follow the game)",
         true,
     },
-    {
-        "draw_dist",
-        "xc2",
-        "draw_distance",
-        false,
-        "高画质视距增强（LOD / NPC）",
-        "Extended draw distance (LOD / NPCs)",
-        "开启：提高地形模型与道具的 LOD 距离（含 360 米防远景过载上限），并提高 NPC/人群/实体的生成与消失距离（[xc2] lod_dist_mult / npc_dist_mult）。"
-        "防隐身保护下城镇 NPC 带池保护；写入 [xc2] draw_distance，实时生效。",
-        "On: scales model and prop LOD distances (with a 360 m smart cap) and the NPC / crowd / entity spawn and despawn distances ([xc2] lod_dist_mult / npc_dist_mult). "
-        "Town NPC pools are guarded; writes [xc2] draw_distance, applies live.",
-        "高画质视距增强已开启",
-        "Extended draw distance on",
-        "高画质视距增强已关闭（原版视距）",
-        "Extended draw distance off (stock)",
-        true,
-    },
 };
 
 static const nxrt::play::GameDefaults& xc2_play_defaults() {
+    static std::vector<nxrt::play::GameChoice> combined_choices;
     static const nxrt::play::GameDefaults d = [] {
         nxrt::play::GameDefaults g;
         g.settings_text = kXc2SettingsText;
@@ -382,7 +368,15 @@ static const nxrt::play::GameDefaults& xc2_play_defaults() {
         g.change_count = static_cast<unsigned>(sizeof kXc2Changes / sizeof kXc2Changes[0]);
         g.toggles = kXc2Toggles;
         g.toggle_count = static_cast<unsigned>(sizeof kXc2Toggles / sizeof kXc2Toggles[0]);
-        g.choices = xc2::wardrobe::f1_choices(&g.choice_count);
+        unsigned wardrobe_count = 0, draw_count = 0;
+        const nxrt::play::GameChoice* wardrobe_choices = xc2::wardrobe::f1_choices(&wardrobe_count);
+        const nxrt::play::GameChoice* draw_choices = xc2::gfx_enhance::f1_choices(&draw_count);
+        combined_choices.clear();
+        combined_choices.reserve(wardrobe_count + draw_count);
+        if (wardrobe_choices) combined_choices.insert(combined_choices.end(), wardrobe_choices, wardrobe_choices + wardrobe_count);
+        if (draw_choices) combined_choices.insert(combined_choices.end(), draw_choices, draw_choices + draw_count);
+        g.choices = combined_choices.empty() ? nullptr : combined_choices.data();
+        g.choice_count = static_cast<unsigned>(combined_choices.size());
         return g;
     }();
     return d;
@@ -624,7 +618,8 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     // The gain is the F1 page's [mouse] stick_scale (controls.ini), read live so its slider needs no restart.
     static const bool mouse_invert_y = nxrt::config_get_bool("xc2", "mouse_invert_y", false);
     static bool mouse_held = false;
-    const bool want_mouse = mouse_cam && own != nullptr && focused && !menu_blocked;
+    const bool cursor_wanted = nxrt::play::overlay_wants_cursor();
+    const bool want_mouse = mouse_cam && own != nullptr && focused && !menu_blocked && !cursor_wanted;
     if (want_mouse != mouse_held) {
         mouse_held = want_mouse;
         nxrt::play::set_external_mouse_capture(mouse_held);
@@ -1308,12 +1303,45 @@ static std::atomic<uint32_t> g_mpf_check_calls_last{0};
 static std::atomic<int> g_mpf_stream_last_load_m{-1};
 constexpr uint32_t kMpfOrigAllocSize = 0x2e5a20u;
 constexpr uint32_t kMpfOrigPoolBytes = 0x2c0000u;
-constexpr uint32_t kMpfExpandedPoolBytes = 0x6000000u;   // 96 MiB (34.1x vanilla, resists long-run fragmentation)
+constexpr uint32_t kMpfExpandedPoolBytes = 0x3000000u;   // 48 MiB (17.5x vanilla; fits under mirror_capture's 64 MiB bind cap)
 constexpr uint32_t kMpfExpandedVisListBytes = 0x200000u; // 2 MiB (16x vanilla 128 KiB vis list at mgr+15632)
+constexpr float kGrassBladeMaxRadius = 150.0f;   // the contributor's tested limit for 5 m cells
 static std::atomic<uint32_t> g_mpf_pool_bytes{kMpfOrigPoolBytes};
+static thread_local bool g_tl_mpf_alloc_expanded = false;
+// Pool of the live DrMdoCtlMpfAutoMgr: -1 none yet, 0 vanilla, 1 expanded.
+static std::atomic<int> g_mpf_pool_live{-1};
+static thread_local bool g_tl_seam_subtile_expanded = false;
 constexpr uint32_t kSeamSubtileMaxSlots = 256u;
 constexpr uint64_t kSeamSubtilePoolBytes = 0x8200ULL;
 constexpr uint64_t kSeamSubtileAllocPad = 0x8300ULL;
+static thread_local float g_tl_grass_ring_inner = xc2::gfx_enhance::kVanillaRingInnerMeters;
+
+static bool grass_any_enabled() {
+    return nxrt::extras::world_lod_enabled() || xc2::gfx_enhance::draw_distance_enabled();
+}
+
+static float grass_requested_scale() {
+    if (nxrt::extras::world_lod_enabled()) {
+        const auto cfg = nxrt::extras::world_override_live();
+        if (cfg.lod_enable) return cfg.grass_dist_scale;
+    }
+    if (xc2::gfx_enhance::draw_distance_enabled()) {
+        return static_cast<float>(nxrt::config_get_double("pbr", "grass_distance", 1.6));
+    }
+    return 1.0f;
+}
+
+// Grass is only extended past 1x when the live pool was expanded.
+static float grass_scale_for_pool(float grass_dist_scale) {
+    const float gs = nxrt::extras::clamp_grass_scale(grass_dist_scale);
+    if (gs <= 1.0f || g_mpf_pool_live.load(std::memory_order_relaxed) == 1) return gs;
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        NXLOG_I("xc2-lod", "grass distance %.2fx held at 1.00x: the grass pool was created with [pbr] world and [xc2] draw_distance off; "
+                "it takes effect after the next area load or a restart", gs);
+    }
+    return 1.0f;
+}
 
 static inline float grass_effective_scale(float gs) {
     // Balanced curve: 1.0x -> 1.0x (vanilla), 2.0x -> 2.8x, 2.5x -> 3.7x, 3.0x -> 4.6x, 4.0x -> 6.4x (250..320m)
@@ -1408,7 +1436,9 @@ static void handle_teardown_tick(uint64_t bank, bool is_820200) {
     }
 }
 
-static size_t evict_empty_mpf_auto_chunks(uint64_t mpf_auto) {
+// Releases grass chunks the way the game does for chunks that leave the window (flag 0x100, position far
+// away) and resets each layer's last generation point, so the next update fills the cells again.
+static size_t release_mpf_auto_chunks(uint64_t mpf_auto, bool release_all) {
     if (mpf_auto < 0x10000ull || !nxrt::mem::is_mapped(mpf_auto, 368)) return 0;
     uint64_t auto_hdr = 0, layer_heads = 0;
     std::memcpy(&auto_hdr, reinterpret_cast<const void*>(mpf_auto + 0ULL), 8);
@@ -1433,7 +1463,7 @@ static size_t evict_empty_mpf_auto_chunks(uint64_t mpf_auto) {
             std::memcpy(&next, reinterpret_cast<const void*>(chunk + 40ULL), 8);
             uint16_t inst_cnt = 0, flags = 0;
             std::memcpy(&inst_cnt, reinterpret_cast<const void*>(chunk + 0ULL), 2);
-            if (inst_cnt == 0) {
+            if (release_all || inst_cnt == 0) {
                 std::memcpy(&flags, reinterpret_cast<const void*>(chunk + 2ULL), 2);
                 flags = static_cast<uint16_t>(flags | 0x100u);
                 std::memcpy(reinterpret_cast<void*>(chunk + 2ULL), &flags, 2);
@@ -1445,8 +1475,18 @@ static size_t evict_empty_mpf_auto_chunks(uint64_t mpf_auto) {
             chunk = next;
         }
     }
+    uint64_t pos_cache = 0;
+    std::memcpy(&pos_cache, reinterpret_cast<const void*>(mpf_auto + 192ULL), 8);
+    if (release_all && pos_cache >= 0x10000ull && nxrt::mem::is_mapped(pos_cache, layer_cnt * 16ull)) {
+        for (uint32_t li = 0; li < layer_cnt; ++li) {   // x, y, z of each layer's last generation point
+            const uint64_t p = pos_cache + li * 16ull;
+            for (uint64_t axis = 0; axis < 3; ++axis) std::memcpy(reinterpret_cast<void*>(p + axis * 4), &far_bits, 4);
+        }
+    }
     return evicted;
 }
+
+static size_t evict_empty_mpf_auto_chunks(uint64_t mpf_auto) { return release_mpf_auto_chunks(mpf_auto, false); }
 
 static bool is_seam_mpf_subtile_pool_expanded(uint64_t node) {
     if (node < 0x10000ull || !nxrt::mem::is_mapped(node + 0x90ULL, 0x28)) return false;
@@ -1458,7 +1498,11 @@ static bool is_seam_mpf_subtile_pool_expanded(uint64_t node) {
 
 static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
     if (!seam_all) return;
-    const auto cfg = nxrt::extras::world_override_live();
+    static std::atomic<bool> s_any_modified_fast{false};
+    if (!grass_any_enabled() && !s_any_modified_fast.load(std::memory_order_relaxed)) return;
+    const bool world_on = nxrt::extras::world_lod_enabled();
+    const auto cfg = world_on ? nxrt::extras::world_override_live() : nxrt::extras::WorldOverrideLive{};
+    const bool grass_on = (world_on && cfg.lod_enable) || xc2::gfx_enhance::draw_distance_enabled();
     static std::mutex s_mu;
     static std::unordered_map<uint64_t, std::pair<float, float>> s_orig_dist;
     static bool s_any_modified = false;
@@ -1467,11 +1511,17 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
     static std::chrono::steady_clock::time_point s_last_pool_log{};
 
     std::lock_guard<std::mutex> lk(s_mu);
-    if (!cfg.lod_enable && !s_any_modified) return;
+    if (!grass_on && !s_any_modified) return;
     if (s_orig_dist.size() > 4096) s_orig_dist.clear();
 
-    const float gs = cfg.lod_enable ? std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f) : 1.0f;
-    const float eff_gs = cfg.lod_enable ? grass_effective_scale(gs) : 1.0f;
+    const float gs = grass_on ? grass_scale_for_pool(grass_requested_scale()) : 1.0f;
+    const float eff_gs = grass_on ? grass_effective_scale(gs) : 1.0f;
+    // Cells placed under the old setting are never replaced (a bald ring that lasts until a restart), so a
+    // change releases every chunk and the game places them again, as after a fresh load.
+    static float s_placed_gs = -1.0f;
+    const bool replace_all = s_placed_gs >= 0.0f && gs != s_placed_gs;
+    s_placed_gs = gs;
+    size_t released = 0;
     auto rd_u64 = [](uint64_t addr, uint64_t& out) -> bool {
         if (addr < 0x10000ull || !nxrt::mem::is_mapped(addr, 8)) return false;
         std::memcpy(&out, reinterpret_cast<const void*>(addr), 8);
@@ -1520,7 +1570,7 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
     auto scale_cached_dist = [&](uint64_t dist_addr, float max_cap) -> bool {
         float cur = 0.0f, orig = 0.0f;
         if (!resolve_orig(dist_addr, cur, orig)) return false;
-        const float target = cfg.lod_enable ? std::clamp(orig * eff_gs, 5.0f, max_cap) : orig;
+        const float target = grass_on ? std::clamp(orig * eff_gs, 5.0f, max_cap) : orig;
         write_scaled_dist(dist_addr, cur, orig, target);
         return true;
     };
@@ -1586,7 +1636,7 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
                     }
 
                     const float raw = std::clamp(orig * eff_gs, min_d, max_d);
-                    const float target = cfg.lod_enable
+                    const float target = grass_on
                                              ? std::clamp(std::floor(raw / step) * step, min_d, max_d)
                                              : orig;
                     if (write_scaled_dist(dist_addr, cur, orig, target)) {
@@ -1602,11 +1652,13 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
                         }
                     }
                     ++touched_auto;
-                    if (cfg.lod_enable && !s_auto_logged_once && auto_samples.size() < 8) {
+                    if (grass_on && !s_auto_logged_once && auto_samples.size() < 8) {
                         auto_samples.push_back({mode, density, sub_mode, orig, target, step});
                     }
                 }
-                if (node_auto_changed) {
+                if (replace_all) {
+                    released += release_mpf_auto_chunks(mpf_auto, true);
+                } else if (node_auto_changed) {
                     evict_empty_mpf_auto_chunks(mpf_auto);
                 }
             }
@@ -1644,13 +1696,14 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
         node = next_node;
     }
 
+    if (replace_all) NXLOG_I("xc2-lod", "grass %.2fx: %zu chunks released for re-placement", gs, released);
     const auto now = std::chrono::steady_clock::now();
-    const bool param_changed = (cfg.lod_enable != s_last_logged_en) ||
+    const bool param_changed = (grass_on != s_last_logged_en) ||
                                (std::fabs(gs - s_last_logged_gs) > 0.02f);
-    const bool periodic_due = cfg.lod_enable &&
+    const bool periodic_due = grass_on &&
                               ((now - s_last_pool_log) >= std::chrono::seconds(10));
     if ((touched > 0 || touched_auto > 0) && (param_changed || periodic_due)) {
-        s_last_logged_en = cfg.lod_enable;
+        s_last_logged_en = grass_on;
         s_last_logged_gs = gs;
         s_last_pool_log = now;
 
@@ -1677,10 +1730,10 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
         const float pct = 100.0f * static_cast<float>(used_b) / static_cast<float>(total_b);
         const unsigned max_cap = any_expanded ? (kSeamSubtileMaxSlots - 1u) : 10u;
         NXLOG_I("xc2-lod", "MPF grass %s %.2fx (work=%zu, auto=%zu) | pool used=%zu/%zu KiB (%.1f%%, free_blks=%zu, max_free=%zu KiB) | subtiles=%u (max=%u/%u, %u KiB)",
-                cfg.lod_enable ? "ON" : "OFF", gs, touched, touched_auto,
+                grass_on ? "ON" : "OFF", gs, touched, touched_auto,
                 used_b / 1024, total_b / 1024, pct, free_blks, max_free / 1024,
                 total_subtiles, max_subtiles, max_cap, total_subtile_bytes / 1024u);
-        if (cfg.lod_enable) {
+        if (grass_on) {
             NXLOG_I("xc2-lod", "seam checkRead calls/frame = %u (the distance override runs on every one of them)",
                     g_mpf_check_calls_last.load(std::memory_order_relaxed));
         }
@@ -1690,7 +1743,7 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
         // base+0x2e3e00, so 7680 bytes are available while f_71008011a0 only addresses four sub-regions inside it
         // (+0 .. +1536, +3072, +4608, +6144). Which number actually binds the window is the open question, so print
         // them instead of guessing; the deltas also confirm the layout on the real build.
-        if (cfg.lod_enable && g_main_base && mpf_mgr) {
+        if (grass_on && g_main_base && mpf_mgr) {
             const uint64_t page = g_main_base + 0xe8e000ull;
             if (nxrt::mem::is_mapped(page + 0x0cb4ull, 0x24)) {
                 float dist_a = 0.0f, dist_b = 0.0f;
@@ -1716,7 +1769,7 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
             }
         }
     }
-    if (cfg.lod_enable && !auto_samples.empty() && !s_auto_logged_once) {
+    if (grass_on && !auto_samples.empty() && !s_auto_logged_once) {
         s_auto_logged_once = true;
         for (size_t i = 0; i < auto_samples.size(); ++i) {
             const auto& s = auto_samples[i];
@@ -1725,13 +1778,18 @@ static void apply_seam_mpf_grass_distance(uint64_t seam_all) {
                     static_cast<unsigned>(s.sub_mode), s.orig, s.target, s.step);
         }
     }
-    s_any_modified = cfg.lod_enable;
+    s_any_modified = grass_on;
+    s_any_modified_fast.store(grass_on, std::memory_order_relaxed);
 }
 
 static void wrap_teardown_821b40(::Ctx* c) {
-    g_mpf_check_calls_last.store(g_mpf_check_calls_this_frame.exchange(0, std::memory_order_relaxed),
-                                 std::memory_order_relaxed);
-    if (c && c->x[0]) apply_seam_mpf_grass_distance(c->x[0]);
+    if (grass_any_enabled()) {
+        g_mpf_check_calls_last.store(g_mpf_check_calls_this_frame.exchange(0, std::memory_order_relaxed),
+                                     std::memory_order_relaxed);
+    }
+    if (c && c->x[0]) {
+        apply_seam_mpf_grass_distance(c->x[0]);
+    }
     if (c && g_teardown_fps.load(std::memory_order_relaxed) > 60) handle_teardown_tick(c->x[0], true);
     if (g_orig_821b40) g_orig_821b40(c);
 }
@@ -1748,6 +1806,8 @@ static void wrap_teardown_822600(::Ctx* c) {
 
 static void arm_seam_grass_hook_301(uint64_t main_base) {
     if (g_orig_821b40) return;
+    nxrt::extras::pbr_sync_toggles();
+    xc2::gfx_enhance::sync_config();
     g_orig_821b40 = nxrt::fn_lookup(main_base + 0x821b40ull);
     if (g_orig_821b40) {
         nxrt::fn_register(main_base + 0x821b40ull, wrap_teardown_821b40);
@@ -1757,10 +1817,9 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     //  - inline 0x710082a928 (after w25=+40.0f, w26=-40.0f in DrMdoCtlSeamAll::reqReadMpf)
     //  - entry 0x7100892790 (DrMdoCtlSeamMpf::checkRead, right after f_710082a600 refreshes SEAM_MPFMAP_READ_CHECK)
     nxrt::hook_add_inline(main_base + 0x82a928ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
-        const auto cfg = nxrt::extras::world_override_live();
-        if (!cfg.lod_enable) return;
-        const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
+        if (!c || !grass_any_enabled()) return;
+        const float gs = grass_scale_for_pool(grass_requested_scale());
+        if (gs <= 1.001f) return;
         const float eff_gs = grass_effective_scale(gs);
         const float load_d = std::clamp(40.0f * eff_gs, 40.0f, 360.0f);
         const float neg_load_d = -load_d;
@@ -1772,15 +1831,15 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     });
 
     nxrt::hook_add_entry(main_base + 0x892790ull, [](::Ctx*, uint64_t, void*) -> int {
+        if (!grass_any_enabled()) return 0;
         g_mpf_check_calls_this_frame.fetch_add(1, std::memory_order_relaxed);
-        const auto cfg = nxrt::extras::world_override_live();
-        if (!cfg.lod_enable) return 0;
+        const float gs = grass_scale_for_pool(grass_requested_scale());
+        if (gs <= 1.001f) return 0;
         const uint64_t addr = g_main_base + 0x0e8ecd0ull;
         if (!g_main_base || !nxrt::mem::is_mapped(addr, 4)) return 0;
         float orig = 0.0f;
         std::memcpy(&orig, reinterpret_cast<const void*>(addr), 4);
         if (!std::isfinite(orig) || orig < 10.0f || orig > 300.0f) return 0;
-        const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
         const float eff_gs = grass_effective_scale(gs);
         const float load_d = std::clamp(40.0f * eff_gs, 40.0f, 360.0f);
         const float unload_d = std::clamp((std::max)(orig * eff_gs, load_d + 40.0f), 40.5f, 400.0f);
@@ -1793,16 +1852,24 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
         return 0;
     });
 
-    // Expand DrMdoCtlMpfAutoMgr grass instance pool (2.88 MB -> 64 MB) and visible-instance pointer list
-    // ([mgr+15632]: 128 KiB -> 2 MiB, 262k ptrs) without disturbing auxiliary offsets (+0x2e2000/+0x2e3e00).
+    // With [pbr] world or [xc2] draw_distance grass on: add 48 MiB to the DrMdoCtlMpfAutoMgr grass instance pool and grow the visible list
+    // ([mgr+15632]) 128 KiB -> 2 MiB, without disturbing the auxiliary offsets (+0x2e2000/+0x2e3e00).
     nxrt::hook_add_inline(main_base + 0x832528ull, [](::Ctx* c, uint64_t, void*) {
-        if (c && static_cast<uint32_t>(c->x[1]) == kMpfOrigAllocSize) {
+        g_tl_mpf_alloc_expanded = false;
+        if (c && static_cast<uint32_t>(c->x[1]) == kMpfOrigAllocSize && grass_any_enabled()) {
             c->x[1] = static_cast<uint64_t>(kMpfOrigAllocSize + kMpfExpandedPoolBytes + kMpfExpandedVisListBytes);
+            g_tl_mpf_alloc_expanded = true;
         }
     });
 
     nxrt::hook_add_inline(main_base + 0x832578ull, [](::Ctx* c, uint64_t, void*) {
+        const bool expanded = g_tl_mpf_alloc_expanded;
+        g_tl_mpf_alloc_expanded = false;
         if (!c || static_cast<uint32_t>(c->x[10]) != kMpfOrigPoolBytes) return;
+        // A new manager: vanilla until the redirect below succeeds.
+        g_mpf_pool_live.store(0, std::memory_order_relaxed);
+        g_mpf_pool_bytes.store(kMpfOrigPoolBytes, std::memory_order_relaxed);
+        if (!expanded) return;
         const uint64_t ptr_slot = c->x[19] + 0x3d28ULL;
         if (ptr_slot < 0x10000ull || !nxrt::mem::is_mapped(ptr_slot, 8)) return;
         uint64_t base_ptr = 0;
@@ -1816,6 +1883,7 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
         c->x[8] = big_pool;
         c->x[10] = static_cast<uint64_t>(kMpfExpandedPoolBytes);
         g_mpf_pool_bytes.store(kMpfExpandedPoolBytes, std::memory_order_relaxed);
+        g_mpf_pool_live.store(1, std::memory_order_relaxed);
         static std::atomic<bool> s_pool_logged{false};
         if (!s_pool_logged.exchange(true, std::memory_order_relaxed)) {
             NXLOG_I("xc2-lod", "DrMdoCtlMpfAutoMgr expanded: pool 2816 -> %u KiB (base=0x%llx), vis_list 128 -> %u KiB (base=0x%llx)",
@@ -1824,46 +1892,79 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
         }
     });
 
-    // NOTE: 0x71007fdc70 (DrMdoCtlMpf::uploadFadeUbo) packs 1/(s1-s0) for grass-to-terrain shading/color
-    // blend; modifying either s0 or s1 darkens near/mid grass. Leave it 100% vanilla.
-    //
-    // 2026-12-08: a probe here read the per-entry range out of the 52-byte table it walks (fields at +24/+28) and
-    // measured start/end = 3/30, 8/70, 5/30, 10/40 - the 25-70 m handover 149 describes. Extending that end with the
-    // grass slider did NOT push the visible grass edge out and made the screen flash black, so the range is not what
-    // cuts the picture and it is left vanilla. The probe was removed again; the numbers are in handover 202.
+    // 0x71007fdc70 (DrMdoCtlMpf::uploadFadeUbo) controls the 3m-70m grass-to-terrain shading/color blend
+    // rather than cutting distant grass visibility; keep it vanilla so near grass is not darkened.
 
+    // Grass blades (mode 3, sub-mode 0, 5 m cells): the game hard-codes their radius at 50 m and ignores the
+    // layer distance, so they only follow the grass slider here. Sub-modes 1 and 2 use the layer distance.
+    nxrt::hook_add_inline(main_base + 0x801e18ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || !grass_any_enabled()) return;
+        const uint32_t sub = static_cast<uint32_t>(c->x[5]);
+        if (sub == 1u || sub == 2u) return;
+        const float gs = grass_scale_for_pool(grass_requested_scale());
+        if (gs <= 1.001f) return;
+        const float r = std::clamp(50.0f * gs, 25.0f, kGrassBladeMaxRadius);
+        c->v[8].f[0] = r;
+        static std::atomic<int> s_last_r{-1};
+        const int r_m = static_cast<int>(r);
+        if (s_last_r.exchange(r_m, std::memory_order_relaxed) != r_m) {
+            NXLOG_I("xc2-lod", "grass blade radius: 50m -> %.0fm (gs=%.2fx)", r, gs);
+        }
+    });
 
-    // Keep dense inner grass radius gentle (30m -> max 45m) so mid-ground doesn't stack heavy dark tufts
-    // while still smoothing out the near-to-mid density transition.
-    nxrt::hook_add_inline(main_base + 0x802a94ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
-        const auto cfg = nxrt::extras::world_override_live();
-        if (!cfg.lod_enable) return;
-        const float dist = c->v[14].f[0];
-        if (!std::isfinite(dist) || dist < 40.0f || dist > 600.0f) return;
-        const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
-        // The dense inner ring is the grass you actually see close up; it was capped at 45 m because 75 m cost 15 fps
-        // (handover 149, section 3.3). If the visible grass edge sits at a fixed distance whatever the slider says,
-        // this cap is the first suspect, so let it be raised without a rebuild.
-        static const float inner_cap = []() {
-            const char* v = std::getenv("NXRT_GRASS_INNER_MAX");
-            return v && v[0] ? std::clamp(static_cast<float>(std::atof(v)), 30.0f, 200.0f) : 45.0f;
-        }();
-        const float inner_r = std::clamp(30.0f * (1.0f + (gs - 1.0f) * 0.25f), 30.0f, (std::min)(inner_cap, dist * 0.45f));
-        c->v[12].f[0] = inner_r;
-        c->v[0].f[0] = -inner_r;
-        static std::atomic<int> s_last_inner_m{-1};
-        const int im = static_cast<int>(inner_r);
-        if (s_last_inner_m.exchange(im, std::memory_order_relaxed) != im) {
-            NXLOG_I("xc2-lod", "MpfAuto dense inner grass radius scaled: 30m -> %.0fm (dist=%.0fm, gs=%.2fx)",
-                    inner_r, dist, gs);
+    // Multi-ring dense procedural grass inner radius (f_71008028a0 hardcodes 30.0f for KEEP, span base, and GENERATE).
+    // Scaling only outer layers left a 30 m pop-in ring right in front of the camera.
+    nxrt::hook_add_inline(main_base + 0x8029f8ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || !grass_any_enabled()) {
+            g_tl_grass_ring_inner = xc2::gfx_enhance::kVanillaRingInnerMeters;
+            return;
+        }
+        const float gs = grass_scale_for_pool(grass_requested_scale());
+        const float inner = xc2::gfx_enhance::compute_grass_ring_inner(c->v[14].f[0], gs);
+        if (gs > xc2::gfx_enhance::kMultEpsilon) {
+            c->v[12].f[0] = inner;
+            static std::atomic<int> s_last_inner_m{-1};
+            const int inner_m = static_cast<int>(inner);
+            if (s_last_inner_m.exchange(inner_m, std::memory_order_relaxed) != inner_m) {
+                NXLOG_I("xc2-lod", "multi-ring dense grass inner radius: 30m -> %.0fm (outer=%.0fm, gs=%.2fx)",
+                        inner, c->v[14].f[0], gs);
+            }
+        }
+        g_tl_grass_ring_inner = inner;
+    });
+
+    nxrt::hook_add_inline(main_base + 0x802aa4ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || !grass_any_enabled()) return;
+        if (grass_scale_for_pool(grass_requested_scale()) > xc2::gfx_enhance::kMultEpsilon) {
+            c->v[0].f[0] = -c->v[12].f[0];
+        }
+    });
+
+    nxrt::hook_add_inline(main_base + 0x803014ull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || !grass_any_enabled()) return;
+        if (grass_scale_for_pool(grass_requested_scale()) > xc2::gfx_enhance::kMultEpsilon) {
+            c->v[0].f[0] = g_tl_grass_ring_inner;
+        }
+    });
+
+    // ScnObjMap foliage/clutter fade hook (applies live without MPF heap allocation).
+    // Note: MEMD (0x7fdb24/0x8050ac/0x8052c0/0x805620) reads distances already scaled in
+    // guest memory by apply_seam_mpf_grass_distance(), and MSMD (0x829a5c) thrashes its
+    // 8-chunk cap against the fixed orig+100m stream-out in f_7100829890, so both are omitted.
+    nxrt::hook_add_inline(main_base + 0x82e6fcull, [](::Ctx* c, uint64_t, void*) {
+        if (!c || !grass_any_enabled()) return;
+        const float gs = grass_requested_scale();
+        if (gs > xc2::gfx_enhance::kMultEpsilon && c->v[0].f[0] > 0.0f &&
+            c->v[0].f[0] < xc2::gfx_enhance::kSentinelDist) {
+            c->v[0].f[0] *= gs;
         }
     });
 
     // Expand DrMdoCtlSeamMpf sub-tile slot pool from 10 slots to 256 (max 255 resident)
-    // and scale its +-60m sub-tile stream-in/active box (s3 at 0x7100893d18).
+    // and scale its +-60m sub-tile stream-in/active box (s3 at 0x7100893d18) when grass enhancement is enabled.
     nxrt::hook_add_inline(main_base + 0x892408ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c || c->x[1] == 0 || c->x[1] >= 0x10000000ULL) return;
+        g_tl_seam_subtile_expanded = false;
+        if (!c || c->x[1] == 0 || c->x[1] >= 0x10000000ULL || !grass_any_enabled()) return;
         const uint64_t mpf_hdr = c->x[20];
         if (mpf_hdr < 0x10000ull || !nxrt::mem::is_mapped(mpf_hdr + 0x1cULL, 4)) return;
         int32_t off1c = 0;
@@ -1875,11 +1976,14 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
         std::memcpy(&off5c, reinterpret_cast<const void*>(auto_hdr + 0x5cULL), 4);
         if (off5c != 0) {
             c->x[1] += kSeamSubtileAllocPad;
+            g_tl_seam_subtile_expanded = true;
         }
     });
 
     nxrt::hook_add_inline(main_base + 0x89263cull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
+        const bool expanded = g_tl_seam_subtile_expanded;
+        g_tl_seam_subtile_expanded = false;
+        if (!expanded || !c) return;
         const uint64_t node = c->x[19];
         if (node < 0x10000ull || !nxrt::mem::is_mapped(node + 0x78ULL, 0x50)) return;
         uint64_t orig_ptrs = 0, active_bm = 0;
@@ -1914,12 +2018,11 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     });
 
     nxrt::hook_add_inline(main_base + 0x893d1cull, [](::Ctx* c, uint64_t, void*) {
-        if (!c || !is_seam_mpf_subtile_pool_expanded(c->x[0])) return;
-        const auto cfg = nxrt::extras::world_override_live();
-        if (!cfg.lod_enable) return;
+        if (!c || !grass_any_enabled() || !is_seam_mpf_subtile_pool_expanded(c->x[0])) return;
         const float orig_r = c->v[3].f[0];
         if (!std::isfinite(orig_r) || orig_r < 5.0f || orig_r > 300.0f) return;
-        const float gs = std::clamp(cfg.grass_dist_scale, 0.5f, 4.0f);
+        const float gs = grass_scale_for_pool(grass_requested_scale());
+        if (gs <= 1.001f) return;
         const float eff_gs = grass_effective_scale(gs);
         const float step = c->v[4].f[0];
         const float max_safe_r = (std::isfinite(step) && step > 1.0f) ? (std::min)(480.0f, 5.0f * step) : 480.0f;
@@ -1935,28 +2038,29 @@ static void arm_seam_grass_hook_301(uint64_t main_base) {
     });
 
     nxrt::hook_add_inline(main_base + 0x893f10ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c || !is_seam_mpf_subtile_pool_expanded(c->x[0])) return;
-        const auto cfg = nxrt::extras::world_override_live();
-        if (!cfg.lod_enable) return;
+        if (!c || !grass_any_enabled() || !is_seam_mpf_subtile_pool_expanded(c->x[0])) return;
         if (static_cast<uint32_t>(c->x[20]) < (kSeamSubtileMaxSlots - 1u)) {
             c->x[20] = 0ULL;
         }
     });
 
     nxrt::hook_add_entry(main_base + 0x7fedc0ull, [](::Ctx* c, uint64_t, void*) -> int {
-        if (c && c->x[0] && nxrt::extras::world_override_live().lod_enable) {
+        if (c && c->x[0] && grass_any_enabled()) {
             evict_empty_mpf_auto_chunks(c->x[0]);
         }
         return 0;
     });
 
     if (g_orig_821b40) {
-        NXLOG_I("xc2-lod", "hooked DrMdoCtlSeamAll::update (0x821b40) + seam streaming (0x82a928/0x892790) + 96MB grass pool/2MB vis_list (0x832528/0x832578) + sub-tile pool/box (0x892408/0x89263c/0x893d1c/0x893f10) + pos-cache evict (0x7fedc0) + vanilla color blend + dense inner 45m (0x802a94)");
+        NXLOG_I("xc2-lod", "hooked DrMdoCtlSeamAll::update (0x821b40) + seam streaming (0x82a928/0x892790) + gated 48MB grass pool/2MB vis_list (0x832528/0x832578) + sub-tile pool/box (0x892408/0x89263c/0x893d1c/0x893f10) + pos-cache evict (0x7fedc0) + multi-ring inner (0x8029f8/0x802aa4/0x803014) + ScnObjMap foliage fade (0x82e6fc) + blade radius (0x801e18) + vanilla grass color blend");
     }
 }
 
 static void csm_scale_res(::Ctx* c, int cascade_idx) {
     if (!c) return;
+    static std::atomic<bool> s_csm_casc3_dirty{false};
+    const bool restore_casc3 = cascade_idx == 2 && s_csm_casc3_dirty.load(std::memory_order_relaxed);
+    if (!nxrt::extras::world_csm_enabled() && !restore_casc3) return;
     const auto cfg = nxrt::extras::world_override_live();
     if (!cfg.csm_enable) {
         if (cascade_idx == 2 && c->x[19] && nxrt::mem::is_mapped(c->x[19] + 0x18d34ull, 4)) {
@@ -1967,12 +2071,13 @@ static void csm_scale_res(::Ctx* c, int cascade_idx) {
                 std::memcpy(reinterpret_cast<void*>(c->x[19] + 0x18d34ull), &v, 4);
                 c->x[23] = 1u;
             }
+            s_csm_casc3_dirty.store(false, std::memory_order_relaxed);
         }
         return;
     }
     const uint32_t orig = static_cast<uint32_t>(c->x[8]);
     if (orig < 64u || orig > 2048u) return;
-    const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+    const float rs = nxrt::extras::clamp_shadow_res(cfg.csm_res_scale);
     uint32_t scaled = static_cast<uint32_t>(std::lround(static_cast<float>(orig) * rs));
     scaled = (scaled + 31u) & ~63u;
     scaled = std::clamp(scaled, 256u, 4096u);
@@ -1987,6 +2092,7 @@ static void csm_scale_res(::Ctx* c, int cascade_idx) {
             std::memcpy(reinterpret_cast<void*>(c->x[19] + 0x18d34ull), &tgt3, 4);
             c->x[23] = 1u;
         }
+        if (tgt3 != 256u) s_csm_casc3_dirty.store(true, std::memory_order_relaxed);
     }
 
     static std::atomic<uint32_t> s_last_logged_res{0};
@@ -1999,28 +2105,33 @@ static void csm_scale_res(::Ctx* c, int cascade_idx) {
 static uint64_t g_csm_main_base = 0;
 
 static void csm_scale_dist(::Ctx* c, int cascade_idx) {
-    if (!c) return;
+    if (!c || !nxrt::extras::world_csm_enabled()) return;
     const auto cfg = nxrt::extras::world_override_live();
     if (!cfg.csm_enable) return;
     const float d = c->v[0].f[0];
     if (!std::isfinite(d) || d <= 0.1f || d > 10000.0f) return;
-    const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+    const float ds = nxrt::extras::clamp_shadow_dist(cfg.csm_dist_scale);
     // C0 (16m) & C1 (80m) take full dist scale to push out near/mid cascade pop-in;
     // C2 (434m) uses gentler half-slope scaling so distant draw calls do not tank FPS.
     const float eff = (cascade_idx == 2) ? (1.0f + (ds - 1.0f) * 0.5f) : ds;
     c->v[0].f[0] = d * eff;
+    static std::atomic<int> s_last_range_dm[3] = {-1, -1, -1};   // decimetres, so tiny jitter is not logged
+    const int range_dm = static_cast<int>(d * eff * 10.0f);
+    if (s_last_range_dm[cascade_idx].exchange(range_dm, std::memory_order_relaxed) != range_dm) {
+        NXLOG_I("xc2-csm", "shadow cascade %d range: %.1f m -> %.1f m (%.2fx)", cascade_idx, d, d * eff, ds);
+    }
 }
 
 static void csm_scale_bias(::Ctx* c, float floor_bias) {
-    if (!c) return;
+    if (!c || !nxrt::extras::world_csm_enabled()) return;
     const auto cfg = nxrt::extras::world_override_live();
     if (!cfg.csm_enable) return;
     uint32_t bits = static_cast<uint32_t>(c->x[8]);
     float orig_bias = 0.0f;
     std::memcpy(&orig_bias, &bits, 4);
     if (!std::isfinite(orig_bias) || orig_bias <= 0.0f) return;
-    const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
-    const float ds = std::clamp(cfg.csm_dist_scale, 1.0f, 2.5f);
+    const float rs = nxrt::extras::clamp_shadow_res(cfg.csm_res_scale);
+    const float ds = nxrt::extras::clamp_shadow_dist(cfg.csm_dist_scale);
     const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
     const float d32_mul = cfg.csm_d32_depth ? 0.65f : 1.0f;
     const float d32_floor = cfg.csm_d32_depth ? (floor_bias * 0.4f) : floor_bias;
@@ -2045,7 +2156,7 @@ static void csm_maybe_resize_char_shadow_rt(::Ctx* c, uint64_t obj, bool enable,
     const float vanilla_sz = kVanillaSizeTbl[sz_enum - 1];
     float target_sz = vanilla_sz;
     if (enable) {
-        uint32_t scaled = static_cast<uint32_t>(std::lround(vanilla_sz * std::clamp(res_scale, 1.0f, 4.0f)));
+        uint32_t scaled = static_cast<uint32_t>(std::lround(vanilla_sz * nxrt::extras::clamp_shadow_res(res_scale)));
         scaled = std::clamp((scaled + 31u) & ~63u, 256u, 4096u);
         target_sz = static_cast<float>(scaled);
     }
@@ -2142,6 +2253,7 @@ static void compute_sim_sun_dir_301(float tod, float azim_offset_deg, float min_
 }
 
 static void sample_xc2_light_snapshot_301(uint64_t main_base) {
+    if (!nxrt::extras::pbr_lighting_enabled() && !nxrt::extras::pbr_sim_sun_enabled()) return;
     // One-time: the official toon gradient LUTs go from the player's own bf2 archive to the PBR composite (XC2 toon_grad).
     xc2::toon_grad::ensure_loaded();
     auto read_t = [](uint64_t addr, auto& out) -> bool {
@@ -2647,7 +2759,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
 
     // DrPixlShadowCacheMan::update (0x7100845f20): override baked overhead env[892] shadow pitch with true or simulated sun elevation
     nxrt::hook_add_inline(main_base + 0x8463a8ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
+        if (!c || !nxrt::extras::world_csm_enabled()) return;
         const auto cfg = nxrt::extras::world_override_live();
         const auto dbg = nxrt::extras::pbr_debug_live();
         if (!cfg.csm_enable || (!cfg.csm_true_sun_angle && !dbg.sim_sun_arc)) return;
@@ -2694,8 +2806,11 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     // SunShadowMask pass (0x7100841b30): capture CSM cascades 0..2 matrices + keep gDistAlpha[0] in lockstep with csm_char_dist
     nxrt::hook_add_inline(main_base + 0x8422b8ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
+        const bool want_pbr = nxrt::extras::pbr_lighting_enabled();
+        const bool want_csm = nxrt::extras::world_csm_enabled();
+        if (!want_pbr && !want_csm) return;
         const uint64_t sman = c->x[23];
-        if (sman && nxrt::mem::is_mapped(sman + 0x5c50ull, 0x12830ull - 0x5c50ull)) {
+        if (want_pbr && sman && nxrt::mem::is_mapped(sman + 0x5c50ull, 0x12830ull - 0x5c50ull)) {
             static constexpr uint64_t kCascBase[3] = {0x5c50ull, 0xc1f0ull, 0x12790ull};
             static constexpr uint64_t kMatOff[3]   = {0x5cb0ull, 0xc250ull, 0x127f0ull};
             static std::atomic<uint64_t> s_csm_serial{0};
@@ -2734,7 +2849,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
                 }
             }
         }
-        if (!c->x[2]) return;
+        if (!want_csm || !c->x[2]) return;
         const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.csm_enable) return;
         const float char_scale = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f) / 100.0f;
@@ -2750,7 +2865,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
 
     // SunShadowMask pass (0x7100841b30): soften & slow native cloud shadow (shadowCloudSize / shadowCloudStr / shadowCloudScrollSpeed)
     nxrt::hook_add_inline(main_base + 0x8429bcull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
+        if (!c || !nxrt::extras::world_cloud_enabled()) return;
         const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.cloud_shadow_override) return;
         const float orig = c->v[0].f[0];
@@ -2759,7 +2874,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         c->v[0].f[0] = (std::max)(1.0f, orig * scl);
     });
     nxrt::hook_add_inline(main_base + 0x842a64ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
+        if (!c || !nxrt::extras::world_cloud_enabled()) return;
         const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.cloud_shadow_override) return;
         const float orig = c->v[1].f[0];
@@ -2768,7 +2883,7 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
         c->v[1].f[0] = std::clamp(orig * mult, 0.0f, 1.0f);
     });
     nxrt::hook_add_inline(main_base + 0x842a80ull, [](::Ctx* c, uint64_t, void*) {
-        if (!c) return;
+        if (!c || !nxrt::extras::world_cloud_enabled()) return;
         const auto cfg = nxrt::extras::world_override_live();
         if (!cfg.cloud_shadow_override) return;
         const float orig = c->v[0].f[0];
@@ -2806,6 +2921,11 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     // DrPixlShadowObjDir::update (0x7100861230): live-resize character/dynamic shadow RT + focus DIRSHW_FARMAX (100m -> csm_char_dist) + bias
     nxrt::hook_add_inline(main_base + 0x861448ull, [](::Ctx* c, uint64_t, void*) {
         if (!c) return;
+        // Keep restoring stock values for a while after CSM goes off (several objects, retries).
+        static constexpr int kRestoreCalls = 600;
+        static std::atomic<int> s_csm_char_restore{0};
+        const bool csm_on = nxrt::extras::world_csm_enabled();
+        if (!csm_on && s_csm_char_restore.load(std::memory_order_relaxed) <= 0) return;
         const auto cfg = nxrt::extras::world_override_live();
         const uint64_t obj = c->x[20];
         csm_maybe_resize_char_shadow_rt(c, obj, cfg.csm_enable, cfg.csm_res_scale);
@@ -2814,11 +2934,13 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
                 const float vanilla_bias = 1.0e-4f;
                 std::memcpy(reinterpret_cast<void*>(obj + 372ull), &vanilla_bias, 4);
             }
+            s_csm_char_restore.fetch_sub(1, std::memory_order_relaxed);
             return;
         }
+        s_csm_char_restore.store(kRestoreCalls, std::memory_order_relaxed);
         const float char_dist = std::clamp(cfg.csm_char_dist, 10.0f, 100.0f);
         const float char_scale = char_dist / 100.0f;
-        const float rs = std::clamp(cfg.csm_res_scale, 1.0f, 4.0f);
+        const float rs = nxrt::extras::clamp_shadow_res(cfg.csm_res_scale);
         const float bs = std::clamp(cfg.csm_depth_bias, 0.25f, 3.0f);
         c->v[3].f[0] = char_dist;
         if (obj && nxrt::mem::is_mapped(obj + 372ull, 4)) {
@@ -2841,6 +2963,212 @@ static void arm_csm_shadow_hooks_301(uint64_t main_base) {
     });
 
     NXLOG_I("xc2-csm", "hooked CSM res/splits/bias (0x846078..0x8462cc) + true sun pitch (0x8463a8) + gDistAlpha[0] (0x8422b8) + cloud shadow (0x8429bc/a64/a80) + DrPixlShadowObjDir live resize (0x861448) + DrLightMan snapshot (0xb8eaa0, 0x841120)");
+}
+
+// ---- Transient World Time & Weather Debug Hook (3.0.1, memory-only) --------------------------------------------------------------
+// Chains onto GameApplet::update (main+0x149250) on the guest logic thread so native script functions (setWeatherSlot / setTime /
+// stopTime / getMapWeatherId) execute with zero thread races and zero re-lift.
+static uint64_t g_env_dbg_main_base = 0;
+static nxrt::GuestFn g_env_dbg_orig_applet_update = nullptr;
+
+static void wrap_world_env_debug_update(::Ctx* c) {
+    if (c && g_env_dbg_main_base) {
+        static uint32_t tick_cnt = 0;
+        static char last_status[96] = "就绪";
+        const bool have_cmd = [&]() {
+            nxrt::extras::WorldEnvDebugCmd peek{};
+            if (!nxrt::extras::world_env_debug_pop_cmd(&peek)) return false;
+            // Re-execute all queued commands on this tick.
+            const uint64_t mb = g_env_dbg_main_base;
+            auto read_u64 = [](uint64_t addr, uint64_t& out) -> bool {
+                if (!addr || !nxrt::mem::is_mapped(addr, 8)) return false;
+                std::memcpy(&out, reinterpret_cast<const void*>(addr), 8);
+                return true;
+            };
+            const ::Ctx saved = *c;
+            auto run_one = [&](const nxrt::extras::WorldEnvDebugCmd& cmd) {
+                uint64_t time_mgr = 0, weather_mgr = 0;
+                read_u64(mb + 0x0e9a4a8ull, time_mgr);
+                read_u64(mb + 0x1070be0ull, weather_mgr);
+                if (cmd.kind == nxrt::extras::WorldEnvCmdKind::SetWeatherSlot) {
+                    if (!weather_mgr || !nxrt::mem::is_mapped(weather_mgr, 32)) {
+                        std::snprintf(last_status, sizeof(last_status), "未进入地图 (weather_mgr=0)");
+                        return;
+                    }
+                    *c = saved;
+                    nxrt::dispatch_call(c, mb + 0x3074c0ull);  // getCurrentMapId()
+                    const uint32_t map_id = static_cast<uint32_t>(c->x[0]);
+                    if (map_id == 0) {
+                        std::snprintf(last_status, sizeof(last_status), "当前不在地图场景中");
+                        return;
+                    }
+                    const int slot = std::clamp(cmd.arg0, 1, 5);
+                    uint32_t wid = 0;
+                    if (slot <= 4) {
+                        *c = saved;
+                        c->x[0] = map_id;
+                        c->x[1] = static_cast<uint32_t>(slot);
+                        nxrt::dispatch_call(c, mb + 0x29c720ull);  // getMapWeatherId(map_id, slot)
+                        wid = static_cast<uint32_t>(c->x[0]);
+                        if (wid == 0) {
+                            std::snprintf(last_status, sizeof(last_status), "地图 %u 槽位 %d 无天气", map_id, slot);
+                            return;
+                        }
+                    }
+                    const float fade = std::clamp(cmd.fade_sec, 0.0f, 10.0f);
+                    *c = saved;
+                    c->x[0] = map_id;
+                    nxrt::dispatch_call(c, mb + 0x2d7e60ull);  // sync current weather timer
+                    *c = saved;
+                    c->x[0] = map_id;
+                    c->x[1] = map_id;
+                    c->x[2] = static_cast<uint32_t>(slot);
+                    c->v[0].d[0] = 0; c->v[0].d[1] = 0;
+                    c->v[0].f[0] = fade;
+                    nxrt::dispatch_call(c, mb + 0x2d6d00ull);  // setWeatherSlot(map_id, slot, fade)
+                    if (slot == 5) {
+                        std::snprintf(last_status, sizeof(last_status), "已切默认晴天 (槽5, %.1fs)", fade);
+                    } else {
+                        std::snprintf(last_status, sizeof(last_status), "已切槽位 %d (ID=%u, %.1fs)", slot, wid, fade);
+                    }
+                    NXLOG_I("xc2-env", "weather slot=%d wid=%u map=%u fade=%.2fs", slot, wid, map_id, fade);
+                } else if (cmd.kind == nxrt::extras::WorldEnvCmdKind::SetWeatherLock) {
+                    if (!weather_mgr || !nxrt::mem::is_mapped(weather_mgr, 32)) {
+                        std::snprintf(last_status, sizeof(last_status), "未进入地图 (weather_mgr=0)");
+                        return;
+                    }
+                    const uint8_t auto_rot = cmd.arg0 ? 0u : 1u;
+                    std::memcpy(reinterpret_cast<void*>(weather_mgr + 9ull), &auto_rot, 1);
+                    std::snprintf(last_status, sizeof(last_status), "%s", cmd.arg0 ? "已锁定天气轮换" : "已恢复自动天气轮换");
+                    NXLOG_I("xc2-env", "weather lock=%d", cmd.arg0 ? 1 : 0);
+                } else if (cmd.kind == nxrt::extras::WorldEnvCmdKind::SetTime) {
+                    if (!time_mgr || !nxrt::mem::is_mapped(time_mgr, 64)) {
+                        std::snprintf(last_status, sizeof(last_status), "未进入地图 (time_mgr=0)");
+                        return;
+                    }
+                    const int hh = std::clamp(cmd.arg0, 0, 23);
+                    const int mm = std::clamp(cmd.arg1, 0, 59);
+                    *c = saved;
+                    c->x[0] = time_mgr;
+                    c->x[1] = static_cast<uint32_t>(hh);
+                    c->x[2] = static_cast<uint32_t>(mm);
+                    nxrt::dispatch_call(c, mb + 0x2d5470ull);  // setTime(time_mgr, hh, mm)
+                    std::snprintf(last_status, sizeof(last_status), "时间已设为 %02d:%02d", hh, mm);
+                    NXLOG_I("xc2-env", "setTime %02d:%02d", hh, mm);
+                } else if (cmd.kind == nxrt::extras::WorldEnvCmdKind::SetTimeStop) {
+                    if (!time_mgr || !nxrt::mem::is_mapped(time_mgr, 64)) {
+                        std::snprintf(last_status, sizeof(last_status), "未进入地图 (time_mgr=0)");
+                        return;
+                    }
+                    *c = saved;
+                    c->x[0] = time_mgr;
+                    c->x[1] = cmd.arg0 ? 1u : 0u;
+                    nxrt::dispatch_call(c, mb + 0x2d5ec0ull);  // stopTime(time_mgr, stop)
+                    std::snprintf(last_status, sizeof(last_status), "%s", cmd.arg0 ? "已冻结时间流逝" : "已恢复时间流逝");
+                    NXLOG_I("xc2-env", "stopTime=%d", cmd.arg0 ? 1 : 0);
+                }
+            };
+            run_one(peek);
+            nxrt::extras::WorldEnvDebugCmd next{};
+            while (nxrt::extras::world_env_debug_pop_cmd(&next)) run_one(next);
+            *c = saved;
+            return true;
+        }();
+
+        if (have_cmd || (tick_cnt++ % 15u) == 0u) {
+            const uint64_t mb = g_env_dbg_main_base;
+            auto read_t = [](uint64_t addr, auto& out) -> bool {
+                if (!addr || !nxrt::mem::is_mapped(addr, sizeof(out))) return false;
+                std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(out));
+                return true;
+            };
+            nxrt::extras::WorldEnvDebugSnapshot snap{};
+            std::snprintf(snap.last_status, sizeof(snap.last_status), "%s", last_status);
+
+            uint64_t time_mgr = 0, weather_mgr = 0;
+            const bool have_tm = read_t(mb + 0x0e9a4a8ull, time_mgr) && time_mgr && nxrt::mem::is_mapped(time_mgr, 64);
+            const bool have_wm = read_t(mb + 0x1070be0ull, weather_mgr) && weather_mgr && nxrt::mem::is_mapped(weather_mgr, 32);
+            if (have_tm) {
+                uint32_t flags = 0, packed_hms = 0;
+                if (read_t(time_mgr + 12ull, flags)) snap.time_stopped = (flags & 2u) != 0;
+                if (read_t(time_mgr + 44ull, packed_hms)) {
+                    snap.hour = static_cast<int>((packed_hms >> 12) & 0x1fu);
+                    snap.minute = static_cast<int>((packed_hms >> 6) & 0x3fu);
+                }
+            }
+            if (have_wm) {
+                uint8_t auto_rot = 1;
+                if (read_t(weather_mgr + 9ull, auto_rot)) snap.weather_locked = (auto_rot == 0);
+            }
+            if (have_tm && have_wm) {
+                const ::Ctx saved = *c;
+                nxrt::dispatch_call(c, mb + 0x3074c0ull);  // getCurrentMapId()
+                const uint32_t map_id = static_cast<uint32_t>(c->x[0]);
+                snap.map_id = map_id;
+                if (map_id != 0) {
+                    snap.valid = true;
+                    for (uint32_t s = 1; s <= 4; ++s) {
+                        *c = saved;
+                        c->x[0] = map_id;
+                        c->x[1] = s;
+                        nxrt::dispatch_call(c, mb + 0x29c720ull);  // getMapWeatherId(map_id, s)
+                        snap.slot_weather_ids[s - 1] = static_cast<uint32_t>(c->x[0]);
+                    }
+                    *c = saved;
+                    c->x[0] = 0;
+                    nxrt::dispatch_call(c, mb + 0x2d70c0ull);  // getCurrentWeatherSlot(0)
+                    snap.current_slot = static_cast<uint32_t>(c->x[0]);
+
+                    // Read active weather_id directly from weather queue (main+0x1070ab0, mirroring f_71002d70c0).
+                    const uint64_t q = mb + 0x1070ab0ull;
+                    uint32_t cnt = 0;
+                    if (read_t(q + 296ull, cnt) && cnt != 0) {
+                        uint8_t idx = 0;
+                        if (read_t(q + 9ull, idx)) {
+                            uint64_t node = q + (static_cast<uint64_t>(idx) << 4);
+                            if (cnt != 1 && read_t(node + 9ull, idx)) {
+                                node = q + (static_cast<uint64_t>(idx) << 4);
+                            }
+                            uint64_t entry = 0;
+                            uint32_t wid = 0;
+                            if (read_t(node, entry) && entry && read_t(entry + 8ull, wid)) {
+                                snap.current_weather_id = wid;
+                            }
+                        }
+                    }
+                }
+                *c = saved;
+            }
+            {
+                static uint32_t s_cached_map_id = 0;
+                static char s_cached_map_name[48] = {};
+                static char s_cached_map_res[16] = {};
+                if (snap.map_id != s_cached_map_id || (snap.map_id != 0 && s_cached_map_name[0] == '\0' && s_cached_map_res[0] == '\0')) {
+                    s_cached_map_id = snap.map_id;
+                    xc2::nav::resolve_map_label(snap.map_id, s_cached_map_name, sizeof s_cached_map_name,
+                                                s_cached_map_res, sizeof s_cached_map_res);
+                }
+                std::snprintf(snap.map_name, sizeof snap.map_name, "%s", s_cached_map_name);
+                std::snprintf(snap.map_res, sizeof snap.map_res, "%s", s_cached_map_res);
+            }
+            nxrt::extras::world_env_debug_set_snapshot(snap);
+        }
+    }
+    if (g_env_dbg_orig_applet_update) g_env_dbg_orig_applet_update(c);
+}
+
+static void arm_world_env_debug_301(uint64_t main_base) {
+    g_env_dbg_main_base = main_base;
+    const uint64_t va = main_base + 0x149250ull;  // GameApplet::update
+    g_env_dbg_orig_applet_update = nxrt::fn_lookup(va);
+    if (g_env_dbg_orig_applet_update) {
+        nxrt::fn_register(va, wrap_world_env_debug_update);
+        NXLOG_I("xc2-env", "world time/weather debug hook armed on GameApplet::update (0x%llx)",
+                static_cast<unsigned long long>(va));
+    } else {
+        NXLOG_W("xc2-env", "GameApplet::update 0x%llx NOT found; world time/weather debug disabled",
+                static_cast<unsigned long long>(va));
+    }
 }
 
 static void arm_teardown_cadence_301(uint64_t main_base, int64_t fps) {
@@ -3161,21 +3489,15 @@ static Xc2RenderIntent resolve_xc2_render_intent() {
         int64_t explicit_rcls = nxrt::config_get_int("xc2", "res_class", 0);
         const std::string uw_cfg = nxrt::config_get_str("xc2", "ultrawide", "auto");
         const bool uw_off = (uw_cfg == "off" || uw_cfg == "0" || uw_cfg == "false" || uw_cfg == "OFF" || uw_cfg == "FALSE");
-        if (!uw_off && g_boot_win_w >= 1280 && g_boot_win_h >= 720) {
-            const double asp = static_cast<double>(g_boot_win_w) / static_cast<double>(g_boot_win_h);
-            if (asp > 1.85 || asp < 1.72) {
-                double tw = static_cast<double>(g_boot_win_w);
-                double th = static_cast<double>(g_boot_win_h);
-                if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
-                if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
-                int32_t uw_w = std::clamp<int32_t>((static_cast<int32_t>(std::llround(tw)) + 8) & ~15, 640, 3840);
-                int32_t uw_h = std::clamp<int32_t>((static_cast<int32_t>(std::llround(th)) + 4) & ~7, 360, 2160);
-                r.ultrawide = true;
-                r.uw_base_w = uw_w;
-                r.uw_base_h = uw_h;
-                if (explicit_mode <= 0) explicit_mode = 2;
-                explicit_rcls = 4;
-            }
+        if (!uw_off && g_boot_win_w >= 1280 && g_boot_win_h >= 720 &&
+            nxrt::display_plan::non_16_9_aspect(g_boot_win_w, g_boot_win_h)) {
+            const nxrt::display_plan::Size base =
+                nxrt::display_plan::ultrawide_base_size(g_boot_win_w, g_boot_win_h);
+            r.ultrawide = true;
+            r.uw_base_w = base.width;
+            r.uw_base_h = base.height;
+            if (explicit_mode <= 0) explicit_mode = 2;
+            explicit_rcls = 4;
         }
         if (explicit_mode > 0) {
             r.mode = explicit_mode;
@@ -3189,8 +3511,10 @@ static Xc2RenderIntent resolve_xc2_render_intent() {
             if (cw <= 0 && ch <= 0 && explicit_mode == 2 && rq && rq->share > 0.0) {
                 // Honor [upscale] render_quality % when native_res=2 has no explicit native_w/native_h override (issue #94).
                 // Align to 4 pixels to match XC2's f_710085f090 internal 4-pixel rounding.
-                r.w = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(def_w) * rq->share * 0.25) * 4), 640, def_w);
-                r.h = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(def_h) * rq->share * 0.25) * 4), 360, def_h);
+                const nxrt::display_plan::Size render =
+                    nxrt::display_plan::ultrawide_render_size(def_w, def_h, rq->share);
+                r.w = render.width;
+                r.h = render.height;
                 r.from_quality = true;
                 r.quality_key = rq->key;
             } else {
@@ -3338,12 +3662,9 @@ static bool xc2_is_known_cam_aspect(float asp) {
 }
 
 static void xc2_compute_uw_base(int out_w, int out_h, int32_t* uw_w, int32_t* uw_h) {
-    double tw = static_cast<double>(out_w);
-    double th = static_cast<double>(out_h);
-    if (tw > 3840.0) { th *= 3840.0 / tw; tw = 3840.0; }
-    if (th > 2160.0) { tw *= 2160.0 / th; th = 2160.0; }
-    *uw_w = std::clamp<int32_t>((static_cast<int32_t>(std::llround(tw)) + 8) & ~15, 640, 3840);
-    *uw_h = std::clamp<int32_t>((static_cast<int32_t>(std::llround(th)) + 4) & ~7, 360, 2160);
+    const nxrt::display_plan::Size base = nxrt::display_plan::ultrawide_base_size(out_w, out_h);
+    *uw_w = base.width;
+    *uw_h = base.height;
 }
 
 static bool xc2_live_res_query(int out_w, int out_h, const char* quality_key, bool /*ultrawide_auto*/) {
@@ -3361,13 +3682,15 @@ static bool xc2_live_res_apply(int out_w, int out_h, const char* quality_key, bo
     if (!xc2_live_res_query(out_w, out_h, quality_key, ultrawide_auto)) return false;
     const nxrt::RenderQualityMode* rq = nxrt::render_quality_mode(quality_key);
     const double asp = static_cast<double>(out_w) / static_cast<double>(out_h);
-    const bool want_uw = ultrawide_auto && (asp > 1.85 || asp < 1.72);
+    const bool want_uw = ultrawide_auto && nxrt::display_plan::non_16_9_aspect(out_w, out_h);
     if (want_uw) {
         int32_t uw_w = 0, uw_h = 0;
         xc2_compute_uw_base(out_w, out_h, &uw_w, &uw_h);
         // Align to 4 pixels to match XC2's f_710085f090 internal 4-pixel rounding.
-        const int32_t tw = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(uw_w) * rq->share * 0.25) * 4), 640, uw_w);
-        const int32_t th = std::clamp<int32_t>(static_cast<int32_t>(std::llround(static_cast<double>(uw_h) * rq->share * 0.25) * 4), 360, uw_h);
+        const nxrt::display_plan::Size render =
+            nxrt::display_plan::ultrawide_render_size(uw_w, uw_h, rq->share);
+        const int32_t tw = render.width;
+        const int32_t th = render.height;
         std::lock_guard<std::mutex> lk(g_xc2_live_res.req_mu);
         g_xc2_live_res.req_uw_w = uw_w;
         g_xc2_live_res.req_uw_h = uw_h;
@@ -5337,25 +5660,19 @@ int main(int argc, char **argv) {
         start_borderless = (play_disp.window_mode == "borderless");
         start_exclusive = (play_disp.window_mode == "exclusive");
         const bool start_fullscreen = start_borderless || start_exclusive;
-        int win_w = static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0));
-        int win_h = static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0));
+        const int desktop_w = ::GetSystemMetrics(SM_CXSCREEN);
+        const int desktop_h = ::GetSystemMetrics(SM_CYSCREEN);
+        const nxrt::display_plan::BootWindow boot = nxrt::display_plan::boot_window_size(
+            start_fullscreen,
+            static_cast<int>(nxrt::config_get_int("gfx", "window_width", 0)),
+            static_cast<int>(nxrt::config_get_int("gfx", "window_height", 0)),
+            play_disp.width, play_disp.height, desktop_w, desktop_h);
         const char* size_src = "[gfx] window_width/height";
-        if (!start_fullscreen && (win_w <= 0 || win_h <= 0) && play_disp.width >= 320 && play_disp.height >= 240) {
-            win_w = play_disp.width;
-            win_h = play_disp.height;
-            size_src = "controls.ini";
-        }
-        if (start_fullscreen || win_w <= 0 || win_h <= 0) {
-            win_w = ::GetSystemMetrics(SM_CXSCREEN);
-            win_h = ::GetSystemMetrics(SM_CYSCREEN);
-            if (win_w < 320 || win_h < 240) { win_w = 1280; win_h = 720; }   // no desktop mode to ask (session 0)
-            // Cap default windowed size at 1440p preserving aspect ratio so 4K desktops stay sharp without blowing VRAM at first boot.
-            if (!start_fullscreen && win_h > 1440) {
-                win_w = (std::max)(320, static_cast<int>(static_cast<long long>(win_w) * 1440 / win_h));
-                win_h = 1440;
-            }
-            size_src = "auto display";
-        }
+        if (boot.source == nxrt::display_plan::WindowSizeSource::ControlsIni) size_src = "controls.ini";
+        else if (boot.source == nxrt::display_plan::WindowSizeSource::Display ||
+                 boot.source == nxrt::display_plan::WindowSizeSource::Fallback) size_src = "auto display";
+        const int win_w = boot.width;
+        const int win_h = boot.height;
         wd.width = win_w;
         wd.height = win_h;
         g_boot_win_w = win_w;
@@ -5439,6 +5756,16 @@ int main(int argc, char **argv) {
         // arm_frame_rate all observe the same presented frames.
         nxrt::FrameLimiter *frame_limiter = nxrt::play::limiter();
         g_frame_limiter = frame_limiter;
+        if (!headless) {
+            // The window system may grant a smaller client area than requested (or a different fullscreen size).
+            // The swapchain and the game's ultrawide base use the active pixel size, not the request.
+            int actual_w = 0, actual_h = 0;
+            nxrt::platform::pixel_size(&actual_w, &actual_h);
+            const nxrt::display_plan::Size actual =
+                nxrt::display_plan::window_pixel_size(actual_w, actual_h, g_boot_win_w, g_boot_win_h);
+            g_boot_win_w = actual.width;
+            g_boot_win_h = actual.height;
+        }
         const Xc2RenderIntent ri = resolve_xc2_render_intent();
         if (ri.mode > 0 && !nxrt::config_has("gfx", "render_scale") && !nxrt::config_has("gfx", "output_scale")) {
             nxrt::gfx::tuning().game_handles_render_quality.store(true, std::memory_order_relaxed);
@@ -5648,6 +5975,7 @@ int main(int argc, char **argv) {
     arm_native_res(main_base);
     xc2::party::arm_301(main_base);
     xc2::wardrobe::arm_301(main_base);
+    arm_world_env_debug_301(main_base);
     xc2::gfx_enhance::arm_301(main_base);
     arm_qte_ring_smooth(main_base);
     // XC2_BUMP_MENU_RESOURCE=<bytes>: raise the compiled-in MenuResource budget (HANDOVER 84, DIAGNOSTIC). The 3.0.0 content

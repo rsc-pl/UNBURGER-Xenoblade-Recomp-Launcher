@@ -186,6 +186,10 @@ fn xb3_setup_is_enabled_and_names_no_borrowed_adapter() {
     assert!(!no_root.enabled);
     let reason = no_root.reason.unwrap_or_default();
     assert!(
+        reason.contains("Choose an installation folder before starting Setup"),
+        "{reason}"
+    );
+    assert!(
         reason.contains("explicitly chosen install root"),
         "{reason}"
     );

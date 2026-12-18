@@ -9,6 +9,7 @@
 // the Windows/Proton build, and xc2_boot.cpp itself is not edited.
 #pragma once
 
+#include "nxrt/platform.h"
 #include "nxrt/win_compat.h"
 
 #ifndef NXRT_BOOT_WIN32_ICON_SHIM
@@ -46,8 +47,14 @@ using LPCH = char*;   // GetEnvironmentStringsA result
 
 // Window-icon/GDI surface: the boot code reaches these only after nxrt::platform::create_window()
 // returned a non-null HWND (never in headless mode). The Linux platform layer does not expose an
-// HWND, so these are inert. Kept as inline definitions so the unchanged boot TU links.
-static inline int GetSystemMetrics(int) { return 0; }
+// HWND, so the icon and GDI calls are inert. GetSystemMetrics answers the primary desktop size for
+// the screen metrics the boot's auto-display path reads; the other metrics stay zero.
+static inline int GetSystemMetrics(int index) {
+    if (index != SM_CXSCREEN && index != SM_CYSCREEN) return 0;
+    int w = 0, h = 0;
+    if (!nxrt::platform::desktop_size(&w, &h)) return 0;
+    return index == SM_CXSCREEN ? w : h;
+}
 static inline HGDIOBJ GetStockObject(int) { return nullptr; }
 static inline HDC GetDC(HWND) { return nullptr; }
 static inline int ReleaseDC(HWND, HDC) { return 1; }

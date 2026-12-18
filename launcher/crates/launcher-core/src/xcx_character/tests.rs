@@ -213,7 +213,7 @@ fn build_archive(members: &[ArchiveMember<'_>]) -> (Vec<u8>, Vec<u8>) {
     (index, data)
 }
 
-/// A `DEF_PcList` with the audited roster shape. Rows 1 to 22 are the party, row 50 is an
+/// A `DEF_PcList` fixture with the supported roster shape. Rows 1 to 22 are the party, row 50 is an
 /// alternate row of the character at row 11, and the remaining rows are non-playable fillers.
 fn catalog_tables() -> Vec<TableSpec> {
     let mut pc_rows = Vec::new();
@@ -601,7 +601,7 @@ fn a_missing_or_invalid_configuration_reports_the_reason() {
 }
 
 #[test]
-fn the_bdat_and_archive_readers_decode_the_audited_layout() {
+fn the_bdat_and_archive_readers_decode_the_supported_layout() {
     let raw = build_bdat(&catalog_tables());
     let parsed = BdatFile::parse(raw.clone()).expect("synthetic bdat");
     assert!(parsed.table("DEF_PcList").is_some());

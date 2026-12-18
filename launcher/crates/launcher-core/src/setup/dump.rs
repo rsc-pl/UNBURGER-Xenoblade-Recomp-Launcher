@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::game::{GameKind, GameProfile, NupLayout};
 use crate::mods::patch::TARGET_MAIN_BUILD_ID_40;
+use crate::platform::fs::{HostFs, SystemHostFs};
 
 pub const EXEFS_FILES: [&str; 7] = crate::game::EXEFS_MODULES;
 /// Switch 2 Edition Upgrade Pack title ID: its RomFS is the game, not a normal add-on.
@@ -1671,17 +1672,23 @@ fn extract_nup_with_layout_for(
         }
     }
     // The Switch 2 game RomFS is one add-on title. Point `romfs` at it instead of duplicating a
-    // multi-GiB tree. A filesystem that refuses the symlink falls back to a real copy, exactly as
-    // the reference extractor does.
+    // multi-GiB tree. Unix uses a relative symlink that survives the publish rename. Windows uses
+    // an absolute junction created after the publish rename, because NTFS junctions cannot store a
+    // relative target; a filesystem that refuses the link still falls back to a real copy.
+    let mut deferred_romfs_id: Option<String> = None;
     if layout == NupLayout::Switch2Dlc {
         if let Some(index) = data_index {
             let link = staging.join("romfs");
             if fs::symlink_metadata(&link).is_err() {
                 let id = format!("{:016X}", nup.packages[index].title_id);
-                let relative = PathBuf::from("dlc").join(&id).join("romfs");
-                let target = staging.join(&relative);
-                if crate::platform::fs::link_relative_dir(&relative, &link).is_err() {
-                    copy_tree(&target, &link, cancel)?;
+                if cfg!(windows) {
+                    deferred_romfs_id = Some(id);
+                } else {
+                    let relative = PathBuf::from("dlc").join(&id).join("romfs");
+                    let target = staging.join(&relative);
+                    if crate::platform::fs::link_relative_dir(&relative, &link).is_err() {
+                        copy_tree(&target, &link, cancel)?;
+                    }
                 }
             }
         }
@@ -1719,6 +1726,20 @@ fn extract_nup_with_layout_for(
             out.display()
         ));
     }
+    if let Some(id) = deferred_romfs_id {
+        if let Err(error) = link_switch2_romfs_after_publish(out, &id, cancel) {
+            let rollback = rollback_failed_publish(out, &staging, &previous, had_previous);
+            return Err(format!(
+                "the .nup was extracted but cannot link romfs in {}: {error}; {}",
+                out.display(),
+                match rollback {
+                    Ok(()) if had_previous => "the previous dump was restored".to_string(),
+                    Ok(()) => "the incomplete new dump was removed".to_string(),
+                    Err(rollback_error) => format!("rollback failed: {rollback_error}"),
+                }
+            ));
+        }
+    }
     staging_tree.keep = true;
     if had_previous {
         // The new tree is in place and complete; the copy moved aside is now redundant.
@@ -1740,6 +1761,57 @@ impl Drop for StagingTree {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+fn link_switch2_romfs_after_publish(
+    out: &Path,
+    id: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let link = out.join("romfs");
+    let absolute_out = if out.is_absolute() {
+        out.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("cannot resolve {}: {error}", out.display()))?
+            .join(out)
+    };
+    let target = absolute_out.join("dlc").join(id).join("romfs");
+    match SystemHostFs.link_dir(&target, &link) {
+        Ok(_) => Ok(()),
+        Err(link_error) => copy_tree(&target, &link, cancel).map_err(|copy_error| {
+            format!(
+                "cannot link {} -> {} ({link_error}); fallback copy failed: {copy_error}",
+                link.display(),
+                target.display()
+            )
+        }),
+    }
+}
+
+fn rollback_failed_publish(
+    out: &Path,
+    staging: &Path,
+    previous: &Path,
+    had_previous: bool,
+) -> Result<(), String> {
+    fs::rename(out, staging).map_err(|error| {
+        format!(
+            "cannot move the failed new dump {} back to {}: {error}",
+            out.display(),
+            staging.display()
+        )
+    })?;
+    if had_previous {
+        fs::rename(previous, out).map_err(|error| {
+            format!(
+                "cannot restore the previous dump {} to {}: {error}",
+                previous.display(),
+                out.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Recursive copy used only when a symlink cannot be created. Cancellation is checked between
@@ -2032,6 +2104,40 @@ mod tests {
         assert!(extract_nup(&bad, &root.join("out"), &|| false).is_err());
         let nup = synthetic_nup(&root, b"NSO0");
         assert!(extract_nup(&nup, &root.join("out2"), &|| true).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn switch2_romfs_link_after_publish_points_at_the_final_tree() {
+        let root = temp("switch2-link");
+        let out = root.join("nup_dump");
+        let target = out.join("dlc").join("0100E95004038000").join("romfs");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("bf3.ard"), b"archive").unwrap();
+        link_switch2_romfs_after_publish(&out, "0100E95004038000", &|| false).unwrap();
+        assert_eq!(
+            fs::read(out.join("romfs").join("bf3.ard")).unwrap(),
+            b"archive"
+        );
+        assert!(SystemHostFs.is_reparse(&out.join("romfs")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rollback_failed_publish_restores_the_previous_dump() {
+        let root = temp("rollback-publish");
+        let out = root.join("nup_dump");
+        let staging = root.join(".nup_dump.extract-1");
+        let previous = root.join(".nup_dump.previous-1");
+        fs::create_dir_all(out.join("failed")).unwrap();
+        fs::write(out.join("failed/new.txt"), b"new").unwrap();
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("keep.txt"), b"old").unwrap();
+        rollback_failed_publish(&out, &staging, &previous, true).unwrap();
+        assert!(!out.join("failed").exists());
+        assert_eq!(fs::read(out.join("keep.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(staging.join("failed/new.txt")).unwrap(), b"new");
         let _ = fs::remove_dir_all(root);
     }
 }

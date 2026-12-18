@@ -485,7 +485,7 @@ for m in "${MODULES[@]}"; do
   if ((${#lift_tasks[@]} > 0)); then
     if ! nxrt_run_task_scripts "$LIFT_JOBS_VALUE" "${lift_tasks[@]}"; then
       echo "error: compiling lifted $m failed; the compiler error above names the source. No link was attempted." >&2
-      echo "       If the error says the translation unit is too large, the lifter correction is not applied: run patch_nxrecomp.py --check." >&2
+      echo "       If Clang reports an oversized translation unit, verify the installed lifter correction and the provenance of the generated module (patch_nxrecomp.py --check)." >&2
       exit 2
     fi
   fi

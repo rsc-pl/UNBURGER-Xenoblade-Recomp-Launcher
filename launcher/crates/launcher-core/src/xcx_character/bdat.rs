@@ -12,7 +12,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 
-/// File magic of the audited BDAT layout (`0x01001004`).
+/// File magic of the supported BDAT layout (`0x01001004`).
 const FILE_MAGIC: u32 = 0x0100_1004;
 /// Table magic of the same layout.
 const TABLE_MAGIC: u32 = 0x3004;
@@ -26,7 +26,7 @@ const MAX_STORED: u64 = 1 << 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BdatError {
-    /// The bytes are not a BDAT file or an `arh2` archive of the audited layout.
+    /// The bytes are not a BDAT file or an `arh2` archive of the supported layout.
     NotBdat,
     /// A header, offset, column or cell points outside its containing bytes.
     Damaged(String),
@@ -35,7 +35,7 @@ pub enum BdatError {
 impl fmt::Display for BdatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BdatError::NotBdat => f.write_str("not a BDAT or arh2 file of the audited layout"),
+            BdatError::NotBdat => f.write_str("not a BDAT or arh2 file of the supported layout"),
             BdatError::Damaged(message) => write!(f, "damaged data: {message}"),
         }
     }
@@ -162,7 +162,7 @@ struct ColumnShape {
     string: bool,
 }
 
-/// The column type codes of the audited layout. Codes 10 to 13 are narrower aliases of the
+/// The column type codes of the supported layout. Codes 10 to 13 are narrower aliases of the
 /// earlier types.
 fn column_shape(code: u8) -> Option<ColumnShape> {
     match code {
@@ -645,7 +645,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hashes_match_the_audited_vectors() {
+    fn hashes_match_the_reference_vectors() {
         assert_eq!(xxh64(b""), 0xef46_db37_51d8_e999);
         assert_eq!(murmur3(b"test"), 0xba6b_d213);
         // The Switch 2 reference port's hash for the common data file in sts.arh.

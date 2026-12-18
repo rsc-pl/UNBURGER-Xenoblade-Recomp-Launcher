@@ -79,38 +79,52 @@ separate native ELF build is in `runtime-native/`.
 ### Runtime and boot patches
 
 The maintained runtime patch `runtime-native/targets/xc2ns2/native/patches/xc2_nav_overlay-ui-language.diff`
-(SHA-256 `3db6d0b43b63343b79744d1360125a723858502123e5b7fd3e1112e99736e288`) pins exact lines
-in the upstream v0.4.0 `xc2_nav_overlay.cpp` (source SHA-256
-`9536f430a0ffe6d56f6f10879a520a43414e8bf1616d6e19f2dc8085074e32ee`). It makes the overlay's own
+(SHA-256 `93e7b0a902be2deb880448e126110ab0549efe6ecc04872c7a783601878e885a`) pins exact lines
+in the vendored `xc2_nav_overlay.cpp` (source SHA-256
+`6822f864718a1188985dfa0d2ab497a537417b9005f12776612a381a8e66f38d`). It makes the overlay's own
 chrome (banner labels, key hints, toasts and the F4 picker) follow `nxrt::ui::language()`
 (`controls.ini [fps] menu_lang`) instead of the title's `[system] language` slot; game BDAT text is
 untouched.
 
-The XB3 target applies the diffs in `runtime-native/targets/xc3ns2/native/patches/`:
+The maintained XB3 diffs live in `runtime-native/targets/xc3ns2/native/patches/`. Both the Linux
+production boot build and the Windows production `xc3_rt` build apply the two `xc3_boot` diffs to
+a build-tree copy of `xc3_boot.cpp`, shared-screenshot first and binding-engine-mouse second. The
+`nxrecomp-*` lifter diffs apply to the installed `nxrecomp` package, not to `xc3_boot.cpp`:
 
-| Patch | Purpose |
-|---|---|
-| `xc3_boot-binding-engine-mouse.diff` | boot input/engine wiring and mouse camera |
-| `nxrecomp-extra-entry-extent.diff` | lifter entry-extent correction |
-| `nxrecomp-intra-function-ret.diff` | intra-function return handling |
-| `nxrecomp-stlr-seqcst.diff` | `stlr` sequential-consistency handling |
-| `nxrecomp-br-dispatch-lr.diff` | branch dispatch through `lr` |
-| `nxrecomp-dp1-opcode2-pac.diff` | data-processing opcode-2 PAC handling |
-| `nxrecomp-tier2-pac-register.diff` | tier-2 PAC register handling |
+| Patch | Target | Purpose |
+|---|---|---|
+| `xc3_boot-shared-screenshot.diff` | `xc3_boot.cpp` | removes the boot's local F12 screenshot capture so the shared play layer owns screenshots |
+| `xc3_boot-binding-engine-mouse.diff` | `xc3_boot.cpp` | boot input/engine wiring and mouse camera |
+| `nxrecomp-extra-entry-extent.diff` | installed `nxrecomp` package | lifter entry-extent correction |
+| `nxrecomp-intra-function-ret.diff` | installed `nxrecomp` package | intra-function return handling |
+| `nxrecomp-stlr-seqcst.diff` | installed `nxrecomp` package | `stlr` sequential-consistency handling |
+| `nxrecomp-br-dispatch-lr.diff` | installed `nxrecomp` package | branch dispatch through `lr` |
+| `nxrecomp-dp1-opcode2-pac.diff` | installed `nxrecomp` package | data-processing opcode-2 PAC handling |
+| `nxrecomp-tier2-pac-register.diff` | installed `nxrecomp` package | tier-2 PAC register handling |
 
-`apply_upstream_patch.py` refuses a source that does not match byte for byte: there is no fuzz and
-no line offset. A new upstream snapshot means regenerating a diff against it and re-running the
+Each boot patch applies in the order listed to a generated copy. Each old hunk must match at its
+declared line; there is no fuzz or offset search. A mismatched hunk stops the build before the
+generated source is written. The applier rejects CRLF input and reports the input, patch and
+output SHA-256 hashes. The XBX lifter correction additionally requires its pinned source and
+result hashes. A new upstream snapshot means regenerating a diff against it and re-running the
 affected test (`ctest -R xc2_nav_ui_language` for the XB2 overlay patch).
 
-The XBX target applies one correction to the installed `nxrecomp` package before it lifts:
-`runtime-native/targets/xcxns2/native/patches/nxrecomp-bounded-discovery.diff` (SHA-256
+The XBX target applies one discovery correction to the installed `nxrecomp` package before it
+lifts. `runtime-native/targets/xcxns2/native/patches/nxrecomp-bounded-discovery.diff` (SHA-256
 `fcd671015d45c1ce230c226d932d96f5038ff5906993ddbe1abdfaab7ef96201`, against the v0.4.0
 `program.py` `6d4c0daecb07fb60af09fdb64c09bf56a65a6f6d29057fda7c6d56fa416e1663`, result
-`0c878889db8d0788bb8f7054aad98dcfbdaa51deb4bbb5ef1caf4f94be03afff`). It makes discovery end a
-found entry at the next known entry and rescan an entry whose end shrank, so one large gap without
-unwind data is not lifted into every branch target. `patch_nxrecomp.py` verifies the source, patch
-and result hashes, applies the correction to the installed package only, and writes a small marker
-beside it.
+`0c878889db8d0788bb8f7054aad98dcfbdaa51deb4bbb5ef1caf4f94be03afff`) covers the upstream engine
+payload package. `runtime-native/targets/xcxns2/native/patches/nxrecomp-bounded-discovery-shared.diff`
+(SHA-256 `d9af38a3b02182f315a5ca64e5ef356056ef2fe112333c2cb055ef6611302483`, against the shared
+managed payload's `program.py` `86bdc6765b93a7f045a54ffdefd87fccae44309e74fc43b3db0ab2cca96883d8`,
+result `dadfec9210eae6e1f065636779b3c849e5dec0924e8d65f0d9fbe8d79793fdb8`) covers the same
+correction on the shared payload state that already carries the earlier extra-entry and
+branch-dispatch corrections. Both diffs make discovery end a found entry at the next known entry
+and rescan an entry whose end shrank, so one large gap without unwind data is not lifted into every
+branch target. `patch_nxrecomp.py` verifies the source, patch and result hashes for the installed
+base, applies the correction to the installed package only, and writes a small marker beside it.
+The native Windows Setup stages and applies the same correction before its lift driver imports the
+lifter.
 
 ## Build interfaces
 
@@ -147,18 +161,41 @@ C++ and writes `build/native/install-manifest.json`.
 
 ## Compatibility contracts
 
-- **Runtime ABI.** The Windows target exports 17 names from `xc2_rt.def`. A changed export set
-  requires a rebuilt link and a rebased adapter; a missing ABI is an error, never an empty
+- **Runtime ABI.** The legacy upstream `runtime/xc2_rt.def` interface lists 17 names for the
+  historical/Proton route. The native Windows per-title DLLs export 18 C names per
+  `runtime-native/include/nxrt/rt_abi.h` and `runtime-native/cmake/windows_dll.cmake`: three title
+  control functions (`<prefix>_rt_set_modules`, `<prefix>_rt_main` and
+  `<prefix>_rt_build_stamp`), twelve shared helper functions and three flat-table data symbols.
+  The CMake comment about the three functions names the control entries, not the whole exported
+  surface. Actual DLL export tables and import libraries are verified separately. A changed export
+  set requires a rebuilt link and a rebased adapter; a missing ABI is an error, never an empty
   manifest entry.
 - **Config format.** `nxrt.ini` keys are compared with the installed file. Added and removed
-  `(section, key)` pairs are reported, but the launcher never rewrites configuration.
+  `(section, key)` pairs are reported. The settings writer changes selected supported keys and
+  preserves unrelated entries; it writes changed INI files atomically, writes dependent
+  `[gfx] window_width`/`window_height` values when the resolution changes and mirrors
+  `[gfx] ui_language` when the launcher language changes. A version comparison is not a request
+  to replace the user's configuration.
 - **Lift/link cache.** The native cache key covers the effective patched lift hash, compiler
   identity, CPU, flags, headers, runtime ABI, stub sources, module list and install root. An IPS
   install, removal or update changes the lift hash, so no object from the previous patch can be
   paired with the new executable. Reuse requires the recorded artifact and the current inputs to
   match; a mismatch reruns the step instead of trusting `status.json`.
-- **Shaders.** The cache is append-only and keyed by archive size/mtime, harness and script hashes.
-  A missing or stale stamp is pending work, not a completed step.
+- **Native manifests.** All four title build scripts call a thin `write_native_manifest.py` wrapper
+  backed by `runtime-native/targets/shared/native_manifest_lib.py`; the Rust writers in
+  `launcher-core::setup` compute the same native ELF document. Native Linux writes
+  `build/native/install-manifest.json`, native Windows writes
+  `build/native-windows/install-manifest.json`, and the shared legacy upstream/Proton lift record
+  remains `build/install-manifest.json`. Each manifest records the lift, link, ABI, closure,
+  compiler and artifact identities. Readiness verifies those identities rather than only checking
+  that a file exists, a Windows link never satisfies the native capability check, and a native
+  link never overwrites the Windows evidence.
+- **Shaders.** The cache stores translated SPIR-V by code hash, with a stamp that records the
+  archive name, size and mtime, the translator identity and the script hashes. A changed
+  translator identity invalidates and retranslates the cache; an archive change may reuse
+  translations whose code hash is unchanged. Setup removes orphan entries, audits and repairs
+  translations whose recorded stage disagrees with the validated census, and retranslates the
+  remaining blocks. A missing or stale stamp is pending work, not a completed step.
 
 ## Layer separability
 
@@ -176,7 +213,8 @@ provider can be replaced independently:
 launcher-gui (Iced)       view models, navigation, consent prompts; never builds a process
 launcher-core             backend abstraction, storage, Setup orchestration, mods, voice,
                           diagnostics, launcher updates, Proton manager
-  └── backend trait       ProtonBackend (Linux/UMU) and one native ELF backend per title
+  └── backend trait       ProtonBackend (Linux/UMU), one native ELF backend per title,
+                          and NativeWindowsBackend
 launcher-unburger         release discovery, archive validation, IPS planning and mod lifecycle
 runtime-native            game-independent OS/HLE runtime and graphics shell
   ├── games/<id>/         game adapter data and title facts
@@ -188,10 +226,11 @@ upstream setup engine     xc2_setup.py and its payload, pinned by the adapter re
 upstream file names. `launcher-gui/tests/no_process.rs` mechanically forbids process construction
 in the view layer, so another front end can reuse `launcher-core`.
 
-**Core to backend.** `ExecutionBackend` is the only place a launch plan is formed. One
-implementation ships for the Windows route (`ProtonBackend`) and one native ELF implementation per
-title (`NativeLinuxBackend`, `Xb3NativeBackend`, `Xb1NativeBackend`, `XcxNativeBackend`). Adding a
-host backend means implementing the trait, not editing the GUI.
+**Core to backend.** `ExecutionBackend` is the only place a launch plan is formed.
+`ProtonBackend` implements the optional Linux Proton route;
+`NativeLinuxBackend`, `Xb3NativeBackend`, `Xb1NativeBackend` and `XcxNativeBackend` implement the
+native ELF route; `NativeWindowsBackend` implements the native Windows PE route. Adding a host
+backend means implementing the trait, not editing the GUI.
 
 **Core to upstream engine.** The Rust side invokes the upstream setup script through a versioned
 adapter. The adapter is local and an upstream ZIP does not overwrite it. An upstream change is
@@ -199,10 +238,11 @@ detected by the declared version and patch application, not by patching Rust gam
 
 ### Host and game boundaries
 
-Host assumptions are kept in a small number of named places: XDG and `$HOME` resolution, Steam and
-managed Proton roots, Linux-only system reads, process-group control, and the UMU/native shell
-wrappers. [`PORTABILITY.md`](PORTABILITY.md) lists the rules. A non-Linux host may be unsupported,
-but it must not silently read a foreign file or report a syscall as successful without evidence.
+Host assumptions are kept in a small number of named places: `HostDirs` for XDG and Windows Known
+Folder resolution, Steam and managed Proton roots for the optional Linux Proton route,
+Linux-only system reads, Unix process-group and Windows Job Object control, and the UMU/native
+shell wrappers. [`PORTABILITY.md`](PORTABILITY.md) lists the rules. Platform-specific behavior is
+explicit rather than inferred from a foreign file or a syscall result.
 
 `runtime-native` is game-independent. A title is added as a module:
 
@@ -211,7 +251,7 @@ but it must not silently read a foreign file or report a syscall as successful w
 | Data adapter | `runtime-native/games/<id>/<id>_data.cpp`, `<id>_game.h` | identity, title ids, Build IDs, file names |
 | Core adapter | `runtime-native/games/<id>/<id>_core.cpp` | title facts from `main.npdm`; links `nxrt` |
 | Target descriptor | `runtime-native/targets/<id>/target.json` | machine-readable target identity |
-| Native build | `runtime-native/targets/<id>/native/build_native_boot.sh`; XC2 and XC3 also ship `write_native_manifest.py` | ELF link; the launcher or that helper writes `install-manifest.json` |
+| Native build | `runtime-native/targets/<id>/native/build_native_boot.sh`; all four targets ship `write_native_manifest.py` backed by `targets/shared/native_manifest_lib.py` | ELF link; the script wrapper and the matching `launcher-core` writer produce the same `build/native/install-manifest.json` |
 
 CMake keeps the base build game-free (`NXRT_BUILD_GAMES=OFF`). A module is built with
 `-DNXRT_BUILD_GAMES=ON -DNXRT_GAMES="xc2ns2;xc3ns2;xc1de;xcxns2"`. The shipped adapters are the
@@ -266,7 +306,9 @@ install upstream payload updates after Setup; evaluation is a manual procedure:
 4. **Rebase.** Regenerate each adapter diff against the new script, apply the stack in order, and
    record every result hash in `native_link.rs`. Add the revision to `SUPPORTED_ADAPTERS`; the
    active revision is selected from the installed engine's SHA-256, so an existing install keeps
-   its verified adapter. If the ABI changed, re-check the 17 exports and rebuild the link.
+   its verified adapter. If the ABI changed, re-check the legacy `runtime/xc2_rt.def` interface
+   and the native Windows export lists (three control entries plus fifteen shared helpers and
+   data symbols, 18 names total) and rebuild the link.
 5. **Test.** Run the affected `launcher-core` tests, the CTest entries and the public gates, then
    update the pin and the recorded package identity.
 
@@ -278,15 +320,19 @@ incompatibility; it is never patched blind.
 Setup ensures `<install>/app` holds the pinned payload. The `bootstrap_payload` step downloads
 `XC2-package-dist-<version>.zip` and `SHA256SUMS.txt` from the official release, or reads a local
 archive with a supplied sums file. It verifies the SHA-256, extracts through the safe-entry checks
-into `work/updates/` staging and moves the payload into `app/`. An incomplete `app/` is moved to
-`work/updates/previous/app-invalid-<stamp>` before the fresh payload is installed; a complete
-payload returns immediately. Player data outside `app/` is never touched, and the downloaded
-archive is kept in `work/updates/downloads/`.
+into `work/updates/staging/bootstrap-<version>/`, assembles a staged `app/` and validates it
+before switching it into place. A verified current payload returns immediately; a supported older
+payload is replaced by normal online Setup; an incomplete or unknown payload is never used. A
+failure or cancellation before the switch leaves the previous `app/` untouched, and a failure
+after the switch restores it. The previous payload is kept under
+`work/updates/previous/app-<stamp>/` for recovery. Player data outside `app/` is never touched,
+and the downloaded archive is kept in `work/updates/downloads/`.
 
 ```text
 work/updates/downloads/               verified package and SHA256SUMS.txt
-work/updates/staging/bootstrap-<v>/   extraction directory
-work/updates/previous/app-invalid-*   an incomplete app/ moved aside
+work/updates/staging/bootstrap-<v>/   extracted archive and app-new/ staging tree
+work/updates/previous/app-<stamp>/    previous app/ kept after a switch
+work/updates/previous/app-failed-*    new app/ moved aside if post-switch validation fails
 ```
 
 ## Tests

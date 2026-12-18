@@ -5,7 +5,9 @@
 //! here. The definition is the single source of truth for the GUI widget kind, allowed values,
 //! default, numeric range, restart and rebuild flags, and the setting tooltip.
 //! `settings.dlss_dll_latent` is present but marked [`SettingDef::latent`]: upstream has strings
-//! for it but no widget, so no widget is created.
+//! for it but no widget, so no widget is created. The renderer controls (`settings.mirror_capture`
+//! and `settings.present_ahead`) are native runtime keys that upstream does not expose; the launcher
+//! writes them into `[nvn]` like any other setting.
 
 /// Which file a setting is written to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +113,9 @@ impl SettingDef {
     /// The upstream *read* normalisation. Used before a value is shown in the GUI.
     pub fn normalize(&self, value: &str) -> String {
         let v = value.trim();
+        if let Some(normalized) = normalize_float_choice(self, v) {
+            return normalized;
+        }
         match self.id {
             "settings.fps" => match v {
                 "0" | "30" => "0".into(),
@@ -145,6 +150,24 @@ impl SettingDef {
                     "2".into()
                 }
             }
+            // The runtime reads `on`/`off` as booleans and `auto` as the vendor-aware default; the
+            // normalisation shows the same meaning for the spellings it also accepts.
+            "settings.mirror_capture" => match v.to_ascii_lowercase().as_str() {
+                "auto" => "auto".into(),
+                "1" | "true" | "yes" | "on" => "on".into(),
+                _ => "off".into(),
+            },
+            // The runtime treats `auto` as the title/vendor default, clamps an integer to 0..3, and
+            // reads an unparsable value as the compiled 1. The display follows the same rules.
+            "settings.present_ahead" => match v.to_ascii_lowercase().as_str() {
+                "auto" => "auto".into(),
+                _ => match v.parse::<i64>() {
+                    Ok(n) if n <= 0 => "0".into(),
+                    Ok(n) if n >= 3 => "3".into(),
+                    Ok(n) => n.to_string(),
+                    Err(_) => "1".into(),
+                },
+            },
             "settings.voice_lang" => normalize_voice_lang(v),
             "settings.nav_color" => match v.to_ascii_lowercase().as_str() {
                 "crimson" | "auto" | "cyan" => v.to_ascii_lowercase(),
@@ -155,6 +178,12 @@ impl SettingDef {
             | "settings.nav_overlay"
             | "settings.nav_picker"
             | "settings.voice_subtitles"
+            | "settings.pbr_world"
+            | "settings.xc2_lod_smart_cap"
+            | "settings.xc2_lod_affect_shadow"
+            | "settings.xc2_npc_pool_guard"
+            | "settings.pbr_tex_override"
+            | "settings.pbr_workbench"
             | "config.minimize_on_play"
             | "config.skip_update_check" => {
                 if truthy(v) {
@@ -179,6 +208,29 @@ impl SettingDef {
         let v = value.trim();
         if matches!(self.kind, SettingKind::Text | SettingKind::Path) && v.contains(['\r', '\n']) {
             return Err("newlines are not allowed in a single-line setting".into());
+        }
+        if let Some((min, max)) = float_choice_range(self.id) {
+            let number = v
+                .parse::<f64>()
+                .map_err(|_| format!("{value:?} is not a number"))?;
+            if !number.is_finite() {
+                return Err(format!("{value:?} is not a finite number"));
+            }
+            if number < min {
+                return Err(format!(
+                    "{} is below the minimum {}",
+                    canonical_decimal(number),
+                    canonical_decimal(min)
+                ));
+            }
+            if number > max {
+                return Err(format!(
+                    "{} is above the maximum {}",
+                    canonical_decimal(number),
+                    canonical_decimal(max)
+                ));
+            }
+            return Ok(());
         }
         match self.kind {
             SettingKind::Select => {
@@ -391,7 +443,45 @@ pub const DEFINITIONS: &[SettingDef] = &[
         restart_required: true,
         restart_scope: Some("game"),
         rebuild_required: false,
-        tooltip: "Balanced keeps the existing background pipeline order. Smooth makes background work for programs the game has set but not yet drawn with yield to the work the next frames need. Can reduce hitching, at the cost of a later first-use compile. The same switch in the F1 Graphics menu applies live during play; changing it here applies at the next game start.",
+        tooltip: "Balanced uses the standard preparation order. Smooth gives priority to pipeline parts needed by upcoming draws, postponing speculative preparation. The same switch in the F1 Graphics menu applies live during play; changing it here applies at the next game start.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.mirror_capture",
+        name: "Mirror capture",
+        file: SettingFile::NxrtIni,
+        section: "nvn",
+        key: "mirror_capture",
+        kind: SettingKind::Select,
+        allowed: &["auto", "on", "off"],
+        default: "auto",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Auto keeps the title default: on for NVIDIA when the card can hold a whole-pool copy (a capture budget of at least 1536 MiB, about a 6 GiB card), off otherwise. On forces the capture, so every GPU read of a mirrored pool sees the bytes of its own submission, at the cost of video memory. Off reads the live pool. Pool mirroring must stay on (the F1 page's Faster GPU memory); with it off the capture stays off. Applies at the next start.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.present_ahead",
+        name: "Presentation lead",
+        file: SettingFile::NxrtIni,
+        section: "nvn",
+        key: "present_ahead",
+        kind: SettingKind::Select,
+        allowed: &["auto", "0", "1", "2", "3"],
+        default: "auto",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Auto follows the title and the GPU: one frame of lead while mirror capture is on, which is the NVIDIA default on all four titles. Xenoblade 3 leads only on NVIDIA; elsewhere it waits for each present because a storage range past the capture's 64 MiB bind cap is read live. 1, 2 and 3 always lead by that many frames; 0 always waits. Applies at the next start.",
         latent: false,
     },
     SettingDef {
@@ -807,6 +897,234 @@ pub const DEFINITIONS: &[SettingDef] = &[
         latent: false,
     },
     SettingDef {
+        id: "settings.pbr_world",
+        name: "World LOD, grass and shadows",
+        file: SettingFile::NxrtIni,
+        section: "pbr",
+        key: "world",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Master switch for the Xenoblade 2 world enhancements: multi-ring grass distance, shadow distance and quality, model and map LOD, and optional NPC spawn distance. Off by default and independent of the PBR lighting switch; the in-game F1 menu can toggle it live. Legacy [xc2] draw_distance is read only as a fallback when [pbr] world is absent. Writes [pbr] world.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.pbr_grass_distance",
+        name: "Grass distance",
+        file: SettingFile::NxrtIni,
+        section: "pbr",
+        key: "grass_distance",
+        kind: SettingKind::Select,
+        allowed: &["0.5", "1.0", "1.6", "2.0", "2.5", "3.0", "3.5", "4.0"],
+        default: "1.6",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "How far grass and plants are drawn while World is on (stock 1.0x, range 0.5x to 4.0x). After switching World on, the full distance arrives with the next area load. Writes [pbr] grass_distance.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.pbr_shadow_distance",
+        name: "Shadow distance",
+        file: SettingFile::NxrtIni,
+        section: "pbr",
+        key: "shadow_distance",
+        kind: SettingKind::Select,
+        allowed: &["0.5", "1.0", "1.5", "2.0", "2.5"],
+        default: "1.5",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "How far shadows are drawn while World is on (stock 1.0x, range 0.5x to 2.5x). Moves the shadow cascade splits and cache together; farther costs more GPU time. Writes [pbr] shadow_distance.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.pbr_shadow_quality",
+        name: "Shadow quality",
+        file: SettingFile::NxrtIni,
+        section: "pbr",
+        key: "shadow_quality",
+        kind: SettingKind::Select,
+        allowed: &["1", "2", "4"],
+        default: "2",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Shadow map resolution as a multiplier of the stock 1024 map while World is on (range 1x to 4x). The in-game F1 menu offers 1x, 2x and 4x; a value set in the Graphics Tuner is read as it is. Higher is sharper and costs more GPU time; 4x is heavy. Writes [pbr] shadow_quality.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.xc2_lod_dist_mult",
+        name: "Model and map LOD distance",
+        file: SettingFile::NxrtIni,
+        section: "xc2",
+        key: "lod_dist_mult",
+        kind: SettingKind::Select,
+        allowed: &["1.0", "1.5", "2.0", "3.0", "4.0", "5.0"],
+        default: "3.0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Scales model, prop and ScnObjMap detail and culling distances while World is on (stock 1.0x, range 1.0x to 5.0x). The in-game F1 menu applies it live. Writes [xc2] lod_dist_mult.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.xc2_lod_smart_cap",
+        name: "Cap far LOD at 360 m",
+        file: SettingFile::NxrtIni,
+        section: "xc2",
+        key: "lod_smart_cap",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "1",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Caps scaled ScnObjMap far-horizon LOD thresholds at 360 m while World is on. Chunks that were already farther keep their stock distance. Writes [xc2] lod_smart_cap.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.xc2_lod_affect_shadow",
+        name: "Apply LOD scaling to shadows",
+        file: SettingFile::NxrtIni,
+        section: "xc2",
+        key: "lod_affect_shadow",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Also scales the ScnObjMap shadow-cascade geometry LOD pass while World is on. Costs more GPU and CPU time in towns. Writes [xc2] lod_affect_shadow.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.xc2_npc_dist_mult",
+        name: "NPC spawn distance",
+        file: SettingFile::NxrtIni,
+        section: "xc2",
+        key: "npc_dist_mult",
+        kind: SettingKind::Select,
+        allowed: &["1.0", "1.5", "2.0", "3.0", "4.0"],
+        default: "1.0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Scales NPC, crowd and field-entity spawn and despawn distances while World is on (stock 1.0x, range 1.0x to 4.0x). Values above 1.0x increase actor-pool use; keep pool guard on. Writes [xc2] npc_dist_mult.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.xc2_npc_pool_guard",
+        name: "NPC pool guard",
+        file: SettingFile::NxrtIni,
+        section: "xc2",
+        key: "npc_pool_guard",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "1",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "When NPC distance is above 1.0x, keeps field entities, enemies and Unique Monsters at 1.0x and caps background crowd NPCs at 1.25x, while named NPCs scale fully. Prevents actor-pool exhaustion. Writes [xc2] npc_pool_guard.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.pbr_tex_override",
+        name: "Texture replacement (T3)",
+        file: SettingFile::NxrtIni,
+        section: "pbr",
+        key: "tex_override",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Optional texture replacement, off by default. When on, the runtime indexes matching .dds and .png overrides by 16-hex texture hash from the texture folder at the next game start. The in-game T3 checkbox can still toggle it live during play. Writes [pbr] tex_override.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.pbr_tex_override_dir",
+        name: "Texture override folder",
+        file: SettingFile::NxrtIni,
+        section: "pbr",
+        key: "tex_override_dir",
+        kind: SettingKind::Path,
+        allowed: &[],
+        default: "",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Folder the runtime reads texture packs from. Leave empty to use <install>/tex_override. Prefer an absolute path; a relative path is resolved against the runtime working directory. Applies at the next game start. Writes [pbr] tex_override_dir.",
+        latent: false,
+    },
+    SettingDef {
+        id: "settings.pbr_workbench",
+        name: "PBR workbench",
+        file: SettingFile::NxrtIni,
+        section: "pbr",
+        key: "workbench",
+        kind: SettingKind::Toggle,
+        allowed: &["0", "1"],
+        default: "0",
+        min: None,
+        max: None,
+        step: None,
+        unit: None,
+        restart_required: true,
+        restart_scope: Some("game"),
+        rebuild_required: false,
+        tooltip: "Enable the optional PBR texture workbench. Restart the game, then open the End panel and select Open Workbench.",
+        latent: false,
+    },
+    SettingDef {
         id: "config.lang",
         name: "Interface language",
         file: SettingFile::LauncherJson,
@@ -1019,12 +1337,80 @@ pub fn truthy(value: &str) -> bool {
 /// settings need a short explanation that the raw value does not carry.
 pub fn option_label(id: &str, value: &str) -> String {
     match (id, value) {
-        ("settings.prep_mode", "smooth") => {
-            "Smooth (gameplay responsiveness over speculative prep)".into()
-        }
-        ("settings.prep_mode", _) => "Balanced (existing behavior, default)".into(),
+        ("settings.prep_mode", "smooth") => "Smooth (prioritize upcoming draws)".into(),
+        ("settings.prep_mode", _) => "Balanced (default)".into(),
+        ("settings.mirror_capture", "auto") => "Auto (NVIDIA default)".into(),
+        ("settings.mirror_capture", "on") => "On (force; uses video memory)".into(),
+        ("settings.mirror_capture", "off") => "Off (read the live pool)".into(),
+        ("settings.present_ahead", "auto") => "Auto (NVIDIA default: 1)".into(),
+        ("settings.present_ahead", "0") => "0 (wait for each present)".into(),
+        ("settings.present_ahead", "1") => "1 (one frame ahead)".into(),
+        ("settings.present_ahead", "2") => "2 (two frames ahead)".into(),
+        ("settings.present_ahead", "3") => "3 (three frames ahead)".into(),
+        ("settings.pbr_grass_distance", "0.5") => "0.5x (minimum)".into(),
+        ("settings.pbr_grass_distance", "1.0") => "1.0x (stock)".into(),
+        ("settings.pbr_grass_distance", "1.6") => "1.6x (default)".into(),
+        ("settings.pbr_grass_distance", "4.0") => "4.0x (maximum)".into(),
+        ("settings.pbr_grass_distance", other) => format!("{other}x"),
+        ("settings.pbr_shadow_distance", "0.5") => "0.5x (minimum)".into(),
+        ("settings.pbr_shadow_distance", "1.0") => "1.0x (stock)".into(),
+        ("settings.pbr_shadow_distance", "1.5") => "1.5x (default)".into(),
+        ("settings.pbr_shadow_distance", "2.5") => "2.5x (maximum)".into(),
+        ("settings.pbr_shadow_distance", other) => format!("{other}x"),
+        ("settings.pbr_shadow_quality", "1") => "1x (stock, 1024)".into(),
+        ("settings.pbr_shadow_quality", "2") => "2x (2048, default)".into(),
+        ("settings.pbr_shadow_quality", "4") => "4x (4096, heavy)".into(),
+        ("settings.pbr_shadow_quality", other) => format!("{other}x"),
+        ("settings.xc2_lod_dist_mult", "1.0") => "1.0x (stock)".into(),
+        ("settings.xc2_lod_dist_mult", "3.0") => "3.0x (default)".into(),
+        ("settings.xc2_lod_dist_mult", "5.0") => "5.0x (maximum)".into(),
+        ("settings.xc2_lod_dist_mult", other) => format!("{other}x"),
+        ("settings.xc2_npc_dist_mult", "1.0") => "1.0x (stock, default)".into(),
+        ("settings.xc2_npc_dist_mult", "4.0") => "4.0x (maximum)".into(),
+        ("settings.xc2_npc_dist_mult", other) => format!("{other}x"),
         _ => value.to_string(),
     }
+}
+
+fn float_choice_range(id: &str) -> Option<(f64, f64)> {
+    match id {
+        "settings.pbr_grass_distance" => Some((0.5, 4.0)),
+        "settings.pbr_shadow_distance" => Some((0.5, 2.5)),
+        "settings.pbr_shadow_quality" => Some((1.0, 4.0)),
+        "settings.xc2_lod_dist_mult" => Some((1.0, 5.0)),
+        "settings.xc2_npc_dist_mult" => Some((1.0, 4.0)),
+        _ => None,
+    }
+}
+
+fn canonical_decimal(value: f64) -> String {
+    let rounded = (value * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        format!("{rounded:.1}")
+    } else {
+        let text = format!("{rounded:.2}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn normalize_float_choice(def: &SettingDef, value: &str) -> Option<String> {
+    let (min, max) = float_choice_range(def.id)?;
+    let Ok(parsed) = value.parse::<f64>() else {
+        return Some(def.default.to_string());
+    };
+    if !parsed.is_finite() {
+        return Some(def.default.to_string());
+    }
+    let clamped = parsed.clamp(min, max);
+    let rounded = (clamped * 100.0).round() / 100.0;
+    for option in def.allowed {
+        if let Ok(preset) = option.parse::<f64>() {
+            if (preset - rounded).abs() < 0.005 {
+                return Some((*option).to_string());
+            }
+        }
+    }
+    Some(canonical_decimal(rounded))
 }
 
 /// Upstream `voice_lang` aliases and the installed-pack stem rule.
@@ -1075,10 +1461,117 @@ mod tests {
 
     #[test]
     fn typed_settings_model_exposes_all_definitions() {
-        assert_eq!(SETTINGS_MODEL.definitions().len(), 35);
-        assert_eq!(SETTINGS_MODEL.persisted().count(), 34);
+        assert_eq!(SETTINGS_MODEL.definitions().len(), 49);
+        assert_eq!(SETTINGS_MODEL.persisted().count(), 48);
         assert!(SETTINGS_MODEL.find("settings.fps").is_some());
         assert!(SETTINGS_MODEL.find("no.such.key").is_none());
+    }
+
+    #[test]
+    fn world_texture_and_workbench_settings_match_the_runtime_keys() {
+        let world = find("settings.pbr_world").unwrap();
+        assert_eq!((world.section, world.key), ("pbr", "world"));
+        assert_eq!(world.kind, SettingKind::Toggle);
+        assert_eq!(world.default, "0");
+        assert_eq!(n("settings.pbr_world", "true"), "1");
+        assert_eq!(world.prepare_write("yes").unwrap(), "1");
+        assert_eq!(world.prepare_write("off").unwrap(), "0");
+
+        let grass = find("settings.pbr_grass_distance").unwrap();
+        assert_eq!((grass.section, grass.key), ("pbr", "grass_distance"));
+        assert_eq!(grass.default, "1.6");
+        assert_eq!(n("settings.pbr_grass_distance", ""), "1.6");
+        assert_eq!(n("settings.pbr_grass_distance", "2.0"), "2.0");
+        assert_eq!(n("settings.pbr_grass_distance", "2.00"), "2.0");
+        assert_eq!(n("settings.pbr_grass_distance", "1.70"), "1.7");
+        assert_eq!(grass.prepare_write("1.70").unwrap(), "1.7");
+        assert_eq!(n("settings.pbr_grass_distance", "9.0"), "4.0");
+        assert_eq!(n("settings.pbr_grass_distance", "bad"), "1.6");
+        assert!(grass.validate("0.5").is_ok());
+        assert!(grass.validate("4.0").is_ok());
+        assert!(grass.validate("0.4").unwrap_err().contains("minimum 0.5"));
+        assert!(grass.validate("4.1").unwrap_err().contains("maximum 4.0"));
+
+        let shadow = find("settings.pbr_shadow_distance").unwrap();
+        assert_eq!((shadow.section, shadow.key), ("pbr", "shadow_distance"));
+        assert_eq!(shadow.default, "1.5");
+        assert!(shadow.validate("0.5").is_ok());
+        assert!(shadow.validate("2.5").is_ok());
+        assert!(shadow.validate("2.6").is_err());
+
+        let quality = find("settings.pbr_shadow_quality").unwrap();
+        assert_eq!((quality.section, quality.key), ("pbr", "shadow_quality"));
+        assert_eq!(quality.default, "2");
+        assert_eq!(quality.options(), ["1", "2", "4"]);
+        assert_eq!(n("settings.pbr_shadow_quality", "3"), "3.0");
+        assert!(quality.validate("4").is_ok());
+        assert!(quality.validate("5").is_err());
+        assert_eq!(
+            option_label("settings.pbr_shadow_quality", "2"),
+            "2x (2048, default)"
+        );
+
+        let lod = find("settings.xc2_lod_dist_mult").unwrap();
+        assert_eq!((lod.section, lod.key), ("xc2", "lod_dist_mult"));
+        assert_eq!(lod.default, "3.0");
+        assert!(lod.validate("1.0").is_ok());
+        assert!(lod.validate("5.0").is_ok());
+        assert!(lod.validate("0.9").is_err());
+        assert!(lod.validate("5.1").is_err());
+
+        let cap = find("settings.xc2_lod_smart_cap").unwrap();
+        assert_eq!((cap.section, cap.key), ("xc2", "lod_smart_cap"));
+        assert_eq!(cap.default, "1");
+        assert_eq!(n("settings.xc2_lod_smart_cap", "off"), "0");
+        let affect = find("settings.xc2_lod_affect_shadow").unwrap();
+        assert_eq!((affect.section, affect.key), ("xc2", "lod_affect_shadow"));
+        assert_eq!(affect.default, "0");
+
+        let npc = find("settings.xc2_npc_dist_mult").unwrap();
+        assert_eq!((npc.section, npc.key), ("xc2", "npc_dist_mult"));
+        assert_eq!(npc.default, "1.0");
+        assert!(npc.validate("1.0").is_ok());
+        assert!(npc.validate("4.0").is_ok());
+        assert!(npc.validate("0.9").is_err());
+        let guard = find("settings.xc2_npc_pool_guard").unwrap();
+        assert_eq!((guard.section, guard.key), ("xc2", "npc_pool_guard"));
+        assert_eq!(guard.default, "1");
+
+        let texture = find("settings.pbr_tex_override").unwrap();
+        assert_eq!((texture.section, texture.key), ("pbr", "tex_override"));
+        assert_eq!(texture.default, "0");
+        assert_eq!(n("settings.pbr_tex_override", "on"), "1");
+        let texture_dir = find("settings.pbr_tex_override_dir").unwrap();
+        assert_eq!(
+            (texture_dir.section, texture_dir.key),
+            ("pbr", "tex_override_dir")
+        );
+        assert_eq!(texture_dir.kind, SettingKind::Path);
+        assert_eq!(texture_dir.default, "");
+        assert_eq!(
+            texture_dir.prepare_write(r"C:\packs\tex").unwrap(),
+            "C:/packs/tex"
+        );
+        let workbench = find("settings.pbr_workbench").unwrap();
+        assert_eq!((workbench.section, workbench.key), ("pbr", "workbench"));
+        assert_eq!(workbench.default, "0");
+        assert_eq!(n("settings.pbr_workbench", "false"), "0");
+
+        for removed in [
+            "grass_dist_mult",
+            "grass_heap_extra_mb",
+            "shadow_enhance",
+            "shadow_res_mode",
+            "char_shadow_mode",
+            "shadow_full_res",
+        ] {
+            assert!(
+                !DEFINITIONS
+                    .iter()
+                    .any(|def| def.section == "xc2" && def.key == removed),
+                "removed legacy key {removed} is still exposed"
+            );
+        }
     }
 
     #[test]
@@ -1121,13 +1614,47 @@ mod tests {
         assert_eq!(def.prepare_write("anything else").unwrap(), "balanced");
         assert_eq!(
             option_label("settings.prep_mode", "balanced"),
-            "Balanced (existing behavior, default)"
+            "Balanced (default)"
         );
         assert_eq!(
             option_label("settings.prep_mode", "smooth"),
-            "Smooth (gameplay responsiveness over speculative prep)"
+            "Smooth (prioritize upcoming draws)"
         );
         assert_eq!(option_label("settings.fps", "60"), "60");
+    }
+
+    #[test]
+    fn renderer_controls_keep_auto_and_map_runtime_spellings() {
+        let capture = find("settings.mirror_capture").unwrap();
+        assert_eq!(capture.section, "nvn");
+        assert_eq!(capture.key, "mirror_capture");
+        assert_eq!(capture.default, "auto");
+        assert!(capture.restart_required);
+        assert_eq!(n("settings.mirror_capture", "auto"), "auto");
+        assert_eq!(n("settings.mirror_capture", "true"), "on");
+        assert_eq!(n("settings.mirror_capture", "0"), "off");
+        assert_eq!(n("settings.mirror_capture", ""), "off");
+
+        let ahead = find("settings.present_ahead").unwrap();
+        assert_eq!(ahead.section, "nvn");
+        assert_eq!(ahead.key, "present_ahead");
+        assert_eq!(ahead.default, "auto");
+        assert!(ahead.restart_required);
+        assert_eq!(n("settings.present_ahead", "auto"), "auto");
+        assert_eq!(n("settings.present_ahead", "3"), "3");
+        assert_eq!(n("settings.present_ahead", "-2"), "0");
+        assert_eq!(n("settings.present_ahead", "9"), "3");
+        assert_eq!(n("settings.present_ahead", ""), "1");
+        assert_eq!(n("settings.present_ahead", "later"), "1");
+
+        assert_eq!(
+            option_label("settings.mirror_capture", "auto"),
+            "Auto (NVIDIA default)"
+        );
+        assert_eq!(
+            option_label("settings.present_ahead", "auto"),
+            "Auto (NVIDIA default: 1)"
+        );
     }
 
     #[test]
@@ -1214,7 +1741,7 @@ mod tests {
     #[test]
     fn every_setting_and_config_registry_id_is_represented_once() {
         let ids: Vec<&str> = DEFINITIONS.iter().map(|def| def.id).collect();
-        assert_eq!(ids.len(), 35);
+        assert_eq!(ids.len(), 49);
         for (index, id) in ids.iter().enumerate() {
             assert!(
                 !ids[index + 1..].contains(id),
@@ -1228,6 +1755,8 @@ mod tests {
             "settings.upscaler",
             "settings.lock_render_size",
             "settings.prep_mode",
+            "settings.mirror_capture",
+            "settings.present_ahead",
             "settings.fsr_dll",
             "settings.dlss_dll_latent",
             "settings.frame_gen",
@@ -1249,6 +1778,18 @@ mod tests {
             "settings.voice_subtitles",
             "settings.voice_density",
             "settings.voice_lang",
+            "settings.pbr_world",
+            "settings.pbr_grass_distance",
+            "settings.pbr_shadow_distance",
+            "settings.pbr_shadow_quality",
+            "settings.xc2_lod_dist_mult",
+            "settings.xc2_lod_smart_cap",
+            "settings.xc2_lod_affect_shadow",
+            "settings.xc2_npc_dist_mult",
+            "settings.xc2_npc_pool_guard",
+            "settings.pbr_tex_override",
+            "settings.pbr_tex_override_dir",
+            "settings.pbr_workbench",
             "config.lang",
             "config.repo_dir",
             "config.game_dir",
@@ -1282,7 +1823,7 @@ mod tests {
         assert!(dlss.latent);
         assert_eq!(dlss.file, SettingFile::Latent);
         assert!(dlss.prepare_write("C:/dlss").is_err());
-        assert_eq!(persisted().count(), 34);
+        assert_eq!(persisted().count(), 48);
     }
 
     #[test]

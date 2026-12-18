@@ -1,4 +1,4 @@
-# Mod Format: XC2 NS2 3.0.1
+# Mod format
 
 The launcher reads mod metadata and runtime settings from the installed game tree. The repository
 ships no game data, mods, cheats or generated asset tables; tools read the player's own dump
@@ -6,7 +6,10 @@ locally.
 
 ---
 
-## 1. Target contract
+## 1. Xenoblade 2 target contract
+
+The examples in this page use Xenoblade 2, Nintendo Switch 2 Edition, retail 3.0.1. The other
+supported titles use their own profile values (application id, Build ID and archive name).
 
 | Item | Value |
 |---|---|
@@ -19,6 +22,9 @@ locally.
 ---
 
 ## 2. Folder layout
+
+The example uses the Xenoblade 2 application id, Build ID and `bf2.ard`; other titles substitute
+their profile values.
 
 ```text
 mods/
@@ -42,7 +48,8 @@ atmosphere/exefs_patches/...
 - **Load order:** top of the list is highest priority (`#1` wins). Higher mods override lower mods
   per file; there is no automatic file merge.
 - **RomFS overlay:** loose `mods/<name>/romfs/<logical_path>` files override matching entries
-  inside `bf2.ard` in memory (raw or stored-zlib `xbc1` tail slices). The archive is not repacked.
+  inside the title's archive in memory (for Xenoblade 2, `bf2.ard`, raw or stored-zlib `xbc1`
+  tail slices). The archive is not repacked.
 - **No separate ResourceSizeTable:** archive sizes come from each 24-byte `bf2.arh` entry; loose
   sizes come from synthesized RomFS tables.
 - **ExeFS code patches** are applied to a staging copy (`build/exefs-patched`), never to the
@@ -85,12 +92,12 @@ unknown fields are not interpreted by the launcher.
 
 ---
 
-## 4. Cheats
+## 4. Cheats (Xenoblade 2 example)
 
-- Path: `cheats/8BEF68ED1EEBC24B.txt` (Atmosphère DMNT format).
+- Path: `cheats/8BEF68ED1EEBC24B.txt` (Atmosphère DMNT format; the XB2 3.0.1 `main` Build ID).
 - **Memory cheats** (types `5`, `7`, `6`) take effect at runtime.
-- **Code cheats** (type `0`, writes to `main.text`) are compiled into `xc2_boot.exe` by Setup and
-  require a rebuild.
+- **Code cheats** (type `0`, writes to `main.text`) are applied to the staged ExeFS by Setup and
+  require a rebuild of the selected executable.
 - NS1 cheat pointers are invalid for 3.0.1. Renaming an NS1 file is not a port; each
   `main + offset` pointer must be re-verified against the player's 3.0.1 `main` NSO.
 - NS1 60 FPS/RRS/dynamic-resolution patches must not be ported: FPS, resolution scaling, FSR/DLSS
@@ -108,13 +115,16 @@ unknown fields are not interpreted by the launcher.
 | `[mods] pending_rebuild` | code-patch state waiting for Setup to finish |
 
 Safe mode (`NXRT_FS_MODS=__safe_mode_no_mods__`) skips RomFS mods and runtime cheats without
-editing `nxrt.ini`. ExeFS code patches already compiled into the exe still apply until the mod is
-disabled/removed and Setup is run again.
+editing `nxrt.ini`. ExeFS code patches already compiled into the selected executable still apply
+until the mod is disabled or removed and Setup is run again.
 
-The launcher's native backend runs the boot from `<install>/work/native` (the unchanged boot
-resolves its literal `exefs\<module>` links there), so Play passes `NXRT_FS_MODS` as the absolute
-`<install>/mods`. The Proton backend runs from `<install>`, where the default relative `mods`
-already names the same folder.
+The native Linux plan for Xenoblade 2 runs the boot from `<install>/work/native` (the unchanged
+boot resolves its literal `exefs\<module>` links there), so Play passes `NXRT_FS_MODS` as the
+absolute `<install>/mods`. The Xenoblade 1 Definitive Edition, Xenoblade 3 and Xenoblade X
+Definitive Edition native plans and the native Windows plan run from the install root and pass the
+absolute `<install>/mods`. Safe mode passes the sentinel `__safe_mode_no_mods__` instead. The
+Proton backend runs from `<install>`, where the default relative `mods` already names the same
+folder.
 
 ---
 
@@ -144,7 +154,7 @@ Category badges summarise touched areas: `Data / BDAT`, `UI / Menu`, `Models / T
 
 The mod tree is runtime-neutral: it is read by the game build, not by Proton. `launcher-core`
 keeps `mods/` in the shared layout (`crates/launcher-core/src/mods.rs`) and reports an ExeFS patch
-as a rebuild that Setup performs. Both execution backends reuse the same folder and format.
+as a rebuild that Setup performs. Every execution backend reuses the same folder and format.
 
 ---
 
@@ -262,7 +272,7 @@ only accepted when the mod's cheat file for the current Build ID actually contai
 Code cheats are separated from runtime memory cheats so a toggle can mark the `main` module
 pending rather than claiming an instant effect.
 
-## 14. Conflicts, rebuild and safe mode
+## 14. Conflicts and rebuild
 
 - **RomFS conflict:** two enabled mods provide the same lowercase logical path. The mod earlier in
   `[mods] order` wins; the later mod is reported as losing that path. There is no automatic merge.
@@ -272,17 +282,16 @@ pending rather than claiming an instant effect.
 - **Incremental rebuild:** for every module the manager derives a desired fingerprint from the
   ordered enabled sources and compares it with `build/m3_applied.json` and the
   `build/exefs-patched/m3_state.json` facts. Only modules whose fingerprint changed are affected;
-  `[mods] pending_rebuild` records the mods waiting for Setup, and Setup owns the actual native
-  link. The launcher does not claim a rebuild happened until Setup writes the applied state.
-  After a link is verified (the selected backend's executable, `xc2_boot.exe` for Proton or
-  `xc2_boot` for native, plus a non-empty `link` in that backend's manifest), Setup promotes
+  `[mods] pending_rebuild` records the mods waiting for Setup, and Setup owns the actual link.
+  The launcher reports a rebuild as applied only after Setup writes the applied state. After a
+  link is verified for the selected title and backend (the title's executable and a non-empty
+  `link` in that platform manifest: `build/install-manifest.json` for Proton,
+  `build/native/install-manifest.json` for native Linux, or
+  `build/native-windows/install-manifest.json` for native Windows), Setup promotes
   `build/m3_pending.json` to `build/m3_applied.json` and clears `[mods] pending_rebuild`; a reused
   verified link does the same. The shared `pending_rebuild` flag is cleared only by a verified
   backend link, so a native finalization does not clear a Windows manifest entry (or vice versa),
-  and Refresh/readiness only read these files.
+  and Refresh and readiness only read these files.
 - **Backup and rollback:** configuration and state writes go through a sibling temporary file with
   a backup that is restored on failure. Import, enable/disable, option/cheat writes and delete all
   use the backup guard for the file or folder they replace.
-- **Safe mode:** `NXRT_FS_MODS=__safe_mode_no_mods__` skips RomFS overlays and runtime cheats
-  without editing `nxrt.ini`. Code patches already compiled into the executable still apply until
-  the mod is disabled or removed and Setup is run again.

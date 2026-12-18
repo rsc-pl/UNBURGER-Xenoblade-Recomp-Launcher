@@ -30,11 +30,15 @@ code itself is GPL-3.0-or-later.
 ## Managed Python payload
 
 The packaged launcher carries a portable CPython 3.13.18 payload with the pinned
-`capstone==5.0.9`, `lz4==4.4.5` and `zstandard==0.25.0` binary wheels and the pinned upstream
-`nxrecomp` package. Its licence texts are shipped inside the payload under `licenses/` and
-`tools/python/LICENSE.txt`: PSF-2.0 (CPython), BSD-3-Clause (capstone), BSD-2-Clause (lz4),
-BSD-3-Clause (zstandard) and GPL-3.0-or-later (nxrecomp, with provenance in
-`licenses/NXRECOMP-PROVENANCE.txt`).
+`capstone==5.0.9`, `lz4==4.4.5`, `zstandard==0.25.0`, `pillow==12.3.0` and `numpy==2.3.5`
+binary wheels and the pinned upstream `nxrecomp` package. Its licence texts are shipped inside
+the payload under `licenses/` and `tools/python/LICENSE.txt`: PSF-2.0 (CPython), BSD-3-Clause
+(capstone), BSD-2-Clause (lz4), BSD-3-Clause (zstandard), MIT-CMU (Pillow, including the bundled
+codec libraries), BSD-3-Clause with OpenBLAS/LAPACK, GCC runtime and libquadmath notices (NumPy),
+and GPL-3.0-or-later (nxrecomp, with provenance in `licenses/NXRECOMP-PROVENANCE.txt`). The
+payload also records every wheel URL, size, SHA-256 and bundled native library in
+`licenses/DEPENDENCY-PROVENANCE.txt`; the Windows payload's Microsoft Visual C++ runtime DLLs are
+covered by `licenses/VCRUNTIME-NOTICE.txt`.
 
 ## Assets
 
