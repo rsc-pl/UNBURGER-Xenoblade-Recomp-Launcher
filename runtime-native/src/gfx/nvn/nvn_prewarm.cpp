@@ -629,6 +629,15 @@ void prewarm_hot_disable() {
     g_enabled = false;
 }
 
+void prewarm_request_stop() {
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_stop = true;
+        g_queue.clear();
+    }
+    g_cv.notify_all();
+}
+
 void prewarm_shutdown() {
     std::vector<std::thread> workers;
     std::thread saver;
@@ -714,6 +723,12 @@ void prewarm_program_shaders(const ShaderInfo* const stages[6]) {
 }
 
 void flush_caches() { pipeline_cache_flush(); }
+
+void flush_caches_for_exit() {
+    prewarm_request_stop();
+    gpl_request_stop();
+    pipeline_cache_flush_bounded(5000);
+}
 
 // Gauges (nxrt/gauge.h). The callbacks take g_mu; they are removed before the containers they read are destroyed.
 namespace {

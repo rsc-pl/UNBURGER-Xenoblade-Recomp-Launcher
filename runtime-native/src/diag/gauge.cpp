@@ -514,7 +514,7 @@ void monitor_run(double summary_s) {
                             d(kHpRenderPipeline), d(kHpPoolImport), d(kHpGameSvc), d(kHpGameWait), wsleep, wsync, wlock, wcv, waddr,
                             d(kHpGameHostWait));
                 }
-            } else if (seen_frames) {
+            } else if (seen_frames && !diag_is_exiting()) {
                 NXLOG_W("hitch", "no frame presented in the last %.1f s", summary_s);
             }
         }

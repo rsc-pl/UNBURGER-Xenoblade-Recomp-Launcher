@@ -103,6 +103,7 @@ uint32_t watchdog_fire_count();
 void diag_add_report(std::string (*fn)());
 std::string diag_extra_reports();
 void diag_set_exiting();               // the process is on its way out: a stopped frame tick is not a freeze
+bool diag_is_exiting();                // true once diag_set_exiting() ran
 std::string diag_thread_dump();        // the dump text the watchdog produces, on demand (also used by the SIGUSR-style "dump_threads" file)
 
 }  // namespace nxrt

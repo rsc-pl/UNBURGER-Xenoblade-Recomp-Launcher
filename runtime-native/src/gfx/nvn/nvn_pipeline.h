@@ -156,6 +156,7 @@ bool pipeline_cache_dirty();
 void pipeline_cache_save();
 bool pipeline_cache_save_periodic();   // non-blocking save for the background saver; false when pipeline creation held the cache
 void pipeline_cache_flush();
+void pipeline_cache_flush_bounded(int max_lock_wait_ms);   // exit flush: bounds the exclusive cache lock wait when a compile still holds it
 
 // Test helper: holds one pipeline cache lock for the guard's lifetime.
 class PipelineCacheTestLock {
@@ -194,6 +195,7 @@ bool prewarm_take_compute(const ShaderInfo* cs, VkPipelineLayout live_layout, Vk
 // says the draw can link it from parts now, *later gets the whole pipeline that will replace the linked one (link with no upgrade of its own).
 bool prewarm_take(const GraphicsKey& key, VkPipeline* out, const std::function<bool()>& can_link, std::shared_ptr<PipeUpgrade>* later);
 void prewarm_shutdown();                                                  // stops the workers (before the device is torn down)
+void prewarm_request_stop();                                              // asks the workers and saver to stop without joining them
 void prewarm_hot_disable();                                               // [nvn] spv_hot: the key file's pipelines were made from words that changed
 struct PrewarmStats {
     uint64_t recorded = 0, loaded = 0, queued = 0, built = 0, taken = 0, waited = 0, claimed = 0;
@@ -289,6 +291,7 @@ void gpl_prebuild(std::function<bool(GraphicsKey&, const ProgLayout*&)> resolve,
 bool gpl_ready(const GraphicsKey& key, const ProgLayout& layout);
 void gpl_progress_log();                                             // one log line when something changed since the last call
 void gpl_stop();                                                     // stops the workers (before modules and layouts go)
+void gpl_request_stop();                                             // asks the workers to stop and clears their queues without joining them
 void gpl_shutdown();                                                 // destroys the parts (after the pipelines)
 struct GplStats {
     uint64_t upgrades_queued = 0, upgrades_done = 0, upgrades_failed = 0, upgrades_taken = 0;

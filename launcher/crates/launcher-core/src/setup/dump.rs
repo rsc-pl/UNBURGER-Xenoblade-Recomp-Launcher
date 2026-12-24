@@ -12,14 +12,14 @@
 //! Nothing here writes into the chosen dump. A `.nup` is unpacked below the install root only
 //! after the caller explicitly imports it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::game::{GameKind, GameProfile, NupLayout};
 use crate::mods::patch::TARGET_MAIN_BUILD_ID_40;
-use crate::platform::fs::{HostFs, SystemHostFs};
+use crate::platform::fs::{inspect_path_entry, HostFs, PathEntryKind, SystemHostFs};
 
 pub const EXEFS_FILES: [&str; 7] = crate::game::EXEFS_MODULES;
 /// Switch 2 Edition Upgrade Pack title ID: its RomFS is the game, not a normal add-on.
@@ -607,28 +607,73 @@ fn choose_program_for_profile(file: &mut File, nup: &Nup, profile: &GameProfile)
     best.map(|(index, _, _)| index)
 }
 
-/// The data title: among titles without ExeFS, the one with the largest RomFS. Only relevant when
-/// the base title has no RomFS of its own (the Switch 2 Edition shape).
-fn choose_data_title(nup: &Nup, base: usize) -> Option<usize> {
-    let base_has_romfs = nup
-        .packages
-        .get(base)
-        .is_some_and(|p| p.romfs_dir != NO_DIR);
-    if base_has_romfs {
-        return None;
+/// The data title for the Switch 2 shape: a title without ExeFS whose RomFS is the game data.
+///
+/// When the profile names a RomFS archive (`bf3.ard` for Xenoblade 3) the base package's own RomFS
+/// is the source when it contains that archive, and otherwise a RomFS-only package containing the
+/// archive is chosen. A profile whose archive is absent from every package falls back to the
+/// largest RomFS-only package so validation reports the missing archive. Without a profile
+/// archive, a base title without RomFS uses the largest RomFS-only package, and a base title with
+/// a RomFS keeps it unless a larger RomFS-only package exists.
+fn choose_data_title(nup: &Nup, base: usize, profile: Option<&GameProfile>) -> Option<usize> {
+    let base_package = nup.packages.get(base)?;
+    let archive = profile.and_then(|profile| profile.romfs_archive);
+    if let Some(archive) = archive {
+        if base_package.romfs_dir != NO_DIR
+            && find_file_in_dir(nup, base_package.romfs_dir, archive, 0).is_some()
+        {
+            return None;
+        }
     }
-    let mut best: Option<(usize, u64)> = None;
+    let mut largest: Option<(usize, u64)> = None;
+    let mut matching: Option<(usize, u64)> = None;
     for (index, package) in nup.packages.iter().enumerate() {
         if index == base || package.exefs_dir != NO_DIR || package.romfs_dir == NO_DIR {
             continue;
         }
         let bytes = dir_bytes(nup, package.romfs_dir, 0);
-        best = match best {
-            Some((best_index, best_bytes)) if best_bytes >= bytes => Some((best_index, best_bytes)),
-            _ => Some((index, bytes)),
-        };
+        if largest.is_none_or(|(_, best)| bytes > best) {
+            largest = Some((index, bytes));
+        }
+        if let Some(archive) = archive {
+            if find_file_in_dir(nup, package.romfs_dir, archive, 0).is_some()
+                && matching.is_none_or(|(_, best)| bytes > best)
+            {
+                matching = Some((index, bytes));
+            }
+        }
     }
-    best.map(|(index, _)| index)
+    if let Some((index, _)) = matching {
+        return Some(index);
+    }
+    if archive.is_some() {
+        return largest.map(|(index, _)| index);
+    }
+    if base_package.romfs_dir == NO_DIR {
+        return largest.map(|(index, _)| index);
+    }
+    let base_bytes = dir_bytes(nup, base_package.romfs_dir, 0);
+    match largest {
+        Some((index, bytes)) if bytes > base_bytes => Some(index),
+        _ => None,
+    }
+}
+
+/// The ExeFS package for the Switch 2 `--dlc` layout. A profile's recorded program title or
+/// matching program Build ID wins over a competing base or update ExeFS; the highest-version
+/// ExeFS title remains the fallback.
+fn choose_switch2_base(
+    file: &mut File,
+    nup: &Nup,
+    profile: Option<&GameProfile>,
+    program_title_id: u64,
+) -> Option<usize> {
+    let program = match profile {
+        Some(profile) => choose_program_for_profile(file, nup, profile),
+        None if program_title_id != 0 => choose_program(nup, program_title_id),
+        None => None,
+    };
+    program.or_else(|| choose_base(nup))
 }
 
 /// One title from a `.nup` table. Read from the table only; nothing is extracted.
@@ -703,6 +748,89 @@ fn find_file_in_dir(nup: &Nup, directory: u32, name: &str, depth: u32) -> Option
         }
     }
     None
+}
+
+fn child_dir_named(nup: &Nup, parent: u32, name: &str) -> Option<u32> {
+    let dir = nup.dirs.get(parent as usize)?;
+    let dir_count = nup.dirs.len() as u32;
+    for slot in dir.first_child..dir.first_child.saturating_add(dir.child_count) {
+        let id = *nup.children.get(slot as usize)?;
+        if id < dir_count {
+            let sub = nup.dirs.get(id as usize)?;
+            if sub.name.eq_ignore_ascii_case(name) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// A package tree nested as `<root>/program/<n>/{exefs,romfs}` instead of directly below the
+/// package root. The first matching program entry in table order is used.
+fn nested_program_dir(nup: &Nup, root: u32, name: &str) -> Option<u32> {
+    let program = child_dir_named(nup, root, "program")?;
+    let dir = nup.dirs.get(program as usize)?;
+    let dir_count = nup.dirs.len() as u32;
+    for slot in dir.first_child..dir.first_child.saturating_add(dir.child_count) {
+        let Some(id) = nup.children.get(slot as usize).copied() else {
+            continue;
+        };
+        if id >= dir_count {
+            continue;
+        }
+        if let Some(found) = child_dir_named(nup, id, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn valid_package_dir(nup: &Nup, directory: u32) -> bool {
+    directory != NO_DIR && (directory as usize) < nup.dirs.len()
+}
+
+/// Resolve each package's effective ExeFS and RomFS directories after the directory and child
+/// tables are parsed. A recorded directory remains authoritative when valid; when it is absent,
+/// the package root's direct `exefs`/`romfs` child and then `program/<n>/{exefs,romfs}` supply
+/// the directory. A recorded ExeFS directory without `main` also defers to a root-level ExeFS.
+fn resolve_package_dirs(nup: &mut Nup) {
+    let configs: Vec<(u32, u32)> = nup
+        .packages
+        .iter()
+        .map(|package| {
+            let root = valid_package_dir(nup, package.root_dir).then_some(package.root_dir);
+            let recorded_exefs =
+                valid_package_dir(nup, package.exefs_dir).then_some(package.exefs_dir);
+            let root_exefs = root.and_then(|root| {
+                child_dir_named(nup, root, "exefs")
+                    .or_else(|| nested_program_dir(nup, root, "exefs"))
+            });
+            let recorded_exefs_has_main =
+                recorded_exefs.is_some_and(|dir| find_file_in_dir(nup, dir, "main", 0).is_some());
+            let exefs = if recorded_exefs_has_main {
+                recorded_exefs.unwrap_or(NO_DIR)
+            } else if let Some(root_exefs) = root_exefs {
+                root_exefs
+            } else {
+                recorded_exefs.unwrap_or(NO_DIR)
+            };
+            let recorded_romfs =
+                valid_package_dir(nup, package.romfs_dir).then_some(package.romfs_dir);
+            let romfs = recorded_romfs
+                .or_else(|| {
+                    root.and_then(|root| {
+                        child_dir_named(nup, root, "romfs")
+                            .or_else(|| nested_program_dir(nup, root, "romfs"))
+                    })
+                })
+                .unwrap_or(NO_DIR);
+            (exefs, romfs)
+        })
+        .collect();
+    for (package, (exefs_dir, romfs_dir)) in nup.packages.iter_mut().zip(configs) {
+        package.exefs_dir = exefs_dir;
+        package.romfs_dir = romfs_dir;
+    }
 }
 
 /// Read up to `want` bytes of one packed file, decompressing a codec-1 or raw-zstd prefix. This
@@ -809,7 +937,7 @@ pub fn identify_nup(nup_path: &Path) -> Result<NupIdentity, String> {
         });
     }
     let mut base_index = choose_base(&nup);
-    let mut data_index = base_index.and_then(|base| choose_data_title(&nup, base));
+    let mut data_index = base_index.and_then(|base| choose_data_title(&nup, base, None));
     let mut main_build_id = None;
     if let Some(base) = base_index {
         main_build_id = read_package_main_build_id(&mut file, &nup, base);
@@ -836,6 +964,10 @@ pub fn identify_nup(nup_path: &Path) -> Result<NupIdentity, String> {
                 .iter()
                 .find(|title| title.title_id == id && title.has_romfs)
                 .map(|title| title.index);
+        } else if profile.nup_layout == NupLayout::Switch2Dlc {
+            // The profile's archive decides the game RomFS title even when the selected ExeFS
+            // package carries a placeholder RomFS of its own.
+            data_index = base_index.and_then(|base| choose_data_title(&nup, base, Some(profile)));
         }
     }
     Ok(NupIdentity {
@@ -1007,14 +1139,16 @@ fn parse_nup(file: &mut File) -> Result<Nup, String> {
     let children = (0..(pool_offset - position) / 4)
         .map(|index| u32_at(&toc, position + index * 4))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(Nup {
+    let mut nup = Nup {
         uuid,
         file_size,
         packages,
         dirs,
         files,
         children,
-    })
+    };
+    resolve_package_dirs(&mut nup);
+    Ok(nup)
 }
 
 fn safe_name(name: &str) -> Result<&str, String> {
@@ -1399,10 +1533,28 @@ fn extract_nup_with_layout_for(
         if has_addons { ":dlc" } else { "" },
         layout_tag
     );
+    let switch2_selection = if layout == NupLayout::Switch2Dlc {
+        let base_index = choose_switch2_base(&mut file, &nup, profile, program_title_id)
+            .ok_or("This .nup has no base game or update in it.")?;
+        let data_index = choose_data_title(&nup, base_index, profile);
+        Some((base_index, data_index))
+    } else {
+        None
+    };
     if fs::read_to_string(out.join(MARKER))
         .map(|existing| existing.trim() == stamp)
         .unwrap_or(false)
     {
+        if let Some((base_index, data_index)) = switch2_selection {
+            repair_switch2_dlc_reuse(
+                &nup,
+                out,
+                base_index,
+                data_index,
+                profile.and_then(|profile| profile.romfs_archive),
+                cancel,
+            )?;
+        }
         // A finished extraction is reused; the caller still gets a complete progress event.
         progress(NupProgress {
             phase: NupPhase::Complete,
@@ -1465,17 +1617,18 @@ fn extract_nup_with_layout_for(
             None
         }
         NupLayout::Switch2Dlc => {
-            let base_index =
-                choose_base(&nup).ok_or("This .nup has no base game or update in it.")?;
+            let (base_index, data_index) =
+                switch2_selection.ok_or("This .nup has no base game or update in it.")?;
             let base = &nup.packages[base_index];
             jobs.push(ExtractJob {
                 package: base,
                 destination: staging.clone(),
                 exefs: true,
-                romfs: base.romfs_dir != NO_DIR,
+                // A separate data title replaces the base's placeholder RomFS; when the base
+                // package itself is the data source its RomFS is extracted at the root.
+                romfs: base.romfs_dir != NO_DIR && data_index.is_none(),
                 label: "base".into(),
             });
-            let data = choose_data_title(&nup, base_index);
             for (index, package) in nup.packages.iter().enumerate() {
                 if index == base_index || package.exefs_dir != NO_DIR || package.romfs_dir == NO_DIR
                 {
@@ -1491,7 +1644,7 @@ fn extract_nup_with_layout_for(
                     label: format!("dlc {:016X}", package.title_id),
                 });
             }
-            data
+            data_index
         }
         NupLayout::Switch2ProgramZero => {
             let base_index = nup
@@ -1684,11 +1837,7 @@ fn extract_nup_with_layout_for(
                 if cfg!(windows) {
                     deferred_romfs_id = Some(id);
                 } else {
-                    let relative = PathBuf::from("dlc").join(&id).join("romfs");
-                    let target = staging.join(&relative);
-                    if crate::platform::fs::link_relative_dir(&relative, &link).is_err() {
-                        copy_tree(&target, &link, cancel)?;
-                    }
+                    create_switch2_romfs_link(&staging, &link, &id, cancel)?;
                 }
             }
         }
@@ -1763,29 +1912,407 @@ impl Drop for StagingTree {
     }
 }
 
+/// Create the `romfs` directory link in `tree` to `dlc/<id>/romfs`. Unix stores a relative
+/// symlink so the link survives a publish rename; Windows creates an absolute junction against
+/// the final tree. A host that refuses a directory link receives a recursive copy of the data
+/// title instead.
+fn create_switch2_romfs_link(
+    tree: &Path,
+    link: &Path,
+    id: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let relative = PathBuf::from("dlc").join(id).join("romfs");
+    if cfg!(windows) {
+        let absolute_tree = if tree.is_absolute() {
+            tree.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| format!("cannot resolve {}: {error}", tree.display()))?
+                .join(tree)
+        };
+        let target = absolute_tree.join(&relative);
+        match SystemHostFs.link_dir(&target, link) {
+            Ok(_) => Ok(()),
+            Err(link_error) => copy_tree(&target, link, cancel).map_err(|copy_error| {
+                format!(
+                    "cannot link {} -> {} ({link_error}); fallback copy failed: {copy_error}",
+                    link.display(),
+                    target.display()
+                )
+            }),
+        }
+    } else {
+        let target = tree.join(&relative);
+        match crate::platform::fs::link_relative_dir(&relative, link) {
+            Ok(_) => Ok(()),
+            Err(link_error) => copy_tree(&target, link, cancel).map_err(|copy_error| {
+                format!(
+                    "cannot link {} -> {} ({link_error}); fallback copy failed: {copy_error}",
+                    link.display(),
+                    target.display()
+                )
+            }),
+        }
+    }
+}
+
 fn link_switch2_romfs_after_publish(
     out: &Path,
     id: &str,
     cancel: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let link = out.join("romfs");
-    let absolute_out = if out.is_absolute() {
-        out.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|error| format!("cannot resolve {}: {error}", out.display()))?
-            .join(out)
+    create_switch2_romfs_link(out, &out.join("romfs"), id, cancel)
+}
+
+fn repair_backup_path(out: &Path, tag: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = out.join(format!(
+            ".nup-repair-{tag}-{}-{counter}",
+            std::process::id()
+        ));
+        if fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+}
+
+/// Remove a link or partial copy created by this repair attempt. Existing user entries are never
+/// passed here.
+fn remove_failed_repair_entry(path: &Path) {
+    match inspect_path_entry(path) {
+        Ok(kind) if kind.is_reparse() => {
+            let _ = SystemHostFs.remove_link(path);
+        }
+        Ok(PathEntryKind::Directory) => {
+            let _ = fs::remove_dir_all(path);
+        }
+        Ok(PathEntryKind::File) => {
+            let _ = fs::remove_file(path);
+        }
+        _ => {}
+    }
+}
+
+fn link_resolves_to(link: &Path, target: &Path) -> bool {
+    match (fs::canonicalize(link), fs::canonicalize(target)) {
+        (Ok(link_real), Ok(target_real)) => SystemHostFs.same_path(&link_real, &target_real),
+        _ => false,
+    }
+}
+
+fn collect_nup_romfs_entries(
+    nup: &Nup,
+    directory: u32,
+    prefix: &str,
+    depth: u32,
+    files: &mut BTreeMap<String, u64>,
+    dirs: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if depth > 64 {
+        return Err("The .nup folder tree is too deep.".into());
+    }
+    let dir = nup
+        .dirs
+        .get(directory as usize)
+        .ok_or("The .nup refers to a folder that does not exist.")?;
+    let dir_count = nup.dirs.len() as u32;
+    for slot in dir.first_child..dir.first_child.saturating_add(dir.child_count) {
+        let id = *nup
+            .children
+            .get(slot as usize)
+            .ok_or("The .nup folder listing is out of bounds.")?;
+        if id < dir_count {
+            let sub = nup
+                .dirs
+                .get(id as usize)
+                .ok_or("The .nup refers to a folder that does not exist.")?;
+            let name = safe_name(&sub.name)?;
+            let path = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            dirs.insert(path.clone());
+            collect_nup_romfs_entries(nup, id, &path, depth + 1, files, dirs)?;
+        } else {
+            let file = nup
+                .files
+                .get((id - dir_count) as usize)
+                .ok_or("The .nup refers to a file that does not exist.")?;
+            let name = safe_name(&file.name)?;
+            let path = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            files.insert(path, file.size);
+        }
+    }
+    Ok(())
+}
+
+fn collect_dir_entries(
+    directory: &Path,
+    prefix: &str,
+    depth: u32,
+    files: &mut BTreeMap<String, u64>,
+    dirs: &mut BTreeSet<String>,
+) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return false;
     };
-    let target = absolute_out.join("dlc").join(id).join("romfs");
-    match SystemHostFs.link_dir(&target, &link) {
-        Ok(_) => Ok(()),
-        Err(link_error) => copy_tree(&target, &link, cancel).map_err(|copy_error| {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if file_type.is_dir() {
+            dirs.insert(path.clone());
+            if !collect_dir_entries(&entry.path(), &path, depth + 1, files, dirs) {
+                return false;
+            }
+        } else if file_type.is_file() {
+            let Ok(metadata) = entry.metadata() else {
+                return false;
+            };
+            files.insert(path, metadata.len());
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when `root_romfs` recursively matches the base package's RomFS in the NUP table by names
+/// and uncompressed sizes, including the empty case.
+fn root_romfs_matches_base_placeholder(nup: &Nup, base: usize, root_romfs: &Path) -> bool {
+    let Some(package) = nup.packages.get(base) else {
+        return false;
+    };
+    if package.romfs_dir == NO_DIR {
+        return false;
+    }
+    let mut expected_files = BTreeMap::new();
+    let mut expected_dirs = BTreeSet::new();
+    if collect_nup_romfs_entries(
+        nup,
+        package.romfs_dir,
+        "",
+        0,
+        &mut expected_files,
+        &mut expected_dirs,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let mut actual_files = BTreeMap::new();
+    let mut actual_dirs = BTreeSet::new();
+    if !collect_dir_entries(root_romfs, "", 0, &mut actual_files, &mut actual_dirs) {
+        return false;
+    }
+    expected_files == actual_files && expected_dirs == actual_dirs
+}
+
+/// Repair the `romfs` view of a reused Switch 2 `--dlc` tree before the caller validates it.
+///
+/// When a separate data title is selected and `dlc/<id>/romfs` exists, the root `romfs` is
+/// created or replaced if it is absent, matches the base placeholder directory from the NUP
+/// table, or is a broken or differently directed link. A `romfs` that already resolves to the
+/// data title or exposes the profile's archive is left untouched, and any other real directory or
+/// entry is preserved.
+fn repair_switch2_dlc_reuse(
+    nup: &Nup,
+    out: &Path,
+    base_index: usize,
+    data_index: Option<usize>,
+    archive: Option<&str>,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let Some(data_index) = data_index else {
+        return Ok(());
+    };
+    let data_package = nup
+        .packages
+        .get(data_index)
+        .ok_or("The .nup data title is invalid.")?;
+    let id = format!("{:016X}", data_package.title_id);
+    let data_romfs = out.join("dlc").join(&id).join("romfs");
+    if !data_romfs.is_dir() {
+        return Ok(());
+    }
+    let link = out.join("romfs");
+    let entry = inspect_path_entry(&link)
+        .map_err(|error| format!("cannot inspect {}: {error}", link.display()))?;
+    if matches!(entry, PathEntryKind::Absent) {
+        return create_switch2_romfs_link(out, &link, &id, cancel).map_err(|error| {
+            remove_failed_repair_entry(&link);
             format!(
-                "cannot link {} -> {} ({link_error}); fallback copy failed: {copy_error}",
-                link.display(),
-                target.display()
+                "cannot create the romfs link in {} for dlc/{id}/romfs: {error}",
+                out.display()
+            )
+        });
+    }
+    if archive.is_some_and(|archive| link.join(archive).is_file())
+        || link_resolves_to(&link, &data_romfs)
+    {
+        return Ok(());
+    }
+    match entry {
+        PathEntryKind::Symlink { .. } | PathEntryKind::Junction { .. } => {
+            replace_switch2_romfs_link(&link, out, &id, cancel)
+        }
+        PathEntryKind::Directory => {
+            if root_romfs_matches_base_placeholder(nup, base_index, &link) {
+                replace_placeholder_romfs_directory(&link, out, &id, cancel)
+            } else {
+                Ok(())
+            }
+        }
+        PathEntryKind::File
+        | PathEntryKind::OtherReparse { .. }
+        | PathEntryKind::Other
+        | PathEntryKind::Absent => Ok(()),
+    }
+}
+
+fn replace_placeholder_romfs_directory(
+    link: &Path,
+    out: &Path,
+    id: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let backup = repair_backup_path(out, "placeholder");
+    fs::rename(link, &backup).map_err(|error| {
+        format!(
+            "cannot move the placeholder romfs {} aside: {error}",
+            link.display()
+        )
+    })?;
+    match create_switch2_romfs_link(out, link, id, cancel) {
+        Ok(()) => fs::remove_dir_all(&backup).map_err(|error| {
+            format!(
+                "the romfs link was created but the placeholder backup {} cannot be removed: {error}",
+                backup.display()
             )
         }),
+        Err(error) => {
+            remove_failed_repair_entry(link);
+            match fs::rename(&backup, link) {
+                Ok(()) => Err(format!(
+                    "cannot link {} to dlc/{id}/romfs: {error}; the placeholder directory was restored",
+                    link.display()
+                )),
+                Err(restore_error) => Err(format!(
+                    "cannot link {} to dlc/{id}/romfs: {error}; restoring the placeholder directory failed: {restore_error} (preserved at {})",
+                    link.display(),
+                    backup.display()
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_switch2_romfs_link(
+    link: &Path,
+    out: &Path,
+    id: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let backup = repair_backup_path(out, "link");
+    fs::rename(link, &backup).map_err(|error| {
+        format!(
+            "cannot move the existing romfs link {} aside: {error}",
+            link.display()
+        )
+    })?;
+    match create_switch2_romfs_link(out, link, id, cancel) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(error) => {
+            remove_failed_repair_entry(link);
+            match fs::rename(&backup, link) {
+                Ok(()) => Err(format!(
+                    "cannot replace the romfs link {} with dlc/{id}/romfs: {error}; the previous link was restored",
+                    link.display()
+                )),
+                Err(restore_error) => Err(format!(
+                    "cannot replace the romfs link {} with dlc/{id}/romfs: {error}; restoring the previous link failed: {restore_error} (preserved at {})",
+                    link.display(),
+                    backup.display()
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn replace_switch2_romfs_link(
+    link: &Path,
+    out: &Path,
+    id: &str,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let previous = inspect_path_entry(link)
+        .map_err(|error| format!("cannot inspect {}: {error}", link.display()))?;
+    let previous_target = previous.link_target().map(|target| {
+        if target.is_relative() {
+            link.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        } else {
+            target.to_path_buf()
+        }
+    });
+    SystemHostFs.remove_link(link).map_err(|error| {
+        format!(
+            "cannot remove the existing romfs link {}: {error}",
+            link.display()
+        )
+    })?;
+    match create_switch2_romfs_link(out, link, id, cancel) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            remove_failed_repair_entry(link);
+            let restored = match previous_target {
+                Some(target) => SystemHostFs
+                    .link_dir(&target, link)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+                None => Err("the previous link target is unavailable".into()),
+            };
+            match restored {
+                Ok(()) => Err(format!(
+                    "cannot replace the romfs link {} with dlc/{id}/romfs: {error}; the previous link was restored",
+                    link.display()
+                )),
+                Err(restore_error) => Err(format!(
+                    "cannot replace the romfs link {} with dlc/{id}/romfs: {error}; restoring the previous link failed: {restore_error}",
+                    link.display()
+                )),
+            }
+        }
     }
 }
 
@@ -2120,6 +2647,43 @@ mod tests {
             b"archive"
         );
         assert!(SystemHostFs.is_reparse(&out.join("romfs")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_empty_base_placeholder_romfs_matches_an_empty_root_directory() {
+        let root = temp("empty-placeholder");
+        let romfs = root.join("romfs");
+        fs::create_dir_all(&romfs).unwrap();
+        let nup = Nup {
+            uuid: [0; 16],
+            file_size: 0,
+            packages: vec![Package {
+                title_id: 1,
+                root_dir: 0,
+                exefs_dir: NO_DIR,
+                romfs_dir: 1,
+                version: 0,
+                kind: KIND_BASE,
+            }],
+            dirs: vec![
+                Dir {
+                    name: String::new(),
+                    first_child: 0,
+                    child_count: 0,
+                },
+                Dir {
+                    name: "romfs".into(),
+                    first_child: 0,
+                    child_count: 0,
+                },
+            ],
+            files: Vec::new(),
+            children: Vec::new(),
+        };
+        assert!(root_romfs_matches_base_placeholder(&nup, 0, &romfs));
+        fs::write(romfs.join("extra.bin"), b"x").unwrap();
+        assert!(!root_romfs_matches_base_placeholder(&nup, 0, &romfs));
         let _ = fs::remove_dir_all(root);
     }
 

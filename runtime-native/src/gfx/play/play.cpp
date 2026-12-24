@@ -892,7 +892,7 @@ void vib_sink(uint32_t slot, int hand, const hid::VibrationValue& v, void*) {
         if (!save_settings(st.path, st.settings, &err)) NXLOG_W(kTag, "cannot save %s: %s", st.path.c_str(), err.c_str());
         st.dirty = false;
     }
-    nvn::backend_flush_caches();                    // the pipeline cache; this path does not shut the back end down
+    nvn::backend_flush_caches_for_exit();           // the pipeline cache; this path does not shut the back end down
     nxrt::log_flush();
     if (tt::enabled() && !tt::finished()) tt::end_run(code, verdict, message);     // writes result.json, then terminates
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));

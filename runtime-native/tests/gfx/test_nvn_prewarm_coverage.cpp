@@ -23,6 +23,7 @@
 #include "nvn_pipeline.h"
 #include "nvn_shaders.h"
 #include "nxrt/config.h"
+#include "nxrt/diag.h"
 #include "shaderint_spirv.inc"
 NXTEST_GROUP(gfx_nvn_prewarm_coverage)
 
@@ -894,4 +895,87 @@ NXTEST(cache_shutdown_saves_and_destroys_caches_safely) {
     }
     CHECK(fs::exists(cache, ec));
     CHECK(fs::file_size(cache, ec) > 0);
+}
+
+// A blocking save must acquire the persisted cache lock even while readers keep arriving. The writer-priority gate makes
+// new persisted-cache readers skip the cache during the save, so the save waits only for the readers already inside.
+NXTEST(blocking_save_does_not_starve_under_continuous_readers) {
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    SaveConfig save_on("1");
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    App app;
+    REQUIRE(app.init(o));
+    CHECK(gpu::pipeline_cache_handle() != VK_NULL_HANDLE);
+    gpu::note_pipeline_created(5.0, "test-starve", true);
+    CHECK(gpu::pipeline_cache_dirty());
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reads{0}, skipped{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                {
+                    gpu::PipelineCacheTestLock lk(gpu::PipelineCacheTestLock::Cache::Persisted, false);
+                    if (lk.held()) {
+                        reads.fetch_add(1, std::memory_order_relaxed);
+                        std::this_thread::sleep_for(5ms);
+                    } else {
+                        skipped.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                std::this_thread::yield();
+            }
+        });
+    }
+    std::this_thread::sleep_for(5ms);
+    const auto started = std::chrono::steady_clock::now();
+    gpu::pipeline_cache_save();
+    const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    stop.store(true, std::memory_order_release);
+    for (auto& t : readers) t.join();
+    std::printf("    blocking save under 4 continuous readers: %.1f ms, %llu reader holds, %llu skipped while pending\n", elapsed,
+                static_cast<unsigned long long>(reads.load()), static_cast<unsigned long long>(skipped.load()));
+    CHECK(elapsed < 200.0);
+    CHECK(reads.load() > 0);
+    CHECK(!gpu::pipeline_cache_dirty());
+    std::error_code ec;
+    CHECK(fs::exists(cache, ec));
+    CHECK(fs::file_size(cache, ec) > 0);
+    app.shutdown();
+}
+
+// An exit flush bounded to 50 ms must return promptly when a reader still holds the persisted cache lock.
+NXTEST(bounded_exit_flush_respects_timeout_when_cache_locked) {
+    TempDir td;
+    const fs::path keys = td.path / "pipeline_keys.bin", cache = td.path / "pipeline_cache.bin";
+    PrewarmConfig cfg(keys, cache);
+    SaveConfig save_on("1");
+    App::Opts o;
+    o.width = 64;
+    o.height = 48;
+    App app;
+    REQUIRE(app.init(o));
+    CHECK(gpu::pipeline_cache_handle() != VK_NULL_HANDLE);
+    gpu::note_pipeline_created(5.0, "test-bounded", true);
+    const auto started = std::chrono::steady_clock::now();
+    {
+        gpu::PipelineCacheTestLock reader(gpu::PipelineCacheTestLock::Cache::Persisted, false);
+        CHECK(reader.held());
+        gpu::pipeline_cache_flush_bounded(50);
+    }
+    const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    std::printf("    bounded exit flush with cache reader held: %.1f ms\n", elapsed);
+    CHECK(elapsed < 200.0);
+    app.shutdown();
+}
+
+NXTEST(diag_is_exiting_reflects_diag_set_exiting) {
+    CHECK(!nxrt::diag_is_exiting());
+    nxrt::diag_set_exiting();
+    CHECK(nxrt::diag_is_exiting());
 }

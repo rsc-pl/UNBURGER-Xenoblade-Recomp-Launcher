@@ -1179,6 +1179,17 @@ impl App {
         self.status = Some(StatusMessage::info(note));
     }
 
+    /// Carry the launcher-release state into a freshly built shell. The release check belongs to
+    /// the running launcher, not to one game profile or installation root, so a rebuilt shell
+    /// keeps the page snapshot, the active session and the poll state; an in-flight check
+    /// continues and its result still reaches the page.
+    fn transfer_launcher_release_state(&mut self, next: &mut App) {
+        next.launcher_release = self.launcher_release.clone();
+        next.launcher_release_session = self.launcher_release_session.take();
+        next.launcher_release_watch = self.launcher_release_watch;
+        next.launcher_release_finished_notified = self.launcher_release_finished_notified;
+    }
+
     /// Rebuild the whole per-game context (root, layouts, backend candidates, manifests, mods,
     /// saves, logs, shader cache and readiness) from one root. The previous App is replaced, so no
     /// field can keep pointing at the other game's tree.
@@ -1236,6 +1247,7 @@ impl App {
         // Keep a validation that was already in flight. Its completion now sees a different
         // game/generation and is dropped instead of rebuilding the new profile from the old root.
         rebuilt.pending_validation = self.pending_validation.clone();
+        self.transfer_launcher_release_state(&mut rebuilt);
         *self = rebuilt;
     }
 
@@ -1380,6 +1392,7 @@ impl App {
         let root = prepared.path.clone();
         let summary = prepared.summary.clone();
         let next_generation = self.context_generation.wrapping_add(1);
+        self.transfer_launcher_release_state(&mut prepared.app);
         *self = prepared.app;
         self.context_generation = next_generation;
         self.pending_validation = None;
@@ -2302,6 +2315,12 @@ impl App {
         self.launcher_release_session
             .as_ref()
             .is_some_and(LauncherReleaseSession::is_running)
+    }
+
+    /// True from the moment an updater task starts until its terminal snapshot has been applied.
+    /// The poll subscription reads this same flag, including after a shell rebuild.
+    pub fn launcher_release_watching(&self) -> bool {
+        self.launcher_release_watch
     }
 
     /// `None` when the restart action may be pressed, otherwise the user-visible reason.

@@ -3,18 +3,21 @@
 //!
 //! The page is a view model. It reads the same effective character data the in-game surface uses
 //! (canonical `pc_id`, effective display name, data-derived eligibility) and holds one draft
-//! percentage per selectable character. It never reads or writes the game's appearance record, a
-//! save or a model. The only file it saves is the `[xcx]` bust store (`body_avatar_bust` and
-//! `body_<pc_id>_bust`) through [`launcher_core::character_prefs`].
+//! percentage per row. It never reads or writes the game's appearance record, a save or a model.
+//! The only file it saves is the `[xcx]` bust store (`body_avatar_bust` and `body_<pc_id>_bust`)
+//! through [`launcher_core::character_prefs`]. It cannot read the current save's Avatar face and
+//! has no manual gender selector.
 //!
-//! A character is offered only when the catalog marks it eligible and the effective text has a
-//! name for it. The Avatar has no save face source in the launcher, so its row stays deferred
-//! until the runtime reports the face; this page does not guess one. A character whose data or
-//! name cannot be resolved is not shown.
+//! The Avatar row is shown first (`PcId::AVATAR`, interface label `Avatar`) when the effective data
+//! contains a compatible female Avatar face: a female `MNU_AvatarCharList` row with a native
+//! bust-scale range. The named data-eligible party rows follow. When no compatible female Avatar
+//! face exists, the Avatar row is absent. A party character is shown only when the catalog marks
+//! it eligible and the effective text has a name for it.
 //!
-//! Eligibility is the data-derived candidate set. The launcher cannot confirm that the runtime
-//! identifies a loaded model, so a saved value applies only after the runtime has seen that model;
-//! an Avatar applies at its next appearance update, and an unidentified model keeps its original
+//! The runtime applies a stored value only to the matching model. A party change applies live
+//! after the runtime has seen the model; an Avatar change applies at its next appearance update,
+//! and the runtime applies it only when the current Avatar is a compatible female model. A male or
+//! unsupported Avatar, and a party model the runtime cannot identify, keep the original
 //! appearance.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -112,8 +115,8 @@ impl CharacterCustomizationPage {
             Ok(data) => {
                 let source = source_label(&data.source);
                 let mut page = Self::from_entries(
-                    data.selectable()
-                        .map(|(character, name)| (character.pc_id, name.to_string())),
+                    data.surface_rows()
+                        .map(|(pc_id, name)| (pc_id, name.to_string())),
                     &prefs,
                 );
                 page.source = Some(source);
@@ -161,8 +164,8 @@ impl CharacterCustomizationPage {
         }
     }
 
-    /// Return every shown character to its original appearance. A present bust key for a hidden
-    /// character, including the Avatar, is reset too; a missing key already means the original.
+    /// Return every shown character to its original appearance. A present bust key for a
+    /// character outside the shown rows is reset too; a missing key already means the original.
     pub fn reset_all(&mut self) {
         for row in &mut self.rows {
             row.draft = ORIGINAL_PERCENT;
@@ -220,10 +223,6 @@ fn source_label(source: &DataSource) -> String {
     }
 }
 
-/// The interface text for the deferred Avatar row. The launcher has no save face source, so it
-/// states the deferral instead of showing a control that cannot be resolved.
-pub const AVATAR_DEFERRED_NOTE: &str = "The Avatar row stays hidden until the runtime reports the current save's face. The launcher cannot read that face, so it does not show a guess.";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +231,7 @@ mod tests {
     use crate::nav::Tab;
     use crate::services::GuiServices;
     use launcher_core::game::GameKind;
+    use launcher_core::xcx_character::AVATAR_LABEL;
     use std::path::PathBuf;
 
     fn page() -> CharacterCustomizationPage {
@@ -272,6 +272,31 @@ mod tests {
         assert_eq!(second.percent(), ORIGINAL_PERCENT);
         assert!(second.is_original());
         assert!(!page.is_dirty());
+    }
+
+    #[test]
+    fn the_avatar_row_uses_the_interface_label_and_the_avatar_bust_key() {
+        let root = temp("avatar-row");
+        let ini = root.join("nxrt.ini");
+        std::fs::write(&ini, "[xcx]\nbody_avatar_bust = 120\n").expect("fixture");
+        let prefs = read_bust_prefs(&ini);
+        let mut page = CharacterCustomizationPage::from_entries(
+            [(PcId::AVATAR, AVATAR_LABEL.to_string())],
+            &prefs,
+        );
+        let row = page.row(PcId::AVATAR).expect("Avatar row");
+        assert_eq!(row.name, AVATAR_LABEL);
+        assert_eq!(row.name, "Avatar");
+        assert_eq!(row.percent(), 120);
+
+        page.set_percent(PcId::AVATAR, 0);
+        assert_eq!(page.row(PcId::AVATAR).unwrap().percent(), MIN_PERCENT);
+        page.set_percent(PcId::AVATAR, 999);
+        assert_eq!(page.row(PcId::AVATAR).unwrap().percent(), MAX_PERCENT);
+        page.set_percent(PcId::AVATAR, 118);
+        assert_eq!(page.edits().get(&PcId::AVATAR), Some(&118));
+        assert_eq!(page.rows.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

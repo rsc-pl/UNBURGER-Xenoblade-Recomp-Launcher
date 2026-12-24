@@ -72,8 +72,8 @@ You can turn 3D navigation, the destination picker and the additional voice subt
 ### Xenoblade X Definitive Edition enhancements
 
 - Scene reconstruction with NVIDIA DLSS, DLAA and AMD FSR 3. DLAA has been tested in gameplay; the other reconstruction modes still need broader validation.
-- Character Customization in the launcher and the F1 menu, with individual appearance sliders from 70% to 140%, including bust-scale controls.
-- Live adjustments once the runtime has seen the character model, without restarting the game or manually rebuilding the model.
+- Character Customization in the launcher and the F1 menu, with individual appearance sliders from 70% to 140%, including bust-scale controls. The launcher shows the Avatar row when the game data includes a compatible female Avatar face; the F1 Avatar row appears after the runtime observes the player's female model.
+- Party changes apply live once the runtime has seen the character model, without restarting the game or manually rebuilding the model. An Avatar change applies at its next appearance update. The runtime applies an Avatar value only to a compatible female Avatar model; a male or unsupported Avatar keeps its original appearance.
 - Individual reset controls and Reset All. At 100%, supported party characters return to their original game-defined proportions, while the Avatar uses its character-creation values. These adjustments do not modify save data.
 - Character names follow the active UNBURGER translation when installed.
 

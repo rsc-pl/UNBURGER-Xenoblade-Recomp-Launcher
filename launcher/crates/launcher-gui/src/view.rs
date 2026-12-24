@@ -20,9 +20,7 @@ use launcher_core::voice::{VoiceDensity, VoicePackInfo, OFFICIAL_VOICE_URL};
 use launcher_unburger::{CompatibilityView, ReleaseChoiceView};
 
 use crate::app::App;
-use crate::character_customization::{
-    CharacterCustomizationPage, CharacterRow, AVATAR_DEFERRED_NOTE,
-};
+use crate::character_customization::{CharacterCustomizationPage, CharacterRow};
 use crate::message::Message;
 use crate::model::{
     about_facts, action_groups, filter_supported_actions, format_size, page_actions_with_downloads,
@@ -979,6 +977,45 @@ fn overview_page(app: &App) -> Element<'_, Message> {
         notice = notice.push(actions);
         page = page.push(panel(app, notice));
     }
+
+    // Persistent launcher-update row. The manual check stays reachable from Overview whether or
+    // not a release is available; the notification above keeps its own install actions.
+    let release_busy = app.launcher_release_running();
+    let can_check_release = app.launcher_release.can_check(release_busy);
+    let check_label = if release_busy {
+        "Checking for updates…"
+    } else {
+        "Check for updates"
+    };
+    let mut release_controls = Row::new()
+        .spacing(tokens.spacing.md)
+        .align_y(Alignment::Center)
+        .push(
+            button(text(check_label).size(tokens.typography.label))
+                .padding(Padding::from([tokens.spacing.sm, tokens.spacing.lg]))
+                .style(theme::secondary_button(app.tokens()))
+                .on_press_maybe(can_check_release.then_some(Message::LauncherReleaseCheck)),
+        )
+        .push(
+            button(text("Open Updates").size(tokens.typography.label))
+                .padding(Padding::from([tokens.spacing.sm, tokens.spacing.lg]))
+                .style(theme::secondary_button(app.tokens()))
+                .on_press(Message::TabSelected(Tab::Updates)),
+        );
+    if release_busy {
+        release_controls = release_controls.push(
+            text(app.launcher_release.progress_label())
+                .size(tokens.typography.small)
+                .color(tokens.palette.text_muted),
+        );
+    }
+    let release_body = Column::new()
+        .spacing(tokens.spacing.sm)
+        .width(Fill)
+        .push(text(overview.updates.clone()).size(tokens.typography.body))
+        .push(release_controls)
+        .into();
+    page = page.push(panel_with_title(app, "Launcher updates", release_body));
 
     // Readiness details: one row per check, in contract order.
     let mut checks = Column::new().spacing(tokens.spacing.sm);
@@ -3717,20 +3754,12 @@ fn character_customization_page(app: &App) -> Element<'_, Message> {
     let page = &app.character_customization;
     let mut col = Column::new().spacing(scale * 12.0).width(Fill);
     col = col.push(card(app, "Characters", character_rows(app, page)));
-    col = col.push(card(
-        app,
-        "Avatar",
-        text(AVATAR_DEFERRED_NOTE)
-            .size(scale * 11.5)
-            .color(muted(app))
-            .into(),
-    ));
-    let mut description = "Each value is a percentage of the character's original game-defined appearance. 100% re-asserts the original DEF_PcList proportions for party characters, even if the save carries a different value; the Avatar uses its creation values.".to_string();
+    let mut description = "Each value is a percentage of the character's original game-defined appearance. At 100%, party characters return to the original DEF_PcList proportions even if the save carries a different value, and the Avatar row uses its creation values.".to_string();
     if let Some(source) = &page.source {
         description.push_str(&format!(" Names come from the effective {source}."));
     }
     description.push_str(
-        " A party change applies live once the runtime has seen the model; an Avatar applies at its next appearance update. A model the runtime cannot identify keeps its original appearance.",
+        " A party change applies live once the runtime has seen the model. An Avatar change applies at its next appearance update, and the runtime applies it only when the current Avatar is a compatible female model; a male or unsupported Avatar keeps its original appearance. A model the runtime cannot identify keeps its original appearance.",
     );
     col = col.push(text(description).size(scale * 12.0).color(muted(app)));
     col = col.push(character_actions(app));

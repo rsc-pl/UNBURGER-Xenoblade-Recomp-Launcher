@@ -1225,6 +1225,22 @@ void gpl_stop() {
     for (auto& t : ups) t.join();
 }
 
+void gpl_request_stop() {
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (!g_inited) return;
+        g_stop = true;
+        g_hot_q.clear();
+        g_cold_q.clear();
+        g_pre_q.clear();
+        g_exact_q.clear();
+        g_up_q.clear();
+        publish_backlog_locked();
+    }
+    g_cv.notify_all();
+    g_up_cv.notify_all();
+}
+
 // ---- shader preparation ----------------------------------------------------------------------------------------------------------
 namespace {
 struct ProgHashes { uint64_t vs, fs, gs; };

@@ -412,7 +412,8 @@ void diag_frame_tick() {
 uint64_t diag_frame_count() { return g_frames.load(std::memory_order_relaxed); }
 
 uint32_t watchdog_fire_count() { return g_fires.load(std::memory_order_relaxed); }
-void diag_set_exiting() { g_exiting.store(true, std::memory_order_relaxed); }
+void diag_set_exiting() { g_exiting.store(true, std::memory_order_release); }
+bool diag_is_exiting() { return g_exiting.load(std::memory_order_acquire); }
 
 std::string diag_thread_dump() { return dump_text(); }
 

@@ -881,13 +881,17 @@ Vulkan instead of the Streamline DLLs.
 
 Character appearance preferences for Xenoblade X Definitive Edition. The launcher's Character
 Customization page and the runtime's F1 Gameplay page read and write the same keys, so a value set
-in either place applies to the other. The runtime scales the game's own bust vector; it does not
-write the character record or a save, and a key for a character the effective data does not mark
-as eligible is ignored.
+in either place applies to the other. The launcher shows the Avatar row when the effective data
+contains a compatible female Avatar face, and offers the named data-eligible party rows; it cannot
+read the current save's Avatar face. The runtime applies an Avatar value only to a compatible
+female Avatar model and leaves a male or unsupported Avatar unchanged; the F1 page shows its Avatar
+row after the runtime observes a compatible female Avatar model. The runtime scales the game's own
+bust vector; it does not write the character record or a save, and a key for a character the
+effective data does not mark as eligible is ignored.
 
 | Key | Default | Environment | Read by | Meaning |
 |---|---|---|---|---|
-| `body_avatar_bust` | `100` | `NXRT_XCX_BODY_AVATAR_BUST` | `games/xcxns2/xcxns2_character_overlay.cpp`, `launcher-core/src/character_prefs.rs` | Chest scale of the player's Avatar as a percentage of its creation-value bust vector, 70 to 140. `100` keeps the creation values. A missing or malformed value means 100; a value outside the range is clamped. |
+| `body_avatar_bust` | `100` | `NXRT_XCX_BODY_AVATAR_BUST` | `games/xcxns2/xcxns2_character_overlay.cpp`, `launcher-core/src/character_prefs.rs` | Chest scale of the player's Avatar as a percentage of its creation-value bust vector, 70 to 140. The launcher shows the row when the effective data contains a compatible female Avatar face; the runtime applies the value only to a compatible female Avatar model and leaves a male or unsupported Avatar unchanged. `100` keeps the creation values. A missing or malformed value means 100; a value outside the range is clamped. |
 | `body_<pc_id>_bust` | `100` | `NXRT_XCX_BODY_<PC_ID>_BUST` | same | Chest scale of a party character (`pc_id` 1 to 22) as a percentage of the game's `DEF_PcList` bust vector, 70 to 140. `100` re-asserts the game-defined proportions even when the save carries a different value. |
 
 ## Environment-only switches (no ini key in `keys.tsv`)

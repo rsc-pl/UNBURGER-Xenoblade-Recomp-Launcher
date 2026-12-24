@@ -10,6 +10,7 @@ use launcher_core::backend::{
     BackendError, BackendId, CapabilityReport, ExecutionBackend, LaunchPlan, LaunchRequest,
     LaunchTarget,
 };
+use launcher_core::config::install_config::{LauncherConfig, GAME_XB2, GAME_XB3};
 use launcher_core::proton_manager::{
     ManagedVersion, ProtonManager, ProtonManifest, ProtonPaths, UpdateDecision, UpdateMode,
     XdgRoots,
@@ -30,10 +31,10 @@ use launcher_gui::model::{
     existing_install_view, format_size, native_link_view, page_actions, page_actions_with,
     page_actions_with_downloads, page_actions_with_setup, play_card_order, setting_matches_query,
     setup_checklist, unburger_game_view, ConfigView, DiagnosticsSources, GameKind,
-    ImportAvailability, LauncherReleasePage, LogLevelChoice, PlayAvailability, PlayCard,
-    ProtonDownloadAvailability, ProtonManagerView, SetupAvailability, SetupEvidence, StatusLevel,
-    StepState, TranslationSelection, TranslationView, UnburgerDownloadAvailability, VoicePage,
-    Xb1InstalledView, LAUNCH_REASON, PLAY_CONSENT_REASON,
+    ImportAvailability, InstallState, LauncherReleasePage, LogLevelChoice, PlayAvailability,
+    PlayCard, ProtonDownloadAvailability, ProtonManagerView, SetupAvailability, SetupEvidence,
+    StatusLevel, StepState, TranslationSelection, TranslationView, UnburgerDownloadAvailability,
+    VoicePage, Xb1InstalledView, LAUNCH_REASON, PLAY_CONSENT_REASON,
 };
 use launcher_gui::nav::Tab;
 use launcher_gui::services::{GuiServices, UnburgerSetupHook};
@@ -1905,6 +1906,31 @@ impl ReleaseSource for SlowReleaseSource {
     }
 }
 
+struct DelayedFileReleaseSource {
+    path: PathBuf,
+}
+
+impl ReleaseSource for DelayedFileReleaseSource {
+    fn index(&self) -> Result<ReleaseIndex, LauncherReleaseError> {
+        std::thread::sleep(Duration::from_millis(150));
+        FileReleaseSource::new(&self.path).index()
+    }
+}
+
+fn release_switch_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let workspace = setup_fixture(tag);
+    let xb2 = workspace.join("xb2");
+    let xb3 = workspace.join("xb3");
+    std::fs::create_dir_all(&xb2).unwrap();
+    std::fs::create_dir_all(&xb3).unwrap();
+    let config_path = xb2.join("launcher-config.json");
+    let mut config = LauncherConfig::default();
+    config.select_for_game(&xb2, GAME_XB2, "", 1);
+    config.select_for_game(&xb3, GAME_XB3, "", 1);
+    config.save(&config_path).unwrap();
+    (workspace, xb2, xb3)
+}
+
 #[test]
 fn launcher_release_page_reports_an_unconfigured_index() {
     let page = LauncherReleasePage::unchecked(false, LauncherMode::ManagedAppImage);
@@ -2161,6 +2187,158 @@ fn a_running_launcher_release_blocks_restart_and_install() {
     assert!(!finished.running);
     assert!(!app.launcher_release_running());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn launcher_release_page_and_session_survive_a_profile_switch() {
+    let (workspace, xb2, xb3) = release_switch_fixture("release-switch");
+    let available = next_product_release();
+    let index = workspace.join("index.json");
+    write_test_launcher_index(&index, vec![test_launcher_release(&available)]);
+    let session = test_launcher_session(&xb2, "data", Box::new(FileReleaseSource::new(&index)));
+    let mut app = App::new(GuiServices::headless(xb2));
+
+    let mut page = LauncherReleasePage::unchecked(true, LauncherMode::ManagedAppImage);
+    page.apply_snapshot(&test_launcher_snapshot(
+        vec![test_launcher_release(&available)],
+        "0.3.6",
+    ));
+    page.selected_version = Some(available.clone());
+    let expected_page = page.clone();
+    app.launcher_release = page;
+    app.launcher_release_session = Some(session);
+
+    app.select_game(GameKind::Xc3);
+    assert_eq!(app.selected_game, GameKind::Xc3);
+    assert_eq!(app.install_root, xb3);
+    assert_eq!(app.launcher_release, expected_page);
+    assert_eq!(
+        app.launcher_release.selected_version(),
+        Some(available.as_str())
+    );
+    assert!(
+        app.launcher_release_session.is_some(),
+        "the profile switch must keep the active launcher release session"
+    );
+    assert!(app.overview().updates.contains(&available));
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn launcher_release_state_survives_startup_validation() {
+    let workspace = setup_fixture("release-startup-validation");
+    let root = workspace.join("install");
+    std::fs::create_dir_all(&root).unwrap();
+    let index = workspace.join("index.json");
+    let available = next_product_release();
+    write_test_launcher_index(&index, vec![test_launcher_release(&available)]);
+    let session = test_launcher_session(
+        &workspace,
+        "data",
+        Box::new(DelayedFileReleaseSource { path: index }),
+    );
+
+    let mut app = App::new(GuiServices::headless(root.clone()));
+    app.install_state = InstallState::Locating { path: root.clone() };
+    app.install_root = PathBuf::from("/xenoblade-launcher-unconfigured-no-install-root");
+    app.install_root_explicit = false;
+    app.launcher_release = LauncherReleasePage::unchecked(true, LauncherMode::ManagedAppImage);
+    let snapshot = session.snapshot();
+    app.launcher_release.apply_snapshot(&snapshot);
+    app.launcher_release_session = Some(session);
+
+    let _ = update(&mut app, Message::LauncherReleaseCheck);
+    let finished = app
+        .launcher_release_session
+        .as_ref()
+        .expect("launcher release session")
+        .wait();
+    assert!(!finished.running);
+    assert!(app.launcher_release_watching());
+
+    let mut prepared_services = GuiServices::headless(root.clone());
+    prepared_services.install_root_explicit = true;
+    prepared_services.install_state = InstallState::Ready(root.clone());
+    app.prepare_app_for_test(root.clone(), App::new(prepared_services));
+
+    app.finish_install_validation(&root, InstallState::Ready(root.clone()));
+    assert!(app.install_state.is_ready());
+    assert_eq!(app.install_root, root);
+    assert!(
+        app.launcher_release_session.is_some(),
+        "startup validation must keep the active launcher release session"
+    );
+    assert!(
+        app.launcher_release_watching(),
+        "startup validation must keep the pending poll tick"
+    );
+    assert_eq!(
+        app.launcher_release.snapshot.state,
+        LauncherReleaseRunState::Checking
+    );
+
+    let _ = update(&mut app, Message::LauncherReleaseTick);
+    assert_eq!(app.launcher_release.available_label(), available.as_str());
+    assert_eq!(
+        app.launcher_release.selected_version(),
+        Some(available.as_str())
+    );
+    assert!(!app.launcher_release_watching());
+    assert!(app
+        .status
+        .as_ref()
+        .is_some_and(|status| status.text.contains(&available)));
+    let _ = std::fs::remove_dir_all(&workspace);
+}
+
+#[test]
+fn launcher_release_check_watch_and_result_survive_a_profile_switch() {
+    let (workspace, xb2, xb3) = release_switch_fixture("release-watch-switch");
+    let available = next_product_release();
+    let index = workspace.join("index.json");
+    write_test_launcher_index(&index, vec![test_launcher_release(&available)]);
+    let session = test_launcher_session(
+        &xb2,
+        "data",
+        Box::new(DelayedFileReleaseSource { path: index }),
+    );
+    let mut app = App::new(GuiServices::headless(xb2));
+    app.launcher_release = LauncherReleasePage::unchecked(true, LauncherMode::ManagedAppImage);
+    let snapshot = session.snapshot();
+    app.launcher_release.apply_snapshot(&snapshot);
+    app.launcher_release_session = Some(session);
+
+    let _ = update(&mut app, Message::LauncherReleaseCheck);
+    let finished = app
+        .launcher_release_session
+        .as_ref()
+        .expect("launcher release session")
+        .wait();
+    assert!(!finished.running);
+    assert!(app.launcher_release_watching());
+    assert_eq!(
+        app.launcher_release.snapshot.state,
+        LauncherReleaseRunState::Checking
+    );
+
+    app.select_game(GameKind::Xc3);
+    assert_eq!(app.selected_game, GameKind::Xc3);
+    assert_eq!(app.install_root, xb3);
+    assert!(app.launcher_release_session.is_some());
+    assert!(app.launcher_release_watching());
+    assert_eq!(
+        app.launcher_release.snapshot.state,
+        LauncherReleaseRunState::Checking
+    );
+
+    let _ = update(&mut app, Message::LauncherReleaseTick);
+    assert_eq!(app.launcher_release.available_label(), available.as_str());
+    assert!(!app.launcher_release_watching());
+    assert!(app
+        .status
+        .as_ref()
+        .is_some_and(|status| status.text.contains(&available)));
+    let _ = std::fs::remove_dir_all(&workspace);
 }
 
 #[test]

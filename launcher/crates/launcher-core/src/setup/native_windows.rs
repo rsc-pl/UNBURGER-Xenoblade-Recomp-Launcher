@@ -4527,6 +4527,34 @@ impl NativeWindowsSetup<'_> {
                 "the published native Windows generation did not verify{reason}; {suffix}"
             ));
         }
+        // A published executable or runtime DLL must not inherit a finished prepare marker from
+        // the previous generation. The launcher signature records both byte identities, so this
+        // removes the runtime marker only when the published pair no longer matches it; a
+        // relocation that republishes identical bytes leaves the preparation reusable.
+        let layout = self::prepare_layout(&self.paths.install_root, self.game);
+        let readiness = crate::setup::prepare_signature::readiness_with_layout(
+            self.game,
+            &self.paths.install_root,
+            &self.paths.executable(self.game),
+            &layout,
+        );
+        let stale_pair = matches!(
+            readiness,
+            crate::setup::prepare_signature::PrepareReadiness::Stale(_)
+                | crate::setup::prepare_signature::PrepareReadiness::InvalidState(_)
+        );
+        if stale_pair {
+            match crate::setup::prepare_signature::invalidate(&self.paths.install_root) {
+                Ok(true) => {
+                    let _ = writeln!(
+                        log,
+                        "link: removed shader_cache/prepare.state; the shaders step runs prepare for the new executable"
+                    );
+                }
+                Ok(false) => {}
+                Err(detail) => return Err(detail),
+            }
+        }
         Ok(WindowsLinkOutcome {
             executable,
             exports: runtime.exports,
@@ -5607,7 +5635,7 @@ impl NativeWindowsSetup<'_> {
                 "pipeline: no recorded pipeline keys yet; the runtime prewarms and prepares them after the first Play session"
             );
         } else {
-            let mut force = crate::setup::prepare_signature::pipeline_cache_missing_with_layout(
+            let missing_cache = crate::setup::prepare_signature::pipeline_cache_missing_with_layout(
                 self.game,
                 &root,
                 &prepare_layout,
@@ -5618,8 +5646,17 @@ impl NativeWindowsSetup<'_> {
                 &self.paths.executable(self.game),
                 &prepare_layout,
             );
-            if let crate::setup::prepare_signature::PrepareReadiness::Stale(detail) = &readiness {
-                let _ = writeln!(log, "pipeline: preparation inputs changed: {detail}");
+            let stale_inputs = matches!(
+                &readiness,
+                crate::setup::prepare_signature::PrepareReadiness::Stale(_)
+                    | crate::setup::prepare_signature::PrepareReadiness::InvalidState(_)
+            );
+            let mut force = missing_cache || stale_inputs;
+            if stale_inputs {
+                let _ = writeln!(
+                    log,
+                    "pipeline: preparation inputs changed ({readiness}); forcing a prepare rebuild"
+                );
             }
             let mut attempt = 0_u32;
             loop {
@@ -5629,7 +5666,7 @@ impl NativeWindowsSetup<'_> {
                     log,
                     "pipeline: preparing the GPU pipeline cache ({})",
                     if force {
-                        "the persisted cache is missing, forcing a rebuild"
+                        "the preparation inputs are stale or the persisted cache is missing, forcing a rebuild"
                     } else {
                         "reusing the translated programs"
                     }
@@ -12449,5 +12486,156 @@ programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n",
             );
         }
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn windows_stale_readiness_passes_force_prepare() {
+        use crate::setup::archive_shaders::{stamp_for, write_stamp, ArchiveShaderTools};
+        use std::cell::RefCell;
+
+        struct CaptureRunner {
+            calls: RefCell<Vec<AdapterCommand>>,
+        }
+        impl CommandRunner for CaptureRunner {
+            fn run(&self, command: &AdapterCommand) -> Result<CommandOutput, String> {
+                self.calls.borrow_mut().push(command.clone());
+                if command.args.iter().any(|arg| arg == "--blocks") {
+                    return Ok(CommandOutput {
+                        status: 0,
+                        stdout:
+                            "{\"translated\":0,\"installed\":0,\"rejected\":0,\"event\":\"done\"}\n"
+                                .into(),
+                        stderr: String::new(),
+                    });
+                }
+                if command.args.iter().any(|arg| arg == "--prepare-shaders") {
+                    let cache = arg_after(&command.args, "--cache")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| command.cwd.join("shader_cache/spirv"));
+                    fs::create_dir_all(&cache).unwrap();
+                    fs::write(
+                        cache.parent().unwrap().join("prepare.state"),
+                        b"key: scheme=3 programs=1 rasters=2 keys=0123456789abcdef keyrecords=0 gpu=GPU driver=1 api=2 cache=abc salt=\n\
+programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n",
+                    )
+                    .unwrap();
+                }
+                Ok(CommandOutput {
+                    status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+
+        for game in [GameKind::Xc1, GameKind::Xc2, GameKind::Xc3, GameKind::Xcx] {
+            let root = temp(&format!("stale-force-{}", game.label()));
+            let package_root = root.join("pkg");
+            let install = root.join("install");
+            let package = synthetic_package(&package_root, &[]);
+            fs::create_dir_all(install.join("romfs")).unwrap();
+            if let Some(archive) = game.profile().romfs_archive {
+                fs::write(install.join("romfs").join(archive), b"archive").unwrap();
+            }
+            fs::create_dir_all(install.join("exefs")).unwrap();
+            for module in game.profile().modules {
+                fs::write(install.join("exefs").join(module), b"NSO0").unwrap();
+            }
+            let exe = native_executable(&install, game);
+            fs::write(&exe, b"\x7fELF\x02\x01\x01\x00old").unwrap();
+            fs::create_dir_all(install.join("shader_cache")).unwrap();
+            fs::write(
+                install.join("shader_cache/prepare.state"),
+                b"key: scheme=3 programs=1 rasters=2 keys=0123456789abcdef keyrecords=0 gpu=GPU driver=1 api=2 cache=abc salt=\n\
+programs: 1\nprepared: 1\nmissing: 0\nfailed: 0\nseconds: 0.1\ncomplete: 1\n",
+            )
+            .unwrap();
+            fs::write(install.join("pipeline_cache.bin"), b"cache").unwrap();
+            if game == GameKind::Xc1 {
+                fs::write(
+                    install.join("pipeline_keys.bin"),
+                    b"NXPKEYS2\x00\x00\x00\x00\x00\x00\x00\x00record",
+                )
+                .unwrap();
+            }
+            let cache = install.join("shader_cache/spirv");
+            fs::create_dir_all(&cache).unwrap();
+            fs::write(cache.join("0000000000000001.spv"), b"spv").unwrap();
+            fs::write(
+                cache.join("results.tsv"),
+                b"hash\tresources\n0000000000000001\t\n",
+            )
+            .unwrap();
+            let harness = install.join("harness/spirv_harness.exe");
+            fs::create_dir_all(harness.parent().unwrap()).unwrap();
+            fs::write(&harness, b"\x7fELF\x02\x01\x01\x00harness").unwrap();
+            let tools = ArchiveShaderTools {
+                payload_root: install.join("app"),
+                shader_dir: install.join("app/tools/shader/cache"),
+            };
+            let layout = shader_layout(&install, game).unwrap();
+            let stamp = stamp_for(&tools, &layout, &harness);
+            write_stamp(&install.join("build/shader-cache-stamp.json"), &stamp).unwrap();
+            let prepare_layout = prepare_layout(&install, game);
+            crate::setup::prepare_signature::write_signature_with_layout(
+                game,
+                &install,
+                &exe,
+                &prepare_layout,
+            )
+            .unwrap();
+            fs::write(&exe, b"\x7fELF\x02\x01\x01\x00new").unwrap();
+            assert!(matches!(
+                crate::setup::prepare_signature::readiness_with_layout(
+                    game,
+                    &install,
+                    &exe,
+                    &prepare_layout
+                ),
+                crate::setup::prepare_signature::PrepareReadiness::Stale(_)
+            ));
+
+            let runner = CaptureRunner {
+                calls: RefCell::new(Vec::new()),
+            };
+            let engine = NativeWindowsSetup {
+                runner: &runner,
+                paths: WindowsSetupPaths::new(&install, &package_root),
+                package,
+                game,
+                jobs: 1,
+                jobs_reason: String::new(),
+            };
+            let mut log = Vec::new();
+            engine
+                .run_shader_pipeline(
+                    &install.join("app/tools/python/python.exe"),
+                    &harness,
+                    &tools,
+                    &CancelToken::new(),
+                    &mut log,
+                )
+                .unwrap_or_else(|error| panic!("{game}: {error}"));
+            let calls = runner.calls.borrow();
+            let prepare = calls
+                .iter()
+                .find(|call| call.args.iter().any(|arg| arg == "--prepare-shaders"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{game}: no prepare command\n{}",
+                        String::from_utf8_lossy(&log)
+                    )
+                });
+            assert!(
+                prepare.args.iter().any(|arg| arg == "--force-prepare"),
+                "{game}: stale readiness must pass --force-prepare: {:?}",
+                prepare.args
+            );
+            let text = String::from_utf8_lossy(&log);
+            assert!(
+                text.contains("preparation inputs changed") && text.contains("forcing a rebuild"),
+                "{game}: {text}"
+            );
+        }
     }
 }

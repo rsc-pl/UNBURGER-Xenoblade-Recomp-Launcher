@@ -73,6 +73,7 @@
 #include "voice/xc2_voice_overlay.h"
 
 #include "play_types.h"
+#include "play_mouse_cam.h"   // play::MouseCamera: the shared mouse -> right-stick conversion
 
 // ---- the keyboard/mouse scheme the game starts with ---------------------------------------------------------------
 // Play mode already feeds the binding engine (src/gfx/play/play_engine.h) from the SDL event pump and merges its
@@ -581,9 +582,9 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     const bool focused = own && fg == own;
     const bool menu_blocked = nxrt::play::overlay_blocks_game();
     // [xc2] frame_boundary = 1 gives play mode a frame clock (frame_boundary_tick), which is the only one XC2 has: the game
-    // names no frame_update site, so play's own Update hook never runs and stats().frames stays 0. One line two seconds in,
-    // so a scripted run shows the period the mouse camera normalises with - the camera itself needs the focus and does not
-    // run in one (issue #69).
+    // names no frame_update site, so play's own Update hook never runs and stats().frames stays 0. The mouse camera
+    // buckets motion by this clock; one frame-period line is logged two seconds in for a scripted run, where the camera
+    // itself does not run because it needs the focus (issue #69).
     {
         // Two lines: 2 s in (still the boot's shader compiles, so it is the pessimistic number) and 8 s later (steady state,
         // the one the normalisation converges on). Then silent.
@@ -618,6 +619,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
     // The gain is the F1 page's [mouse] stick_scale (controls.ini), read live so its slider needs no restart.
     static const bool mouse_invert_y = nxrt::config_get_bool("xc2", "mouse_invert_y", false);
     static bool mouse_held = false;
+    static nxrt::play::MouseCamera mouse_cam_state;   // mouse counts -> right stick, one bucket per presented frame
     const bool cursor_wanted = nxrt::play::overlay_wants_cursor();
     const bool want_mouse = mouse_cam && own != nullptr && focused && !menu_blocked && !cursor_wanted;
     if (want_mouse != mouse_held) {
@@ -625,6 +627,7 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
         nxrt::play::set_external_mouse_capture(mouse_held);
         nxrt::platform::set_relative_mouse(mouse_held);
         if (mouse_held) nxrt::input::mouse_delta_take();   // drop whatever piled up before the capture
+        else mouse_cam_state.reset();                      // no leftover deflection or counts after a release
         NXLOG_I("input", "mouse camera %s", mouse_held ? "on (pointer captured)" : "off");
     }
     // one line the first time a mapped key is down, so a hands-on session can be told from "the keyboard is not seen"
@@ -652,68 +655,37 @@ void LiveInput::live(nxrt::hid::InputSnapshot &out) {
             }
         }
         if (mouse_held) {
-            // This source is polled every 5 ms but the game samples the pad once a frame (~16.7 ms), so the counts have to
-            // outlive the tick that read them: summing them into a decaying accumulator keeps roughly a frame of motion
-            // instead of handing the game only the last 5 ms of it (which is what made the camera crawl).
-            static double acc_x = 0.0, acc_y = 0.0;
+            // This source is polled every 5 ms but the guest samples the pad once a frame, at a phase we do not control:
+            // the hid sampler overwrites the shared pad memory 200 times a second while the guest reads it once per
+            // frame. Bucketing the counts per game frame and holding that deflection for the whole frame makes the
+            // stick the guest reads independent of where in its frame it reads: the counts that arrived in that frame
+            // divided by the counts for full deflection, with the excess carried over the next two frames. A per-poll
+            // decay would show a slow move for one poll and lose it before the guest reads, while a fast move would
+            // depend on the sampling phase.
             const nxrt::input::MouseDelta d = nxrt::input::mouse_delta_take();
             if (d.dx != 0.0 || d.dy != 0.0) mouse_moved = true;
-            acc_x += d.dx;
-            acc_y += d.dy;
+            mouse_cam_state.add(d.dx, d.dy);
             const double full = (std::max)(1.0, static_cast<double>(nxrt::play::live_pad_config().mouse_stick_scale));
-
-            // The game adds "stick * speed" to the camera every frame without a delta time, so a stick fed from a time-based
-            // accumulator turns the view faster the higher the frame rate (issue #69: "above 30 fps the view turns faster").
-            // Normalise the stick to a 60 Hz frame, the rate the default sensitivity was tuned at, so 30, 60 and 120 fps all turn
-            // the same amount for the same mouse movement. The period comes from play mode's frame clock - frame_boundary_tick,
-            // one tick per presented frame, the only frame counter XC2 has (stats().frames counts Update hook calls and never
-            // moves here) - smoothed, and falls back to 1.0 while it is unknown.
-            static uint64_t last_frame = ~0ull;
-            static uint64_t last_frame_ns = 0;
-            static double frame_s = 1.0 / 60.0;
-            const nxrt::play::FrameClock clock = nxrt::play::frame_clock();
-            const uint64_t frame = clock.frames;
-            const uint64_t now = clock.ns != 0 ? clock.ns : nxrt::FrameLimiter::now_ns();
-            if (frame != last_frame) {
-                if (last_frame != ~0ull && last_frame_ns != 0 && now > last_frame_ns) {
-                    const double measured = static_cast<double>(now - last_frame_ns) * 1e-9;
-                    // Ignore stalls (loading, a shader compile) and impossible values: they are not the frame rate.
-                    if (measured > 0.002 && measured < 0.2) frame_s = frame_s * 0.8 + measured * 0.2;
-                }
-                last_frame = frame;
-                last_frame_ns = now;
+            // XC2 has no Update hook, so stats().frames stays 0; frame_clock counts the frame_boundary_tick calls, one
+            // per presented frame (play.cpp's present tick also keeps it moving with [xc2] frame_boundary = false).
+            const uint64_t frame = nxrt::play::frame_clock().frames;
+            const nxrt::play::MouseCamera::Output out = mouse_cam_state.sample(frame, full, mouse_invert_y);
+            if (out.x != 0.0 || out.y != 0.0) {
+                klx += static_cast<int>(std::lround(out.x * 32767.0));
+                kly += static_cast<int>(std::lround(out.y * 32767.0));
             }
-            // The bounds are a guard against a nonsense measurement, not a design choice, so they sit at the edges of what a
-            // playable frame rate is: 0.25..3.0 covers 20..240 fps, and 20 is where a scene that slow has other problems. The
-            // ceiling was 2.0 (= exactly 30 fps) until an in-game 30 fps run settled at 35.5 ms and saturated it.
-            const double frame_scale = std::clamp(frame_s * 60.0, 0.25, 3.0);
-
-            // Counts past full deflection used to be clamped away, which is what "a fast flick stops early" is: keep the excess and
-            // hand it out over the next few frames instead (at most two, so a flick never feels like it keeps sliding).
-            static double carry_x = 0.0, carry_y = 0.0;
-            const double dy = mouse_invert_y ? -acc_y : acc_y;
-            const double want_x = acc_x * frame_scale / full + carry_x;
-            const double want_y = -dy * frame_scale / full + carry_y;
-            const double out_x = std::clamp(want_x, -1.0, 1.0);
-            const double out_y = std::clamp(want_y, -1.0, 1.0);
-            carry_x = std::clamp(want_x - out_x, -2.0, 2.0);
-            carry_y = std::clamp(want_y - out_y, -2.0, 2.0);
-            if (out_x != 0.0 || out_y != 0.0) {
-                klx += static_cast<int>(std::lround(out_x * 32767.0));
-                kly += static_cast<int>(std::lround(out_y * 32767.0));
-            }
-            // XC2_MOUSE_DEBUG=1: twice a second, what the camera actually got. The instrument for the 30/60/120 fps A/B.
+            // XC2_MOUSE_DEBUG=1: twice a second, what the camera actually got.
             static const bool mouse_dbg = std::getenv("XC2_MOUSE_DEBUG") != nullptr;
             if (mouse_dbg) {
                 static uint64_t said_ns = 0;
+                const uint64_t now = nxrt::FrameLimiter::now_ns();
                 if (now - said_ns > 500000000ull) {
                     said_ns = now;
-                    NXLOG_I("input", "mouse: frame %.2f ms scale %.2f counts %.1f,%.1f stick %.2f,%.2f carry %.2f,%.2f",
-                            frame_s * 1000.0, frame_scale, acc_x, acc_y, out_x, out_y, carry_x, carry_y);
+                    NXLOG_I("input", "mouse: frame %llu full %.2f delta %.1f,%.1f stick %.2f,%.2f carry %.2f,%.2f",
+                            static_cast<unsigned long long>(frame), full, d.dx, d.dy, out.x, out.y,
+                            mouse_cam_state.carry_x(), mouse_cam_state.carry_y());
                 }
             }
-            acc_x *= 0.55;      // ~10 ms of memory: a frame's worth at 60 fps, and no leftover after a stop
-            acc_y *= 0.55;
         }
     }
     if (focused) {

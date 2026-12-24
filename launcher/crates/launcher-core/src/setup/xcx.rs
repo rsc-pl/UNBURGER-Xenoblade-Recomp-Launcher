@@ -829,9 +829,15 @@ pub fn probe_xcx_native_build(
     NativeBuildCapability::available(script.to_path_buf())
 }
 
-/// The explicit XBX build command. `XCX_INSTALL` is the only game-specific input; the script
-/// derives its runtime/upstream paths from its own location.
-pub fn xcx_native_build_command(script: &Path, install_root: &Path, jobs: u32) -> AdapterCommand {
+/// The explicit XBX build command. `XCX_INSTALL` is the install root and `XCX_PYTHON` names the
+/// resolved launcher interpreter; the script derives its runtime/upstream paths from its own
+/// location.
+pub fn xcx_native_build_command(
+    script: &Path,
+    install_root: &Path,
+    python: &Path,
+    jobs: u32,
+) -> AdapterCommand {
     let mut env = vec![
         (
             "XCX_INSTALL".to_string(),
@@ -841,6 +847,7 @@ pub fn xcx_native_build_command(script: &Path, install_root: &Path, jobs: u32) -
         // source tree, which is a generated artifact.
         ("PYTHONDONTWRITEBYTECODE".to_string(), "1".to_string()),
     ];
+    super::native_build::append_native_python_env(&mut env, "XCX_PYTHON", python);
     super::native_build::append_native_job_env(&mut env, jobs);
     if let Some(pair) = crate::setup::native_runtime::runtime_build_env() {
         env.push(pair);
@@ -1492,22 +1499,42 @@ mod tests {
     fn xcx_native_build_command_propagates_the_selected_job_count() {
         let root = TempDir::new("command-jobs");
         let root = &root.0;
+        let python = root.join("python-payload/bin/python3");
         let command = xcx_native_build_command(
             Path::new("/repo/runtime-native/targets/xcxns2/native/build_native_boot.sh"),
             root,
+            &python,
             6,
         );
         assert_eq!(command.program, PathBuf::from("bash"));
-        assert_eq!(
-            command.env.first(),
-            Some(&(
-                "XCX_INSTALL".to_string(),
-                root.to_string_lossy().into_owned()
-            ))
-        );
         let env: BTreeMap<String, String> = command.env.into_iter().collect();
+        assert_eq!(
+            env.get("XCX_INSTALL").map(String::as_str),
+            Some(root.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env.get("XCX_PYTHON").map(String::as_str),
+            Some(python.to_string_lossy().as_ref())
+        );
         assert_eq!(env.get("NXRT_LIFT_JOBS").map(String::as_str), Some("6"));
         assert_eq!(env.get("NXRT_BUILD_JOBS").map(String::as_str), Some("6"));
+    }
+
+    #[test]
+    fn xcx_native_build_command_exports_the_resolved_python() {
+        let root = TempDir::new("command-python");
+        let python = root.0.join("python-payload/bin/python3");
+        let command = xcx_native_build_command(
+            Path::new("/repo/runtime-native/targets/xcxns2/native/build_native_boot.sh"),
+            &root.0,
+            &python,
+            4,
+        );
+        let env: BTreeMap<String, String> = command.env.into_iter().collect();
+        assert_eq!(
+            env.get("XCX_PYTHON").map(String::as_str),
+            Some(python.to_string_lossy().as_ref())
+        );
     }
 
     /// The renderer defaults come from the runtime's title and vendor layer, so a fresh install

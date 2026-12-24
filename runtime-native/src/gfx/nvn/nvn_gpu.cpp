@@ -1792,6 +1792,9 @@ bool backend_installed() { return be::gpu::active(); }
 void backend_flush_caches() {
     if (be::gpu::active()) be::gpu::flush_caches();
 }
+void backend_flush_caches_for_exit() {
+    if (be::gpu::active()) be::gpu::flush_caches_for_exit();
+}
 
 void backend_trace_next_frame() {
     if (be::gpu::active()) be::gpu::replay_request_trace();

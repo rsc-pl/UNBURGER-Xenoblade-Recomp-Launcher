@@ -123,6 +123,7 @@ std::shared_mutex g_cache_rw_mu;        // persisted cache: shared by pipeline c
 std::shared_mutex g_gpl_cache_rw_mu;    // pipeline-library cache: separate so a persisted-cache save never blocks parts or links
 std::mutex g_save_mu;                   // serialises writing pipeline_cache.bin.tmp -> pipeline_cache.bin
 std::atomic<uint64_t> g_nocache_creates{0};   // persisted-cache creations that ran without the cache while a save held g_cache_rw_mu
+std::atomic<bool> g_cache_save_pending{false}; // a blocking save is waiting for the exclusive cache lock: new readers skip instead of starving it
 
 std::string trim_lower(std::string s) {
     auto not_ws = [](unsigned char c) { return !std::isspace(c); };
@@ -202,7 +203,7 @@ void ensure_gpl_cache() {
 
 // nonblocking: the periodic saver gives up when a pipeline creation holds the cache shared instead of queuing as an
 // exclusive writer; the dirty counters stay set for the next attempt. Returns false only when that attempt was skipped.
-bool save_cache(bool nonblocking) {
+bool save_cache(bool nonblocking, int max_lock_wait_ms = -1) {
     if (!g_cache_save_on.load(std::memory_order_relaxed) || g_cache_path.empty()) return true;
     NXFT("pipe.cache.save");
     const auto started = std::chrono::steady_clock::now();
@@ -211,15 +212,41 @@ bool save_cache(bool nonblocking) {
     std::string path;
     uint64_t nocache = 0;
     double lock_ms = 0.0;
+    double wait_ms = 0.0;
+    double io_ms = 0.0;
+    auto after_vk_get = started;
+    struct SavePendingGuard {
+        bool active;
+        explicit SavePendingGuard(bool on) : active(on) {
+            if (active) g_cache_save_pending.store(true, std::memory_order_release);
+        }
+        void clear() {
+            if (active) {
+                g_cache_save_pending.store(false, std::memory_order_release);
+                active = false;
+            }
+        }
+        ~SavePendingGuard() { clear(); }
+    } pending(!nonblocking);
     {
         std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu, std::defer_lock);
         if (nonblocking) {
             if (!lk.try_lock()) return false;
+        } else if (max_lock_wait_ms > 0) {
+            const auto deadline = started + std::chrono::milliseconds(max_lock_wait_ms);
+            while (!lk.try_lock()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    NXLOG_W(kTag, "pipeline cache exit save skipped: active driver compile still holds cache after %d ms", max_lock_wait_ms);
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
         } else {
             lk.lock();
         }
         if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed)) return true;
         const auto locked = std::chrono::steady_clock::now();
+        wait_ms = std::chrono::duration<double, std::milli>(locked - started).count();
         g_nocache_creates.store(0, std::memory_order_relaxed);
         g_cache_dirty.store(false);
         g_cache_force_save.store(false);
@@ -229,8 +256,10 @@ bool save_cache(bool nonblocking) {
         if (vkGetPipelineCacheData(vkdev(), g_cache, &n, data.data()) != VK_SUCCESS || !n) return true;
         path = g_cache_path;
         nocache = g_nocache_creates.load(std::memory_order_relaxed);
-        lock_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - locked).count();
+        after_vk_get = std::chrono::steady_clock::now();
+        lock_ms = std::chrono::duration<double, std::milli>(after_vk_get - locked).count();
     }
+    pending.clear();
     std::lock_guard<std::mutex> save_lk(g_save_mu);
     // written to a temporary file and renamed, so a process that ends in the middle of it leaves the old cache intact
     const std::string tmp = path + ".tmp";
@@ -247,9 +276,11 @@ bool save_cache(bool nonblocking) {
         std::filesystem::remove(path, ec);
         std::filesystem::rename(tmp, path, ec);
     }
-    const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-    NXLOG_I(kTag, "pipeline cache saved: %zu bytes in %.1f ms (held the cache lock %.1f ms, %llu pipeline creation(s) without the cache during the save)", n,
-            total_ms, lock_ms, static_cast<unsigned long long>(nocache));
+    const auto finished = std::chrono::steady_clock::now();
+    const double total_ms = std::chrono::duration<double, std::milli>(finished - started).count();
+    io_ms = std::chrono::duration<double, std::milli>(finished - after_vk_get).count();
+    NXLOG_I(kTag, "pipeline cache saved: %zu bytes in %.1f ms (held the cache lock %.1f ms, %llu pipeline creation(s) without the cache during the save), lock wait %.1f ms, io %.1f ms", n,
+            total_ms, lock_ms, static_cast<unsigned long long>(nocache), wait_ms, io_ms);
     return true;
 }
 
@@ -277,22 +308,33 @@ bool pipeline_cache_save_periodic() { return save_cache(true); }
 struct PipelineCacheTestLock::Impl {
     std::shared_mutex* mu;
     bool exclusive;
+    bool locked;
     Impl(PipelineCacheTestLock::Cache cache, bool ex)
-        : mu(cache == PipelineCacheTestLock::Cache::Library ? &g_gpl_cache_rw_mu : &g_cache_rw_mu), exclusive(ex) {
+        : mu(cache == PipelineCacheTestLock::Cache::Library ? &g_gpl_cache_rw_mu : &g_cache_rw_mu), exclusive(ex), locked(false) {
+        if (!exclusive && cache == PipelineCacheTestLock::Cache::Persisted &&
+            g_cache_save_pending.load(std::memory_order_acquire))
+            return;
         if (exclusive) mu->lock();
         else mu->lock_shared();
+        locked = true;
     }
     ~Impl() {
+        if (!locked) return;
         if (exclusive) mu->unlock();
         else mu->unlock_shared();
     }
 };
 PipelineCacheTestLock::PipelineCacheTestLock(Cache cache, bool exclusive) : impl_(std::make_unique<Impl>(cache, exclusive)) {}
 PipelineCacheTestLock::~PipelineCacheTestLock() = default;
-bool PipelineCacheTestLock::held() const { return impl_ != nullptr; }
+bool PipelineCacheTestLock::held() const { return impl_ && impl_->locked; }
 // The write at the end of a session: skipped when the cache is the big one of a preparation and little was added.
 void pipeline_cache_flush() {
     if (g_cache_force_save.load(std::memory_order_relaxed) || !g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache(false);
+}
+// Exit flush: same decision as pipeline_cache_flush(), but the exclusive cache lock wait is bounded so an active driver
+// compile that still holds the cache shared cannot keep the process alive during exit.
+void pipeline_cache_flush_bounded(int max_lock_wait_ms) {
+    if (g_cache_force_save.load(std::memory_order_relaxed) || !g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache(false, max_lock_wait_ms);
 }
 
 bool GraphicsKey::operator==(const GraphicsKey& o) const { return std::memcmp(this, &o, sizeof *this) == 0; }
@@ -1162,6 +1204,10 @@ struct CacheReadAccess {
             return;
         }
         if (requested == g_cache) {
+            if (g_cache_save_pending.load(std::memory_order_acquire)) {
+                g_nocache_creates.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             lk = std::shared_lock<std::shared_mutex>(g_cache_rw_mu, std::defer_lock);
             if (lk.try_lock()) {
                 cache = requested;

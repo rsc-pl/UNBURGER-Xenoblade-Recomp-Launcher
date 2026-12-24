@@ -35,6 +35,8 @@ void shutdown_backend();                         // waits for the GPU, destroys 
 bool backend_installed();
 // Writes the on-disk caches (the pipeline cache) now. For the paths that end the process without shutting the back end down (window closed).
 void backend_flush_caches();
+// Exit path: stops background pipeline work and flushes the cache without waiting indefinitely for a cache lock held by a compile.
+void backend_flush_caches_for_exit();
 // Shows the game's last frame again (with the overlay on top) when the game has not presented for 50 ms and no present is queued. For while
 // the game waits on the player in a library applet (the on-screen keyboard) and presents nothing. Any thread; does not wait.
 void present_last_frame_again();

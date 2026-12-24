@@ -942,12 +942,14 @@ pub fn probe_xb3_native_build(
     NativeBuildCapability::available(script.to_path_buf())
 }
 
-/// The explicit XB3 build command. `XC3_INSTALL` is the install root and `XC3_EXEFS` names the
-/// exact ExeFS tree the lift consumed. The script derives its runtime/upstream paths from its own
-/// location. No shell string is constructed.
+/// The explicit XB3 build command. `XC3_INSTALL` is the install root, `XC3_EXEFS` names the
+/// exact ExeFS tree the lift consumed, and `XC3_PYTHON` names the resolved launcher interpreter.
+/// The script derives its runtime/upstream paths from its own location. No shell string is
+/// constructed.
 pub fn xb3_native_build_command(
     script: &Path,
     install_root: &Path,
+    python: &Path,
     jobs: u32,
 ) -> Result<AdapterCommand, String> {
     let input = crate::setup::exefs_input::resolve_with(install_root, &MODULES)?;
@@ -961,6 +963,7 @@ pub fn xb3_native_build_command(
             input.path.to_string_lossy().into_owned(),
         ),
     ];
+    super::native_build::append_native_python_env(&mut env, "XC3_PYTHON", python);
     super::native_build::append_native_job_env(&mut env, jobs);
     if let Some(pair) = crate::setup::native_runtime::runtime_build_env() {
         env.push(pair);
@@ -2255,7 +2258,13 @@ mod tests {
             plan.missing
         );
 
-        let command = xb3_native_build_command(&script, root.path(), 4).unwrap();
+        let command = xb3_native_build_command(
+            &script,
+            root.path(),
+            Path::new("/managed/python/bin/python3"),
+            4,
+        )
+        .unwrap();
         let env: std::collections::BTreeMap<_, _> = command.env.iter().cloned().collect();
         assert_eq!(
             env.get("XC3_EXEFS").map(String::as_str),
@@ -2353,6 +2362,7 @@ mod tests {
         let command = xb3_native_build_command(
             Path::new("/repo/runtime-native/targets/xc3ns2/native/build_native_boot.sh"),
             Path::new("/g"),
+            Path::new("/managed/python/bin/python3"),
             4,
         );
         assert!(
@@ -2361,9 +2371,11 @@ mod tests {
         );
 
         let _ = native_fixture(root.path());
+        let python = root.path().join("python-payload/bin/python3");
         let command = xb3_native_build_command(
             Path::new("/repo/runtime-native/targets/xc3ns2/native/build_native_boot.sh"),
             root.path(),
+            &python,
             4,
         )
         .unwrap();
@@ -2373,35 +2385,49 @@ mod tests {
             vec!["/repo/runtime-native/targets/xc3ns2/native/build_native_boot.sh"]
         );
         assert_eq!(command.cwd, root.path());
+        let env: std::collections::BTreeMap<_, _> = command.env.iter().cloned().collect();
         assert_eq!(
-            command.env.first(),
-            Some(&(
-                "XC3_INSTALL".to_string(),
-                root.path().to_string_lossy().into_owned()
-            ))
+            env.get("XC3_INSTALL").map(String::as_str),
+            Some(root.path().to_string_lossy().as_ref())
         );
         assert_eq!(
-            command.env.get(1),
-            Some(&(
-                "XC3_EXEFS".to_string(),
+            env.get("XC3_EXEFS").map(String::as_str),
+            Some(
                 root.path()
                     .join("build/exefs-patched")
                     .to_string_lossy()
-                    .into_owned()
-            ))
+                    .as_ref()
+            )
         );
         assert_eq!(
-            command.env.get(2),
-            Some(&("NXRT_LIFT_JOBS".to_string(), "4".to_string()))
+            env.get("XC3_PYTHON").map(String::as_str),
+            Some(python.to_string_lossy().as_ref())
         );
-        assert_eq!(
-            command.env.get(3),
-            Some(&("NXRT_BUILD_JOBS".to_string(), "4".to_string()))
-        );
+        assert_eq!(env.get("NXRT_LIFT_JOBS").map(String::as_str), Some("4"));
+        assert_eq!(env.get("NXRT_BUILD_JOBS").map(String::as_str), Some("4"));
         match crate::setup::native_runtime::runtime_build_env() {
-            Some(pair) => assert_eq!(command.env.get(4), Some(&pair)),
-            None => assert_eq!(command.env.len(), 4),
+            Some(pair) => assert_eq!(env.get(&pair.0), Some(&pair.1)),
+            None => assert!(!env.contains_key("NXRT_GFX_BUILD")),
         }
+    }
+
+    #[test]
+    fn xb3_native_build_command_exports_the_resolved_python() {
+        let root = TempDir::new("xb3-command-python");
+        let (_, _, _) = native_fixture(root.path());
+        let python = root.path().join("python-payload/bin/python3");
+        let command = xb3_native_build_command(
+            Path::new("/repo/runtime-native/targets/xc3ns2/native/build_native_boot.sh"),
+            root.path(),
+            &python,
+            4,
+        )
+        .unwrap();
+        let env: std::collections::BTreeMap<_, _> = command.env.iter().cloned().collect();
+        assert_eq!(
+            env.get("XC3_PYTHON").map(String::as_str),
+            Some(python.to_string_lossy().as_ref())
+        );
     }
 
     #[test]

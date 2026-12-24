@@ -261,10 +261,19 @@ pub fn probe_native_build(
     NativeBuildCapability::available(script.to_path_buf())
 }
 
-/// The explicit build command. `XC2_INSTALL` is the install root and `XC2_EXEFS` names the exact
-/// ExeFS tree the lift consumed, so the script cannot fall back to a stale staging copy. The
-/// script derives its runtime/upstream paths from its own location. No shell string is
-/// constructed.
+/// Append the resolved launcher interpreter under the title-specific `*_PYTHON` key. The native
+/// build scripts read that variable instead of falling back to
+/// `<install>/work/python-venv/bin/python`. Empty paths are not exported.
+pub(crate) fn append_native_python_env(env: &mut Vec<(String, String)>, key: &str, python: &Path) {
+    if !python.as_os_str().is_empty() {
+        env.push((key.to_string(), python.to_string_lossy().into_owned()));
+    }
+}
+
+/// The explicit build command. `XC2_INSTALL` is the install root, `XC2_EXEFS` names the exact
+/// ExeFS tree the lift consumed, so the script cannot fall back to a stale staging copy, and
+/// `XC2_PYTHON` names the resolved launcher interpreter. The script derives its runtime/upstream
+/// paths from its own location. No shell string is constructed.
 pub(crate) fn append_native_job_env(env: &mut Vec<(String, String)>, jobs: u32) {
     if jobs > 0 {
         let count = jobs.max(1).to_string();
@@ -276,6 +285,7 @@ pub(crate) fn append_native_job_env(env: &mut Vec<(String, String)>, jobs: u32) 
 pub fn native_build_command(
     script: &Path,
     install_root: &Path,
+    python: &Path,
     jobs: u32,
 ) -> Result<AdapterCommand, String> {
     let input = super::exefs_input::resolve(install_root)?;
@@ -289,6 +299,7 @@ pub fn native_build_command(
             input.path.to_string_lossy().into_owned(),
         ),
     ];
+    append_native_python_env(&mut env, "XC2_PYTHON", python);
     append_native_job_env(&mut env, jobs);
     if let Some(pair) = crate::setup::native_runtime::runtime_build_env() {
         env.push(pair);
@@ -2088,7 +2099,13 @@ mod tests {
         let script = root.path().join("build_native_boot.sh");
         write(&script, b"#!/usr/bin/env bash\n");
 
-        let command = native_build_command(&script, root.path(), 4).unwrap();
+        let command = native_build_command(
+            &script,
+            root.path(),
+            Path::new("/managed/python/bin/python3"),
+            4,
+        )
+        .unwrap();
         let env: std::collections::BTreeMap<_, _> = command.env.iter().cloned().collect();
         assert_eq!(
             env.get("XC2_EXEFS").map(String::as_str),
@@ -2156,9 +2173,11 @@ mod tests {
     fn native_build_command_is_explicit_and_uses_the_install_root() {
         let root = TempDir::new("command");
         let (_, _, _) = fixture(root.path());
+        let python = root.path().join("python-payload/bin/python3");
         let command = native_build_command(
             Path::new("/repo/runtime-native/targets/xc2ns2/native/build_native_boot.sh"),
             root.path(),
+            &python,
             4,
         )
         .unwrap();
@@ -2168,37 +2187,59 @@ mod tests {
             vec!["/repo/runtime-native/targets/xc2ns2/native/build_native_boot.sh"]
         );
         assert_eq!(command.cwd, root.path());
+        let env: std::collections::BTreeMap<_, _> = command.env.iter().cloned().collect();
         assert_eq!(
-            command.env.first(),
-            Some(&(
-                "XC2_INSTALL".to_string(),
-                root.path().to_string_lossy().into_owned()
-            ))
+            env.get("XC2_INSTALL").map(String::as_str),
+            Some(root.path().to_string_lossy().as_ref())
         );
         assert_eq!(
-            command.env.get(1),
-            Some(&(
-                "XC2_EXEFS".to_string(),
+            env.get("XC2_EXEFS").map(String::as_str),
+            Some(
                 root.path()
                     .join("build/exefs-patched")
                     .to_string_lossy()
-                    .into_owned()
-            ))
+                    .as_ref()
+            )
         );
         assert_eq!(
-            command.env.get(2),
-            Some(&("NXRT_LIFT_JOBS".to_string(), "4".to_string()))
+            env.get("XC2_PYTHON").map(String::as_str),
+            Some(python.to_string_lossy().as_ref())
         );
-        assert_eq!(
-            command.env.get(3),
-            Some(&("NXRT_BUILD_JOBS".to_string(), "4".to_string()))
-        );
+        assert_eq!(env.get("NXRT_LIFT_JOBS").map(String::as_str), Some("4"));
+        assert_eq!(env.get("NXRT_BUILD_JOBS").map(String::as_str), Some("4"));
         // The script, the preparation helper and the identity resolver must all use the same
-        // effective build directory. The command pins it for the child after the job count.
+        // effective build directory. The command pins it for the child.
         match crate::setup::native_runtime::runtime_build_env() {
-            Some(pair) => assert_eq!(command.env.get(4), Some(&pair)),
-            None => assert_eq!(command.env.len(), 4),
+            Some(pair) => assert_eq!(env.get(&pair.0), Some(&pair.1)),
+            None => assert!(!env.contains_key("NXRT_GFX_BUILD")),
         }
+    }
+
+    #[test]
+    fn native_build_command_exports_the_resolved_python() {
+        let root = TempDir::new("command-python");
+        let (_, _, _) = fixture(root.path());
+        let python = root.path().join("python-payload/bin/python3");
+        let command = native_build_command(
+            Path::new("/repo/runtime-native/targets/xc2ns2/native/build_native_boot.sh"),
+            root.path(),
+            &python,
+            4,
+        )
+        .unwrap();
+        let env: std::collections::BTreeMap<_, _> = command.env.iter().cloned().collect();
+        assert_eq!(
+            env.get("XC2_PYTHON").map(String::as_str),
+            Some(python.to_string_lossy().as_ref())
+        );
+        let empty = native_build_command(
+            Path::new("/repo/runtime-native/targets/xc2ns2/native/build_native_boot.sh"),
+            root.path(),
+            Path::new(""),
+            4,
+        )
+        .unwrap();
+        assert!(!empty.env.iter().any(|(key, _)| key == "XC2_PYTHON"));
     }
 
     #[test]

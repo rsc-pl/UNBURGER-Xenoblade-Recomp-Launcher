@@ -368,8 +368,29 @@ fn name_table(entries: &[(u32, &'static str)]) -> TableSpec {
     }
 }
 
+fn catalog_tables_with_avatar_rows(keep: impl Fn(usize) -> bool) -> Vec<TableSpec> {
+    let mut tables = catalog_tables();
+    let avatar = tables
+        .iter_mut()
+        .find(|table| table.name == "MNU_AvatarCharList")
+        .expect("avatar table");
+    let mut index = 0;
+    avatar.rows.retain(|_| {
+        let keep_row = keep(index);
+        index += 1;
+        keep_row
+    });
+    tables
+}
+
 fn catalog_from_tables() -> CharacterCatalog {
     let bytes = build_bdat(&catalog_tables());
+    let bdat = BdatFile::parse(bytes).expect("synthetic common.bdat");
+    CharacterCatalog::from_common(&bdat).expect("catalog")
+}
+
+fn catalog_from_avatar_rows(keep: impl Fn(usize) -> bool) -> CharacterCatalog {
+    let bytes = build_bdat(&catalog_tables_with_avatar_rows(keep));
     let bdat = BdatFile::parse(bytes).expect("synthetic common.bdat");
     CharacterCatalog::from_common(&bdat).expect("catalog")
 }
@@ -453,8 +474,16 @@ fn the_avatar_requires_a_female_face_with_a_native_bust_range() {
     );
 }
 
-fn write_install(
+#[test]
+fn a_compatible_female_avatar_face_is_detected() {
+    assert!(catalog_from_tables().has_compatible_female_avatar_face());
+    assert!(!catalog_from_avatar_rows(|_| false).has_compatible_female_avatar_face());
+    assert!(!catalog_from_avatar_rows(|index| index < 7).has_compatible_female_avatar_face());
+}
+
+fn write_install_with_catalog(
     root: &Path,
+    tables: &[TableSpec],
     ini: &str,
     unburger_names: Option<&[(u32, &'static str)]>,
     game_names: &[(u32, &'static str)],
@@ -462,7 +491,7 @@ fn write_install(
 ) {
     let romfs = root.join("romfs");
     fs::create_dir_all(&romfs).expect("romfs");
-    let common = build_bdat(&catalog_tables());
+    let common = build_bdat(tables);
     let game_ms = build_bdat(&[name_table(game_names)]);
     let member = format!("bdat/{language_folder}/common_ms.bdat");
     let (index, data) = build_archive(&[
@@ -494,6 +523,61 @@ fn write_install(
         let _ = fs::remove_dir_all(root.join("mods").join(MOD_DIR_NAME));
     }
     fs::write(root.join("nxrt.ini"), ini).expect("nxrt.ini");
+}
+
+fn write_install(
+    root: &Path,
+    ini: &str,
+    unburger_names: Option<&[(u32, &'static str)]>,
+    game_names: &[(u32, &'static str)],
+    language_folder: &str,
+) {
+    write_install_with_catalog(
+        root,
+        &catalog_tables(),
+        ini,
+        unburger_names,
+        game_names,
+        language_folder,
+    );
+}
+
+#[test]
+fn the_surface_row_list_puts_a_compatible_avatar_row_first() {
+    let temp = TempDir::new("surface-rows");
+    let root = temp.path();
+    let game = [(16, "Japanese Sixteen")];
+
+    write_install(root, DISABLED_INI, None, &game, "jp");
+    let data = load_character_data(root, &root.join("nxrt.ini")).expect("data");
+    let rows: Vec<(PcId, &str)> = data.surface_rows().collect();
+    assert_eq!(rows.first().copied(), Some((PcId::AVATAR, AVATAR_LABEL)));
+    assert_eq!(rows[0].1, "Avatar");
+    let parties: Vec<(PcId, &str)> = data
+        .selectable()
+        .map(|(character, name)| (character.pc_id, name))
+        .collect();
+    assert_eq!(&rows[1..], parties.as_slice());
+
+    write_install_with_catalog(
+        root,
+        &catalog_tables_with_avatar_rows(|index| index < 7),
+        DISABLED_INI,
+        None,
+        &game,
+        "jp",
+    );
+    let data = load_character_data(root, &root.join("nxrt.ini")).expect("male-only data");
+    assert!(!data.catalog.has_compatible_female_avatar_face());
+    assert!(data.surface_rows().all(|(pc_id, _)| !pc_id.is_avatar()));
+    assert_eq!(
+        data.surface_rows()
+            .map(|(pc_id, _)| pc_id)
+            .collect::<Vec<_>>(),
+        data.selectable()
+            .map(|(character, _)| character.pc_id)
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

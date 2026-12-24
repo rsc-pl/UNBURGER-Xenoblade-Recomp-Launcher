@@ -43,7 +43,12 @@ A package record holds `title_id` (`u64`, `+0x00`), `root_dir` (`u32`, `+0x08`),
 `name_off` (`u32`), `name_len` (`u32`), `size` (`u64`, uncompressed), `extent_offset` (`u64`),
 `extent_size` (`u64`) and `codec` (`u8` at `+0x40`). Names are decoded with
 `String::from_utf8_lossy`; `safe_name` rejects an empty name, `.`, `..`, `/`, `\`, `:` and NUL.
-`0xFFFFFFFF` in `exefs_dir` or `romfs_dir` means the package has no such section. A directory's
+`0xFFFFFFFF` in `exefs_dir` or `romfs_dir` means the package has no recorded section. Effective
+section directories are resolved after the directory and child tables are parsed: a valid recorded
+ExeFS directory that contains `main` is used as recorded; otherwise the package root's direct
+`exefs` child or nested `program/<n>/exefs` child supplies ExeFS, falling back to a valid recorded
+directory. A valid recorded RomFS directory is used as recorded; otherwise the package root's
+direct `romfs` child or nested `program/<n>/romfs` child supplies RomFS. A directory's
 `first_child` and `child_count` index the child array: an index below `dir_count` names a
 directory, otherwise `index - dir_count` names a file. Names are joined with `/`; the directory
 walk is capped at depth 64.
@@ -57,10 +62,20 @@ mismatch between decoded and declared size fails the extraction.
 
 The extractor writes into a sibling staging directory and records a `.nup_done` marker containing
 the archive UUID, declared file size, whether an add-on package is present and the layout tag. A
-finished extraction with a matching marker reuses the existing tree. After the marker is written,
-the staged tree is published in place: the previous tree is moved aside first and restored if
-publication fails. The marker is an identity hint, not a cryptographic authentication and not a
-pre-write bound on decoded output.
+finished extraction with a matching marker reuses the existing tree. For a matched `Switch2Dlc`
+tree with a selected data title and an existing `dlc/<data-title-id>/romfs` folder, the extractor
+checks the root `romfs` view before returning: an absent `romfs` receives the same link or copy
+as a fresh extraction; a `romfs` that resolves to the data title or exposes the profile's archive
+is left untouched; a real directory whose recursive names and uncompressed sizes exactly match
+the base package's placeholder RomFS (including the empty case) is moved aside, replaced by the
+link or copy, and its placeholder directory removed; any other real directory or entry is
+preserved so validation reports the missing archive; a broken or differently directed symlink or
+junction is replaced without touching its target. A repaired reuse keeps the marker contents
+unchanged and does not re-extract the data title. If creating the link or copy fails, the error
+names the failed operation and any placeholder or previous link view is restored when possible.
+After the marker is written, the staged tree is published in place: the previous tree is moved
+aside first and restored if publication fails. The marker is an identity hint, not a cryptographic
+authentication and not a pre-write bound on decoded output.
 
 `read_file_prefix(file, node, want)` is a separate identification reader. It reads at most the
 requested prefix, decompresses codec-1 files or a stored zstd frame (`28 B5 2F FD` magic) with a
@@ -73,10 +88,19 @@ recorded title ids:
 
 1. `BaseDir` (Xenoblade 2): packages are written by `kind`: base to `base/`, update to
    `updates/<version>/` and add-on to `dlc/<title-id>/`.
-2. `Switch2Dlc` (Xenoblade 3): the highest-version package with an ExeFS becomes `exefs/`; the
-   largest RomFS-only package is the game RomFS and goes to `dlc/<title-id>/romfs` with a `romfs`
-   link to it (relative symlink on Unix, absolute junction on Windows, copy fallback); remaining
-   add-ons go to `dlc/<title-id>/romfs`.
+2. `Switch2Dlc` (Xenoblade 3): the selected program package supplies `exefs/`. With a profile the
+   ExeFS package is the recorded program title id when such an ExeFS package exists, otherwise the
+   highest-version ExeFS title that is not the profile base title and whose `main` Build ID matches
+   the profile, otherwise the highest-version ExeFS title. When the selected package's own RomFS
+   contains the profile archive (`bf3.ard`), that RomFS is the game data and is extracted at
+   `romfs/`. Otherwise the RomFS-only package whose RomFS contains the archive is the game data
+   title and is extracted once to `dlc/<title-id>/romfs`; `romfs` links to it (relative symlink on
+   Unix, absolute junction on Windows after publish, copy fallback) and the base or program
+   placeholder RomFS is not written to the root. If no RomFS-only package contains the archive,
+   the largest RomFS-only package is selected when one exists so validation reports the missing
+   archive. Remaining add-ons go to `dlc/<title-id>/romfs`. Without a profile (a direct layout
+   call), a base package without RomFS uses the largest RomFS-only package, and a base package
+   with RomFS keeps its root RomFS unless a larger RomFS-only package exists.
 3. `Switch2ProgramZero` (Xenoblade 1 Definitive Edition): the package whose title id matches the
    profile's program title id supplies `exefs/`; the package whose title id matches the recorded
    program-zero title id supplies `romfs/`; remaining add-ons go to `dlc/<title-id>/romfs`. The
@@ -90,13 +114,18 @@ recorded title ids:
 The extractor has no `--title`, `--only` or `--dlc` options; layout and title selection come from
 the profile and the package records. A package without a usable base, program title or RomFS is
 refused rather than guessed. The program title ids are profile facts recorded in the launcher;
-add-on titles are selected from the package table by kind, size or version rules above.
+add-on titles are selected from the package table by kind, archive content, size or version rules
+above.
 
 ## Rust integration contract
 
 - `identify_nup(path)` reads the title table and, for the base title, the bounded/decompressed
   `exefs/main` NSO0 header. It returns title ids, versions, the `main` Build ID and the detected
-  profile. The GUI calls it before extraction, so a wrong-game package is not unpacked.
+  profile. For a detected `Switch2Dlc` profile it applies the same program-package and archive
+  data-title selection as extraction, so `data_title()` reports the game RomFS title and
+  `normal_dlc_ids()` excludes it. A profile's recorded program-zero RomFS title overrides the data
+  title for Xenoblade 1 Definitive Edition. The GUI calls it before extraction, so a wrong-game
+  package is not unpacked.
 - `extract_nup_with_layout(path, out, layout, cancelled, progress)` is the explicit layout entry
   point: `BaseDir` for Xenoblade 2, `Switch2Dlc` for Xenoblade 3, `Switch2ProgramZero` for
   Xenoblade 1 Definitive Edition and `Switch2Program` for Xenoblade X Definitive Edition.
@@ -120,9 +149,12 @@ add-on titles are selected from the package table by kind, size or version rules
 - Synthetic coverage is in `launcher/crates/launcher-core/tests/nup_xc3.rs`, `nup_xc1.rs` and
   `nup_xcx.rs`. They generate a format-1 NUP in a temporary directory; the tests assert
   title-table identity, the NSO0 Build IDs, the Switch 2 symlink/copy shape, the archive proofs and
-  rejection of incomplete packages. The XB1 tests assert the program-title ExeFS, the program
-  index 0 RomFS at the root, the separate add-on directory and rejection of a package without the
-  program or its RomFS. The XBX tests carry both the Switch 1 base and Switch 2 program ExeFS,
-  assert that only the program's coherent module set is extracted, that the update RomFS wins, and
-  that a package without the program title is refused. No real `.nup` is opened by the public
-  suite.
+  rejection of incomplete packages. The XB3 tests cover the program title with a placeholder
+  RomFS and archive-bearing data add-on, program-title preference over a competing ExeFS title,
+  the archive rule over a larger add-on, nested `program/<n>` package directories, missing-archive
+  refusal, and reuse repair of a placeholder root RomFS, manual links and an unrecognised root
+  directory. The XB1 tests assert the program-title ExeFS, the program index 0 RomFS at the root,
+  the separate add-on directory and rejection of a package without the program or its RomFS. The
+  XBX tests carry both the Switch 1 base and Switch 2 program ExeFS, assert that only the
+  program's coherent module set is extracted, that the update RomFS wins, and that a package
+  without the program title is refused. No real `.nup` is opened by the public suite.

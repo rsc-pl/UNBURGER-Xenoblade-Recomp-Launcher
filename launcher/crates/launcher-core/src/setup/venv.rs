@@ -17,7 +17,9 @@
 //! * it validates `import capstone, lz4.block, zstandard, nxrecomp, PIL, numpy` before the doctor
 //!   proceeds.
 //!
-//! The venv is the interpreter exported as `XC2_PYTHON` to every package-mode engine invocation.
+//! The resolved interpreter (the managed venv or a verified payload interpreter used in place) is
+//! exported as `XC2_PYTHON` to package-mode engine invocations and as the title-specific
+//! `XC1_PYTHON`, `XC2_PYTHON`, `XC3_PYTHON` or `XCX_PYTHON` variable to each native build script.
 //! The stacked `python-resolve.patch` makes the upstream script prefer it and never execute the
 //! bundled PE on Linux. Checkout mode keeps the host interpreter (it has no bundled PE).
 //!

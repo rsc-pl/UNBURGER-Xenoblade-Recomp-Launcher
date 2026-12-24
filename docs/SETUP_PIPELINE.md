@@ -386,11 +386,14 @@ A verified managed payload or existing working venv satisfies the doctor without
 interpreter. A rejected or absent payload leaves an existing venv untouched for reuse and falls
 back to the pinned binary-wheel host venv when a compatible host interpreter is available.
 
-The resolved interpreter is exported as `XC2_PYTHON` to every package-mode child and stored as
-the pipeline's `python`. Failure reasons are distinct: `PythonMissing` (no host interpreter and
-no managed payload), `PythonUnsupported` (an incompatible or unusable explicit/host interpreter),
-`PythonPayloadMissing` (a payload directory without its manifest), `PythonPayloadInvalid` (manifest
-identity, file integrity, architecture, ABI, GLIBC or licence validation), `VenvCreateFailed`,
+The resolved interpreter is exported as `XC2_PYTHON` to package-mode engine and upstream children
+and stored as the pipeline's `python`. Each native title build script also receives it under its
+title-specific variable: `XC1_PYTHON` for Xenoblade 1 Definitive Edition, `XC2_PYTHON` for
+Xenoblade 2, `XC3_PYTHON` for Xenoblade 3 and `XCX_PYTHON` for Xenoblade X Definitive Edition.
+Failure reasons are distinct: `PythonMissing` (no host interpreter and no managed payload),
+`PythonUnsupported` (an incompatible or unusable explicit/host interpreter), `PythonPayloadMissing`
+(a payload directory without its manifest), `PythonPayloadInvalid` (manifest identity, file
+integrity, architecture, ABI, GLIBC or licence validation), `VenvCreateFailed`,
 `VenvDependencyFailed` (pip binary-wheel installation) and `VenvImportFailed` (the selected
 environment cannot import the required modules). Checkout mode keeps the host interpreter and
 fetches `nxrecomp` during `sources`.

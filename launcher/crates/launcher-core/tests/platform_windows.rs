@@ -40,6 +40,7 @@ use launcher_core::platform::updates::{
     decide_update_swap, select_release_asset, ReleaseInfo, UpdateGiven,
 };
 use launcher_core::sched::{CacheGroup, CoreInfo, CpuSet, SchedPolicy, SchedState, Topology};
+use launcher_core::version::LAUNCHER_PRODUCT_VERSION;
 use serde_json::Value;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -652,7 +653,7 @@ fn check_manifests() -> usize {
     // Package manifest.
     let package_bytes = fs::read(data_file("windows-package-manifest.example.json")).unwrap();
     let package = WindowsPackageManifest::parse(&package_bytes).unwrap();
-    assert_eq!(package.version, "0.4.0.4");
+    assert_eq!(package.version, LAUNCHER_PRODUCT_VERSION);
     assert_eq!(package.platform, "windows-x86_64");
     assert_eq!(package.shader_harness.source_digest, harness.source_digest);
 

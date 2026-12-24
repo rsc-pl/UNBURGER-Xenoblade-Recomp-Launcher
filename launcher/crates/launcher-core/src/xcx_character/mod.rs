@@ -27,15 +27,18 @@
 //! age is not an eligibility input.
 //!
 //! The Avatar is special: it is [`PcId::AVATAR`] and is labelled with the interface string
-//! [`AVATAR_LABEL`], never a character name. Its compatibility comes from the current
-//! `MNU_AvatarCharList` face. A male face or a face without a native bust-scale range is
-//! unsupported and must be hidden. The launcher cannot read the current save's avatar face, so
-//! [`avatar_compatibility`] reports [`AvatarCompatibility::Deferred`] until a trusted source, such
-//! as the runtime, supplies the face's resource id. There is no manual gender selector.
+//! [`AVATAR_LABEL`], never a character name. Its compatibility is the per-face decision of
+//! `MNU_AvatarCharList`: a female face with a native bust-scale range is compatible, while a male
+//! face or a face without a native bust-scale range is unsupported. [`avatar_compatibility`]
+//! evaluates one supplied face resource id; [`AvatarCompatibility::Deferred`] means no face row
+//! matches the supplied id, including when none is supplied. There is no manual gender selector.
 //!
-//! Runtime application of a change is a separate fact. This module establishes the data-derived
-//! candidate set; a surface must still require the runtime's confirmation that the character
-//! accepts a native change before it offers a control.
+//! The launcher and the runtime use the data differently. The launcher cannot read the current
+//! save's Avatar face, so it shows the Avatar row whenever the effective data contains any
+//! compatible female Avatar face ([`CharacterCatalog::has_compatible_female_avatar_face`] and
+//! [`CharacterData::surface_rows`]). The runtime applies the stored value only to the player's
+//! compatible female Avatar model, leaves a male or unsupported Avatar unchanged, and exposes the
+//! F1 Avatar row after observing the model.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -350,6 +353,15 @@ impl CharacterCatalog {
             .iter()
             .find(|face| face.face_index == face_index)
     }
+
+    /// True when at least one `MNU_AvatarCharList` row is a female face with a native bust-scale
+    /// range. A surface without the current save face uses this to decide whether it can offer
+    /// the Avatar row.
+    pub fn has_compatible_female_avatar_face(&self) -> bool {
+        self.avatar_faces
+            .iter()
+            .any(|face| face.sex_type == FEMALE_AVATAR_SEX_TYPE && face.has_native_bust_range())
+    }
 }
 
 fn evaluate(pc: &PcRow, npc: Option<&NpcRow>) -> Eligibility {
@@ -377,8 +389,8 @@ fn evaluate(pc: &PcRow, npc: Option<&NpcRow>) -> Eligibility {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AvatarCompatibility {
-    /// The launcher has no trusted source for the current avatar face. Show no Avatar row until
-    /// the runtime reports the face.
+    /// No face row matches the supplied face resource id, including when no id was supplied, so
+    /// there is no face to evaluate.
     Deferred,
     /// A female face with a native bust-scale range.
     Eligible,
@@ -386,9 +398,9 @@ pub enum AvatarCompatibility {
     Unsupported,
 }
 
-/// The Avatar rule for one current face. `resource_id` is the face resource the character record
-/// carries (`MNU_AvatarCharList.ResourceID`, 58 to 71 for the player faces). Passing `None` keeps
-/// the decision deferred instead of guessing.
+/// The Avatar rule for one face. `resource_id` is the face resource the character record carries
+/// (`MNU_AvatarCharList.ResourceID`, 58 to 71 for the player faces). A `None` or an unknown id
+/// resolves to no face row and returns [`AvatarCompatibility::Deferred`].
 pub fn avatar_compatibility(
     catalog: &CharacterCatalog,
     resource_id: Option<u16>,
@@ -479,12 +491,27 @@ pub struct CharacterData {
 }
 
 impl CharacterData {
-    /// The characters a surface may show: data-eligible and named in the effective text. A missing
-    /// name hides the row, so nothing is shown on a guess.
+    /// The named data-eligible party characters. A missing name hides the row, so nothing is
+    /// shown on a guess.
     pub fn selectable(&self) -> impl Iterator<Item = (&Character, &str)> {
         self.catalog
             .eligible()
             .filter_map(|character| self.names.name_of(character).map(|name| (character, name)))
+    }
+
+    /// The rows a surface may show without a save face: the player's Avatar first when the
+    /// catalog has a compatible female Avatar face, followed by the named data-eligible party
+    /// rows from [`Self::selectable`]. The Avatar is labelled [`AVATAR_LABEL`] because the game
+    /// data has no name for it.
+    pub fn surface_rows(&self) -> impl Iterator<Item = (PcId, &str)> {
+        let avatar = self
+            .catalog
+            .has_compatible_female_avatar_face()
+            .then_some((PcId::AVATAR, AVATAR_LABEL));
+        avatar.into_iter().chain(
+            self.selectable()
+                .map(|(character, name)| (character.pc_id, name)),
+        )
     }
 }
 
