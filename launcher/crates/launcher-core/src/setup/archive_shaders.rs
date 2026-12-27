@@ -1456,16 +1456,34 @@ pub fn invalidate_translated_cache(
     install_root: &Path,
     layout: &ArchiveShaderLayout,
 ) -> Result<TranslationReset, String> {
+    let cancel = crate::setup::CancelToken::new();
+    invalidate_translated_cache_with_cancel(install_root, layout, &cancel, &mut |_| {})
+}
+
+/// [`invalidate_translated_cache`] with cooperative cancellation and per-file progress callbacks.
+/// Returns `Ok(reset)` when finished or `Err("cancelled")` when stopped mid-deletion.
+pub fn invalidate_translated_cache_with_cancel(
+    install_root: &Path,
+    layout: &ArchiveShaderLayout,
+    cancel: &crate::setup::CancelToken,
+    on_progress: &mut dyn FnMut(usize),
+) -> Result<TranslationReset, String> {
     let mut reset = TranslationReset::default();
     if layout.cache.is_dir() {
         for entry in fs::read_dir(&layout.cache)
             .map_err(|error| format!("cannot read {}: {error}", layout.cache.display()))?
         {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
             let entry = entry.map_err(|error| format!("cannot read a cache entry: {error}"))?;
             let path = entry.path();
             if path.extension().is_some_and(|extension| extension == "spv") {
                 match fs::remove_file(&path) {
-                    Ok(()) => reset.spv += 1,
+                    Ok(()) => {
+                        reset.spv += 1;
+                        on_progress(reset.spv);
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
                         return Err(format!("could not remove {}: {error}", path.display()))
@@ -1527,13 +1545,28 @@ pub fn reset_translated_cache_for_target(
     install_root: &Path,
     target: crate::runtime::BuildTarget,
 ) -> Result<TranslationReset, String> {
+    let cancel = crate::setup::CancelToken::new();
+    reset_translated_cache_for_target_with_cancel(game, install_root, target, &cancel, &mut |_| {})
+}
+
+/// [`reset_translated_cache_for_target`] with cooperative cancellation and per-file progress.
+pub fn reset_translated_cache_for_target_with_cancel(
+    game: crate::game::GameKind,
+    install_root: &Path,
+    target: crate::runtime::BuildTarget,
+    cancel: &crate::setup::CancelToken,
+    on_progress: &mut dyn FnMut(usize),
+) -> Result<TranslationReset, String> {
     let layout = ArchiveShaderLayout::for_target(game, install_root, target)?;
-    let reset = invalidate_translated_cache(install_root, &layout)?;
+    let reset = invalidate_translated_cache_with_cancel(install_root, &layout, cancel, on_progress)?;
     for path in [
         layout.work.clone(),
         layout.missing.clone(),
         layout.prefilled.clone(),
     ] {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
         match fs::remove_dir_all(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

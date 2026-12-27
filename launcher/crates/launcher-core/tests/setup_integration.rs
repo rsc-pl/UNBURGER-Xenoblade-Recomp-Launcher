@@ -213,6 +213,7 @@ fn config(root: &Path, translation: bool, resume: bool) -> SetupSessionConfig {
             host_is_linux: true,
             search_path: false,
         },
+        reset_shader_cache: false,
     }
 }
 

@@ -4129,35 +4129,24 @@ fn start_setup_with(app: &mut App, reset_shader_cache: bool) {
     } else {
         None
     };
-    if reset_shader_cache {
-        if let Err(detail) =
-            launcher_core::setup::archive_shaders::reset_translated_cache_for_target(
-                app.selected_game,
-                &app.install_root,
-                app.selected_backend.build_target(),
-            )
-        {
-            app.status = Some(StatusMessage::error(format!(
-                "Could not rebuild the shader cache: {detail}"
-            )));
-            return;
-        }
-    }
     app.setup_context = Some((app.selected_game, app.install_root.clone()));
     let session = SetupSession::start(
         SetupSessionConfig {
             request,
             options,
             native,
+            reset_shader_cache,
         },
         hook,
     );
     app.setup_snapshot = Some(session.snapshot());
     app.setup_session = Some(session);
     app.setup_finished_notified = false;
-    app.status = Some(StatusMessage::info(
-        "Setup started. Pause stops the running step; Start resumes from the completed artifacts.",
-    ));
+    app.status = Some(StatusMessage::info(if reset_shader_cache {
+        "Clearing the shader cache in the background and starting Setup..."
+    } else {
+        "Setup started. Pause stops the running step; Start resumes from the completed artifacts."
+    }));
 }
 
 fn stop_setup(app: &mut App, pause: bool) {

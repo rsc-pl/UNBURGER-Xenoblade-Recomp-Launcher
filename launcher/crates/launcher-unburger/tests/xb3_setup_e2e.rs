@@ -119,6 +119,7 @@ impl OwnedSetup {
                     request,
                     options,
                     native: launcher_core::setup::NativeLinuxSetup::detected(),
+                    reset_shader_cache: false,
                 },
                 hook,
             )),

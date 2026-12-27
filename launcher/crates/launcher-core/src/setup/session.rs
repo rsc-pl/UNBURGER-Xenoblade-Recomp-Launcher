@@ -30,6 +30,10 @@ pub struct SetupSessionConfig {
     pub request: SetupRequest,
     pub options: SetupRunOptions,
     pub native: NativeLinuxSetup,
+    /// Clear the translated shader cache on the worker thread before starting the orchestrator so
+    /// slow filesystems (such as exFAT) cannot block the UI thread while removing thousands of
+    /// `.spv` files.
+    pub reset_shader_cache: bool,
 }
 
 /// One immutable view of the session. Cloned by the GUI on every poll; never contains a process
@@ -224,6 +228,52 @@ fn run_session(
     translation: Option<Arc<dyn TranslationHook>>,
     runner: Arc<dyn CommandRunner + Send + Sync>,
 ) {
+    if config.reset_shader_cache {
+        {
+            let mut snapshot = inner.lock();
+            if let Some(step) = snapshot.steps.iter_mut().find(|step| step.id == "shaders") {
+                step.state = StepRunState::Running;
+                step.detail = "clearing translated shader cache".into();
+            }
+            snapshot
+                .log_tail
+                .push("Clearing translated shader cache before starting Setup...".into());
+        }
+        let inner_for_progress = Arc::clone(&inner);
+        let reset_result = super::archive_shaders::reset_translated_cache_for_target_with_cancel(
+            config.options.game,
+            &config.request.install_root,
+            config.options.build_target,
+            &inner.cancel,
+            &mut |removed| {
+                if removed == 1 || removed % 50 == 0 {
+                    let mut snapshot = inner_for_progress.lock();
+                    if let Some(step) = snapshot.steps.iter_mut().find(|step| step.id == "shaders") {
+                        step.detail = format!("clearing translated shader cache ({removed} removed)");
+                    }
+                }
+            },
+        );
+        if let Err(detail) = reset_result {
+            let mut snapshot = inner.lock();
+            snapshot.running = false;
+            if inner.cancel.is_cancelled() || detail == "cancelled" {
+                snapshot.state = SetupRunState::Cancelled;
+                snapshot.error = Some("setup cancelled while clearing the shader cache".into());
+            } else {
+                snapshot.state = SetupRunState::Failed;
+                snapshot.error = Some(format!("Could not rebuild the shader cache: {detail}"));
+            }
+            return;
+        }
+        if inner.cancel.is_cancelled() {
+            let mut snapshot = inner.lock();
+            snapshot.running = false;
+            snapshot.state = SetupRunState::Cancelled;
+            snapshot.error = Some("setup cancelled after clearing the shader cache".into());
+            return;
+        }
+    }
     let observer = SessionObserver {
         inner: Arc::clone(&inner),
     };
@@ -404,6 +454,7 @@ mod tests {
                 host_is_linux: true,
                 search_path: false,
             },
+            reset_shader_cache: false,
         }
     }
 
