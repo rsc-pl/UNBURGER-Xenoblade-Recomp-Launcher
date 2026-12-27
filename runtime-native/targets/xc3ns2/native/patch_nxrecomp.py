@@ -401,7 +401,7 @@ def _write_marker(package: Path) -> None:
     marker = package / MARKER
     if marker.is_file() and marker.read_text(encoding="utf-8") == text:
         return
-    marker.write_text(text, encoding="utf-8")
+    marker.write_text(text, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
