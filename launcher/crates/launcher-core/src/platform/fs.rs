@@ -311,19 +311,13 @@ pub fn ensure_directory_link(
         }
         fs::create_dir_all(install_root)
             .map_err(|error| format!("could not create {}: {error}", install_root.display()))?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(source, &link).map_err(|error| {
+        link_dir_or_copy(source, &link).map_err(|error| {
             format!(
                 "could not link {} -> {}: {error}",
                 link.display(),
                 source.display()
             )
         })?;
-        #[cfg(not(unix))]
-        {
-            let _ = (source, label);
-            return Err("this host has no directory-link primitive".into());
-        }
         Ok(true)
     }
     #[cfg(windows)]
@@ -377,7 +371,7 @@ pub fn ensure_directory_link(
         }
         fs::create_dir_all(install_root)
             .map_err(|error| format!("could not create {}: {error}", install_root.display()))?;
-        host.link_dir(source, &link).map_err(|error| {
+        link_dir_or_copy(source, &link).map_err(|error| {
             format!(
                 "could not link {} -> {}: {error}",
                 link.display(),
@@ -386,6 +380,128 @@ pub fn ensure_directory_link(
         })?;
         Ok(true)
     }
+}
+
+/// Link `link` to `source` when the filesystem supports directory links, or fall back to a
+/// staged directory copy on filesystems without reparse/symlink support (such as exFAT/FAT32).
+pub fn link_dir_or_copy(source: &Path, link: &Path) -> Result<DirLinkOutcome, HostFsError> {
+    link_dir_with_fallback(&SystemHostFs, source, link)
+}
+
+fn link_dir_with_fallback(
+    host: &dyn HostFs,
+    source: &Path,
+    link: &Path,
+) -> Result<DirLinkOutcome, HostFsError> {
+    match host.link_dir(source, link) {
+        Ok(outcome) => Ok(outcome),
+        Err(HostFsError::Unsupported(_)) => {
+            copy_dir_via_staging(source, link)?;
+            Ok(DirLinkOutcome::CopyFallback)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const RETRY_DELAYS_MS: [u64; 5] = [20, 50, 100, 200, 400];
+        let mut attempt = 0;
+        loop {
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt < RETRY_DELAYS_MS.len()
+                        && matches!(error.raw_os_error(), Some(5) | Some(32)) =>
+                {
+                    std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+fn copy_dir_via_staging(source: &Path, dest: &Path) -> Result<(), HostFsError> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !source.is_dir() {
+        return Err(HostFsError::Io(format!(
+            "cannot copy missing directory {}",
+            source.display()
+        )));
+    }
+    let parent = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|error| {
+        HostFsError::Io(format!("could not create {}: {error}", parent.display()))
+    })?;
+    let staging = loop {
+        let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".link-copy-tmp-{}-{counter}",
+            std::process::id()
+        ));
+        if !candidate.exists() {
+            break candidate;
+        }
+    };
+    let result = (|| -> Result<(), HostFsError> {
+        copy_dir_recursive(source, &staging)?;
+        rename_with_retry(&staging, dest).map_err(|error| {
+            HostFsError::Io(format!(
+                "could not move staged copy {} to {}: {error}",
+                staging.display(),
+                dest.display()
+            ))
+        })?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn copy_dir_recursive(source: &Path, dest: &Path) -> Result<(), HostFsError> {
+    fs::create_dir_all(dest).map_err(|error| {
+        HostFsError::Io(format!("could not create {}: {error}", dest.display()))
+    })?;
+    let entries = fs::read_dir(source).map_err(|error| {
+        HostFsError::Io(format!("could not read {}: {error}", source.display()))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            HostFsError::Io(format!(
+                "could not read entry in {}: {error}",
+                source.display()
+            ))
+        })?;
+        let src_path = entry.path();
+        let dst_path = dest.join(entry.file_name());
+        let meta = fs::metadata(&src_path).map_err(|error| {
+            HostFsError::Io(format!("could not inspect {}: {error}", src_path.display()))
+        })?;
+        if meta.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path).map_err(|error| {
+                HostFsError::Io(format!(
+                    "could not copy {} to {}: {error}",
+                    src_path.display(),
+                    dst_path.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Create a directory link that stores a relative target on Unix.
@@ -422,8 +538,14 @@ pub fn link_relative_dir(relative: &Path, link: &Path) -> Result<DirLinkOutcome,
         } else {
             base.join(relative)
         };
-        windows_impl::link_dir(&resolved, link)?;
-        Ok(DirLinkOutcome::Junction)
+        match windows_impl::link_dir(&resolved, link) {
+            Ok(outcome) => Ok(outcome),
+            Err(HostFsError::Unsupported(_)) => {
+                copy_dir_via_staging(&resolved, link)?;
+                Ok(DirLinkOutcome::CopyFallback)
+            }
+            Err(error) => Err(error),
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -617,11 +739,18 @@ impl HostFs for SystemHostFs {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(target, link).map_err(|error| {
-                HostFsError::Io(format!(
+                let message = format!(
                     "could not link {} -> {}: {error}",
                     link.display(),
                     target.display()
-                ))
+                );
+                if error.kind() == std::io::ErrorKind::Unsupported
+                    || matches!(error.raw_os_error(), Some(1 | 38 | 95))
+                {
+                    HostFsError::Unsupported(message)
+                } else {
+                    HostFsError::Io(message)
+                }
             })?;
             Ok(DirLinkOutcome::Symlink)
         }
@@ -1774,6 +1903,9 @@ mod windows_impl {
                     format_windows_error(code)
                 ));
             }
+            if code == ERROR_INVALID_FUNCTION || code == ERROR_NOT_SUPPORTED {
+                return Err(HostFsError::Unsupported(message));
+            }
             return Err(HostFsError::Io(message));
         }
         let mut returned = 0_u32;
@@ -1810,6 +1942,9 @@ mod windows_impl {
                     "; cleanup RemoveDirectoryW failed: {}",
                     format_windows_error(code)
                 ));
+            }
+            if code == ERROR_INVALID_FUNCTION || code == ERROR_NOT_SUPPORTED {
+                return Err(HostFsError::Unsupported(message));
             }
             return Err(HostFsError::Io(message));
         }
@@ -2466,6 +2601,110 @@ mod tests {
         assert!(error.contains("not a usable TEST exefs link"), "{error}");
         assert!(install.join("exefs").is_symlink());
         assert_eq!(fs::read(old.join("foreign")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn link_dir_with_fallback_copies_tree_on_unsupported_and_preserves_other_errors() {
+        struct UnsupportedLinkFs;
+        impl HostFs for UnsupportedLinkFs {
+            fn free_bytes(&self, _path: &Path) -> Result<Option<u64>, HostFsError> {
+                Ok(None)
+            }
+            fn available_memory(&self) -> Result<Option<u64>, HostFsError> {
+                Ok(None)
+            }
+            fn advisory_lock(&self, _path: &Path, _timeout: Duration) -> Result<Box<dyn HostLock>, HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn atomic_write(&self, _path: &Path, _bytes: &[u8]) -> Result<(), HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn atomic_replace(&self, _staged: &Path, _target: &Path) -> Result<(), HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn link_dir(&self, _target: &Path, _link: &Path) -> Result<DirLinkOutcome, HostFsError> {
+                Err(HostFsError::Unsupported("reparse points not supported on exFAT".into()))
+            }
+            fn remove_link(&self, _link: &Path) -> Result<(), HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn is_reparse(&self, _path: &Path) -> bool {
+                false
+            }
+            fn same_path(&self, left: &Path, right: &Path) -> bool {
+                left == right
+            }
+            fn image_identity(&self, _path: &Path) -> Result<ImageIdentity, HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn pe_identity(&self, _path: &Path) -> Result<PeIdentity, HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn find_executable(&self, _name: &str) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        let root = temp_dir("link-fallback");
+        let source = root.join("source");
+        let nested = source.join("sub");
+        let install = root.join("install");
+        let link = install.join("exefs");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(source.join("main"), b"nso0-main").unwrap();
+        fs::write(nested.join("extra.bin"), b"payload").unwrap();
+
+        let outcome = link_dir_with_fallback(&UnsupportedLinkFs, &source, &link).unwrap();
+        assert_eq!(outcome, DirLinkOutcome::CopyFallback);
+        assert_eq!(fs::read(link.join("main")).unwrap(), b"nso0-main");
+        assert_eq!(fs::read(link.join("sub/extra.bin")).unwrap(), b"payload");
+
+        let valid = |path: &Path| path.join("main").is_file();
+        assert!(!ensure_directory_link(&install, "exefs", &source, valid, "XBX").unwrap());
+
+        struct IoErrorFs;
+        impl HostFs for IoErrorFs {
+            fn free_bytes(&self, _path: &Path) -> Result<Option<u64>, HostFsError> {
+                Ok(None)
+            }
+            fn available_memory(&self) -> Result<Option<u64>, HostFsError> {
+                Ok(None)
+            }
+            fn advisory_lock(&self, _path: &Path, _timeout: Duration) -> Result<Box<dyn HostLock>, HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn atomic_write(&self, _path: &Path, _bytes: &[u8]) -> Result<(), HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn atomic_replace(&self, _staged: &Path, _target: &Path) -> Result<(), HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn link_dir(&self, _target: &Path, _link: &Path) -> Result<DirLinkOutcome, HostFsError> {
+                Err(HostFsError::Io("existing non-empty directory".into()))
+            }
+            fn remove_link(&self, _link: &Path) -> Result<(), HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn is_reparse(&self, _path: &Path) -> bool {
+                false
+            }
+            fn same_path(&self, left: &Path, right: &Path) -> bool {
+                left == right
+            }
+            fn image_identity(&self, _path: &Path) -> Result<ImageIdentity, HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn pe_identity(&self, _path: &Path) -> Result<PeIdentity, HostFsError> {
+                Err(HostFsError::Unsupported("not used".into()))
+            }
+            fn find_executable(&self, _name: &str) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        let err = link_dir_with_fallback(&IoErrorFs, &source, &root.join("other")).unwrap_err();
+        assert!(matches!(err, HostFsError::Io(_)));
         let _ = fs::remove_dir_all(root);
     }
 }

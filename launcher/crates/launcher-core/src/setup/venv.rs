@@ -402,17 +402,23 @@ fn replace_symlink(link: &Path, source: &Path) -> Result<(), VenvError> {
     Ok(())
 }
 
-/// Windows uses a directory junction so the managed link works without symlink privilege.
+/// Windows uses a directory junction so the managed link works without symlink privilege,
+/// falling back to a staged copy when the filesystem does not support junctions (e.g. exFAT).
 #[cfg(windows)]
 fn replace_symlink(link: &Path, source: &Path) -> Result<(), VenvError> {
-    crate::platform::fs::HostFs::link_dir(&crate::platform::fs::SystemHostFs, source, link)
-        .map_err(|error| {
-            VenvError::Io(format!(
-                "could not link {} -> {}: {error}",
-                link.display(),
-                source.display()
-            ))
-        })?;
+    if let Ok(crate::platform::fs::PathEntryKind::Directory) =
+        crate::platform::fs::inspect_path_entry(link)
+    {
+        fs::remove_dir_all(link)
+            .map_err(|error| VenvError::Io(format!("could not replace {}: {error}", link.display())))?;
+    }
+    crate::platform::fs::link_dir_or_copy(source, link).map_err(|error| {
+        VenvError::Io(format!(
+            "could not link {} -> {}: {error}",
+            link.display(),
+            source.display()
+        ))
+    })?;
     Ok(())
 }
 
