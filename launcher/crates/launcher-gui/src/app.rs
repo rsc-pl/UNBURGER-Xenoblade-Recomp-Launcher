@@ -3990,12 +3990,51 @@ fn start_maintenance(app: &mut App, scope: MaintenanceScope) {
     }
     app.maintenance_force = scope.force_step().into_iter().collect();
     // "Rebuild Shader Cache" is the explicit destructive action: discard the translations and the
-    // preparation so the run rebuilds from the archive. The reset happens inside
-    // `start_setup_with` after every precondition check, so a refused run (the installation is
-    // owned by another action, or the input is missing) leaves the cache untouched. The relink and
-    // resume scopes stay non-destructive.
-    start_setup_with(app, scope == MaintenanceScope::ShaderCache);
+    // preparation so the run rebuilds from the archive. When the translated `.spv` cache is
+    // already complete and only `pipeline_cache.bin` is missing (for example after a crash that
+    // left `pipeline_cache.bin.tmp` behind), keep the translated shaders and only force the
+    // `shaders` step to re-prepare the pipeline cache. The reset happens inside `start_setup_with`
+    // after every precondition check, so a refused run (the installation is owned by another
+    // action, or the input is missing) leaves the cache untouched. The relink and resume scopes
+    // stay non-destructive.
+    let reset_shader_cache = scope == MaintenanceScope::ShaderCache
+        && !only_pipeline_cache_missing(
+            app.selected_game,
+            &app.install_root,
+            app.selected_backend,
+        );
+    start_setup_with(app, reset_shader_cache);
     app.maintenance_force.clear();
+}
+
+fn only_pipeline_cache_missing(
+    game: GameKind,
+    install_root: &Path,
+    backend: BackendId,
+) -> bool {
+    let target = backend.build_target();
+    let Ok(layout) =
+        launcher_core::setup::archive_shaders::ArchiveShaderLayout::for_target(
+            game,
+            install_root,
+            target,
+        )
+    else {
+        return false;
+    };
+    if !launcher_core::setup::archive_shaders::scan_layout(&layout).native_complete() {
+        return false;
+    }
+    let readiness = if backend == BackendId::NativeWindows {
+        launcher_core::setup::native_windows::shader_readiness(install_root, game)
+    } else {
+        launcher_core::setup::archive_shaders::native_shaders_ready(game, install_root)
+    };
+    matches!(
+        readiness,
+        launcher_core::setup::prepare_signature::PrepareReadiness::Stale(detail)
+            if detail.contains("pipeline_cache")
+    )
 }
 
 fn start_setup(app: &mut App) {
