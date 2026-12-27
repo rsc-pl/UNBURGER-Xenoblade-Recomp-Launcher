@@ -451,10 +451,16 @@ impl ShaderStamp {
     /// Whether only the archive identity changed. The block hashes already in the cache stay
     /// valid because a translation is keyed by the code hash, so this may use the append-only
     /// refresh instead of a full invalidation.
+    ///
+    /// Exact 1-hour or 2-hour timestamp deltas with an unchanged name and size are ignored so
+    /// exFAT local wall-clock DST shifts do not force an unnecessary archive refresh.
     pub fn archive_changed(&self, other: &Self) -> bool {
-        self.archive != other.archive
-            || self.archive_size != other.archive_size
-            || self.archive_mtime_ns != other.archive_mtime_ns
+        if self.archive != other.archive || self.archive_size != other.archive_size {
+            return true;
+        }
+        let delta = self.archive_mtime_ns.abs_diff(other.archive_mtime_ns);
+        const HOUR_NS: u128 = 3_600 * 1_000_000_000;
+        delta != 0 && delta != HOUR_NS && delta != 2 * HOUR_NS
     }
 }
 
